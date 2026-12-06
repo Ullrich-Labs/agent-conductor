@@ -13,6 +13,7 @@ import {
   isFinalStage,
   isOpen,
   needOfStage,
+  openFindingsOf,
   openNeedsOf,
   openRunOf,
   unwaivedDropped,
@@ -694,6 +695,11 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
   if (isClosed(run.state)) return "late";
   if (run.state === "reserved") return "not_sent";
   const result = fact.result;
+  if (typeof result === "object" && result !== null && "status" in result && result.status === "blocked" &&
+    "reason" in result && isText(result.reason) && (run.kind === "work" || run.kind === "review" || run.kind === "fix")) {
+    d.failRun(run, "agent_blocked", true, { result });
+    return null;
+  }
   // A succeeded run whose report does not move the card gets an error class (NOT_COUNTED in want.ts): it is a try
   // of the current step, not its end, so it does not reset the count of tries (E14).
   if (run.kind === "work") {
@@ -716,8 +722,10 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
     const notCounted = d.stage === "review" ? "stale_commit" : "stage_moved";
     d.runState(run, "succeeded", { result, head_sha: result.reviewed_sha, ...(counts ? {} : { error_class: notCounted }) });
     if (counts) {
-      for (const f of result.findings) {
-        d.changes.push({ type: "finding_add", run_id: run.id, severity: f.severity, title: f.title, location: f.location ?? null, at: d.now });
+      if (!fact.findings_recorded) {
+        for (const f of result.findings) {
+          d.changes.push({ type: "finding_add", run_id: run.id, severity: f.severity, title: f.title, location: f.location ?? null, at: d.now });
+        }
       }
       if (result.verdict === "approve") {
         d.stage = "merge";
@@ -733,8 +741,8 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
     d.runState(run, "succeeded", { result, head_sha: result.head_sha, ...(moves ? {} : { error_class: inFix ? "same_head" : "stage_moved" }) });
     if (inFix) {
       const addressed = new Set(result.addressed);
-      for (const f of d.findings) {
-        if (f.fixed_by_run_id === null && addressed.has(f.id)) {
+      for (const f of openFindingsOf(d)) {
+        if (addressed.has(f.id)) {
           d.changes.push({ type: "finding_fixed", finding_id: f.id, fix_run_id: run.id });
           f.fixed_by_run_id = run.id;
         }

@@ -4,6 +4,7 @@ import { ATTEMPT_GRANTS, launchKey } from "./policy.ts";
 import type {
   AgentKind,
   CardStage,
+  FindingInfo,
   Id,
   NeedInfo,
   Policy,
@@ -60,6 +61,14 @@ export function openRunOf(runs: readonly RunInfo[]): RunInfo | undefined {
 
 export function openNeedsOf(needs: readonly NeedInfo[]): NeedInfo[] {
   return needs.filter((n) => n.resolved_at === null);
+}
+
+/** Reports retain historical findings. Only reviews counted by the engine contribute to a fix. */
+export function openFindingsOf(view: Pick<View, "runs" | "findings">): FindingInfo[] {
+  const excluded = new Set(view.runs
+    .filter((run) => run.kind === "review" && (run.state !== "succeeded" || run.error_class !== null))
+    .map((run) => run.id));
+  return view.findings.filter((finding) => finding.fixed_by_run_id === null && !excluded.has(finding.run_id));
 }
 
 /** The run kind a stage asks for, an owner decision, or nothing. */
@@ -231,7 +240,7 @@ function plan(view: View, kind: AgentKind, policy: Policy): NonNullable<Want["ru
     agent_ref: toAgent ? parent.external_ref : null,
     exclude_host_id: kind === "review" && policy.reviewer_other_server ? (lastWorker?.host_id ?? null) : null,
     avoid_host_id: avoid,
-    findings: kind === "fix" ? view.findings.filter((f) => f.fixed_by_run_id === null).map((f) => f.id) : [],
+    findings: kind === "fix" ? openFindingsOf(view).map((f) => f.id) : [],
   };
 }
 

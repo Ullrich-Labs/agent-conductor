@@ -95,7 +95,7 @@ section 7. Code: `src/db/` (migrations in `src/db/migrations/`). Tests: `test/db
 
 ## Snapshot and live updates
 
-- Migration 7 adds the `settings_test` outbox kind. Queued tests use the existing outbox state and
+- Migration 8 adds the `settings_test` outbox kind. Queued tests use the existing outbox state and
   identify a target by id. A key replacement advances a revision on the existing secret row so a test
   can identify the key it checked even when replacements share a timestamp. Rotation preserves it.
 - The activity ticker uses the same display-only event reader as card history. Its filter includes

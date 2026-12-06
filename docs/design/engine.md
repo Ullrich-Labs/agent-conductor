@@ -33,6 +33,9 @@ How the loop (task 5) uses them:
 - **A fact arrives** (an agent reports, the runtime answers, a person decides). In **one transaction**: write the
   audit row, load the card view, call `apply`, write the changes. SQLite runs one writer at a time, so facts are
   applied in a fixed order. There is no inbox table: if the transaction fails, the sender of the fact tries again.
+  One exception is deliberate: an agent report is stored and acknowledged when it arrives (columns on the run row:
+  a durable inbox, marked as applied by the loop in the same transaction as its `apply`). A cancellation can land
+  between receipt and application; the report is then late: "closed is closed" (section 4) applies, the report is logged as late and changes nothing, and the pull request facts (section 6) tell the card what exists.
 - **After every fact, and on the slow safety check**: call `due`, apply its facts, then call `want` for the cards
   that could move and `assign` once. Each result of `assign` is a fact and goes through `apply` like any other. A
   grant becomes a run row in state `reserved`, a slot lease and an outbox row, in one transaction.
