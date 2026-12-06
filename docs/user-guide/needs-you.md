@@ -132,6 +132,8 @@ A card this work depends on was dropped, or the cards would end up waiting on ea
 - **Remove the dependency** tells the app to stop waiting for every dropped dependency listed in the entry. Check each one first and choose this only if the work can proceed without them.
 - **Drop the card** ends work on the card if it cannot proceed.
 
+If the entry only reports a cycle, **Remove the dependency** closes it. The app already skipped the proposed dependency and keeps the card’s existing dependencies.
+
 If you are unsure whether the work can proceed, the safe default is to leave the entry open.
 
 ### Cannot place
