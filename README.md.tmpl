@@ -43,6 +43,7 @@ It is one process with one SQLite file, on your own machine. No cloud service.
 | **Insights** (planned) | Where time goes, which model and thinking level work best, how the servers are used. |
 | **Settings** | Connections, projects, servers and rules. Cleanup is planned. |
 
+- User guide: [what to choose when Now says “Needs you”](docs/user-guide/needs-you.md).
 - To run the database-backed screens, follow the [startup and first-admin steps](docs/design/now-screen-notes.md#run-it).
 - Clickable draft: download [docs/design/ui-draft.html](docs/design/ui-draft.html) and open it in a browser. It
   uses invented sample data.
