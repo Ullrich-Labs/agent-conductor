@@ -20,6 +20,8 @@ The run is still open after its deadline or after a worker reminder failed.
 
 The app could not confirm whether the worker started.
 
+The entry can stay open after a report confirms the worker started. When that happens, Now hides **It did not start: start again** because the worker may still be running.
+
 - **Look again** (safe default) gives the app more time to find the run.
 - **It did not start: start again** lets the app try again. Use it only after confirming in the worker tool that the original run never started.
 - **Hold the card** pauses new work while the app checks the original run.
@@ -127,7 +129,7 @@ The GitHub issue closed while work was in progress and the app had yet to see a 
 
 A card this work depends on was dropped, or the cards would end up waiting on each other.
 
-- **Remove the dependency** lets the card proceed without the dependency named in the entry. Choose it only after checking the work can stand on its own.
+- **Remove the dependency** tells the app to stop waiting for every dropped dependency listed in the entry. Check each one first and choose this only if the work can proceed without them.
 - **Drop the card** ends work on the card if it cannot proceed.
 
 If you are unsure whether the work can proceed, the safe default is to leave the entry open.
