@@ -157,6 +157,28 @@ export function hasNewerLabelIntent(db: Db, id: number, repo: string, issue: num
     AND json_extract(payload, '$.label') = :label COLLATE NOCASE LIMIT 1`, { id, repo, issue, label }) !== undefined;
 }
 
+/** One label review at a time per card. This also discovers older failures that were acknowledged under the previous policy. */
+export function labelsAwaitingOwner(db: Db): OutboxRow[] {
+  return all<OutboxRow>(db, `SELECT item.* FROM outbox AS item
+    WHERE item.id IN (
+      SELECT min(failed.id) FROM outbox AS failed
+      WHERE failed.kind = 'label' AND failed.state = 'failed' AND failed.last_error = 'lookup_unclear'
+        AND failed.card_id IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM needs_owner AS entry WHERE entry.card_id = failed.card_id
+            AND entry.kind = 'label_delivery_unclear' AND entry.resolved_at IS NULL
+        )
+      GROUP BY failed.card_id
+    ) ORDER BY item.id`);
+}
+
+export function resolveLabelDelivery(db: Db, id: number, cardId: number, applied: boolean, at: number): boolean {
+  return run(db, `UPDATE outbox SET state = :state, sent_at = :sent, next_attempt_at = NULL, last_error = :outcome
+    WHERE id = :id AND card_id = :cardId AND kind = 'label' AND state = 'failed' AND last_error = 'lookup_unclear'`, {
+    id, cardId, state: applied ? "sent" : "cancelled", sent: applied ? at : null,
+    outcome: applied ? "owner_confirmed_applied" : "owner_confirmed_not_applied",
+  }) === 1;
+}
+
 // Wait for older uncertain label writes on the same issue. Other targets can keep sending.
 const READY_OUTBOX = `item.kind <> 'settings_test' AND item.state IN ('pending', 'unknown') AND (item.kind <> 'label' OR NOT EXISTS (
   SELECT 1 FROM outbox AS earlier WHERE earlier.id < item.id AND earlier.kind = 'label'

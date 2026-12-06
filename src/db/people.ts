@@ -20,6 +20,8 @@ export interface NeedsOwnerRow {
   run_id: number | null;
   /** JSON array: the dropped dependencies a `blocked` entry asks about (rule 21), or null. */
   dependency_ids: string | null;
+  /** The exact label action this entry asks the owner to reconcile. */
+  outbox_id: number | null;
 }
 
 export interface OwnerActionRow {
@@ -45,6 +47,7 @@ export type NewNeedsOwner = NeedsOwnerSubject & {
   run_id?: number | null;
   /** For a `blocked` entry: the dropped dependencies it asks about (rule 21); "remove the dependency" waives these. */
   dependency_ids?: readonly number[] | null;
+  outbox_id?: number | null;
 };
 
 /** Opens a "needs you" entry for a card or a batch. */
@@ -52,9 +55,9 @@ export function openNeedsOwner(db: Db, entry: NewNeedsOwner, at: number): number
   return insert(
     db,
     `INSERT INTO needs_owner (card_id, batch_id, kind, reason, recommended_action, options, cause_event_id,
-                              opened_at, created_at, run_id, dependency_ids)
+                              opened_at, created_at, run_id, dependency_ids, outbox_id)
      VALUES (:card_id, :batch_id, :kind, :reason, :recommended_action, :options, :cause_event_id, :at, :at, :run_id,
-             :dependency_ids)`,
+             :dependency_ids, :outbox_id)`,
     {
       card_id: entry.card_id ?? null,
       batch_id: entry.batch_id ?? null,
@@ -64,6 +67,7 @@ export function openNeedsOwner(db: Db, entry: NewNeedsOwner, at: number): number
       options: json(entry.options),
       cause_event_id: entry.cause_event_id,
       run_id: entry.run_id ?? null,
+      outbox_id: entry.outbox_id ?? null,
       dependency_ids: entry.dependency_ids === undefined || entry.dependency_ids === null ? null : JSON.stringify(entry.dependency_ids),
       at,
     },

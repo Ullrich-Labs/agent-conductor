@@ -87,7 +87,7 @@ reference it. The database refuses to retire a slot while a lease on it is open,
 | Table | Columns | Notes |
 |---|---|---|
 | `outbox` | `kind`, `dedupe_key`, `payload`, `state`, `attempts`, `next_attempt_at`, `run_id`, `card_id`, `sent_at`, `last_error` | Every outside action, written in the same transaction as the change that causes it. |
-| `needs_owner` | `card_id`, `batch_id`, `kind`, `reason`, `recommended_action`, `options`, `cause_event_id`, `opened_at`, `resolved_at`, `resolution`, `resolved_by`, `run_id`, `dependency_ids` | One row per decision asked of a person. It belongs to a card or to a batch, never to both. `run_id`: the run it is about (rule 22). `dependency_ids`: for `blocked`, the dropped dependencies it asks about (rule 21). |
+| `needs_owner` | `card_id`, `batch_id`, `kind`, `reason`, `recommended_action`, `options`, `cause_event_id`, `opened_at`, `resolved_at`, `resolution`, `resolved_by`, `run_id`, `dependency_ids`, `outbox_id` | One row per decision asked of a person. It belongs to a card or to a batch, never to both. `run_id`: the run it is about (rule 22). `dependency_ids`: for `blocked`, the dropped dependencies it asks about (rule 21). `outbox_id` binds a label review to its exact outbox action. |
 | `owner_action` | `user_id`, `kind`, `card_id`, `needs_owner_id`, `at`, `detail` | Every manual step, for the "your time per card" figure. |
 | `event` | `at`, `kind`, `card_id`, `run_id`, `actor`, `data` | Append-only audit record. |
 

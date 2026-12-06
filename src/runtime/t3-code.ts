@@ -40,6 +40,9 @@ export abstract class T3CodeTransport {
   abstract findRun(launchKey: string, signal?: AbortSignal): Promise<T3CodeRun | undefined>;
   abstract stopRun(reference: string, signal?: AbortSignal): Promise<void>;
   abstract checkHealth(signal?: AbortSignal): Promise<boolean>;
+
+  /** Release or unreference sockets, timers, and other resources owned by this transport. */
+  close(): void | Promise<void> {}
 }
 
 function observation(run: T3CodeRun): RuntimeObservation {

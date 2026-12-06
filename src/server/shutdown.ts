@@ -1,6 +1,8 @@
 import type { Server } from "node:http";
 
-export async function stopServing(server: Server, stopApp: () => Promise<void> | void, timeoutMs = 5_000): Promise<void> {
+export const SHUTDOWN_TIMEOUT_MS = 5_000;
+
+export async function stopServing(server: Server, stopApp: () => Promise<void> | void, timeoutMs = SHUTDOWN_TIMEOUT_MS): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let appStopped = false;
   const deadline = new Promise<void>((resolve, reject) => {

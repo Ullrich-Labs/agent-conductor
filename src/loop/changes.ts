@@ -1,6 +1,6 @@
 import {
-  acquireLease, addCardToBatch, addDependency, addFinding, alertDedupeKey, enqueueOutbox, getRun, getRunByLaunchKey, isOpenRunState,
-  markFindingFixed, openNeedsOwner, recordEvent, recordNudge, reserveRun, resolveNeedsOwner, setBatchCardState,
+  acquireLease, addCardToBatch, addDependency, addFinding, alertDedupeKey, enqueueOutbox, getNeedsOwner, getRun, getRunByLaunchKey, isOpenRunState,
+  markFindingFixed, openNeedsOwner, recordEvent, recordNudge, reserveRun, resolveLabelDelivery, resolveNeedsOwner, setBatchCardState,
   setBatchState, settleClosedStart, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, transitionRun, updateRun,
   waiveDependency, type Db,
 } from "../db/index.ts";
@@ -42,7 +42,8 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
         const subject = change.card_id === null ? { batch_id: change.batch_id! } : { card_id: change.card_id };
         const id = openNeedsOwner(db, {
           ...subject, kind: change.kind, reason: change.reason, cause_event_id: cause, options: change.options,
-          recommended_action: change.options[0] ?? null, run_id: change.run_id, dependency_ids: change.dependency_ids,
+          recommended_action: change.kind === "label_delivery_unclear" ? null : change.options[0] ?? null,
+          run_id: change.run_id, dependency_ids: change.dependency_ids, outbox_id: change.outbox_id,
         }, change.at);
         const alertKey = alertDedupeKey(id);
         enqueueOutbox(db, {
@@ -50,7 +51,17 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
         }, change.at);
         break;
       }
-      case "need_resolve": resolveNeedsOwner(db, change.need_id, change); break;
+      case "need_resolve": {
+        if (!resolveNeedsOwner(db, change.need_id, change)) break;
+        if (change.resolution === "label_applied" || change.resolution === "label_not_applied") {
+          const need = getNeedsOwner(db, change.need_id);
+          if (need?.kind !== "label_delivery_unclear" || need.outbox_id === null || need.card_id === null ||
+              !resolveLabelDelivery(db, need.outbox_id, need.card_id, change.resolution === "label_applied", at)) {
+            throw new Error("The label review no longer matches a failed outbox action.");
+          }
+        }
+        break;
+      }
       case "outbox": {
         const runId = change.run_id ?? (change.launch_key === null ? null : getRunByLaunchKey(db, change.launch_key)?.id);
         if (runId === undefined) throw new Error("Missing run for outside action.");

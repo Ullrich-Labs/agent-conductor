@@ -1,3 +1,4 @@
+import { writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6,7 +7,7 @@ import { getHost, openDatabase, type Db, type HostRow } from "./db/index.ts";
 import { createAgentReports, REPORT_PATH, T3CodeRuntime, type T3CodeTransport } from "./runtime/index.ts";
 import { createApp, type AppOptions } from "./server/app.ts";
 import { loadAssets } from "./server/assets.ts";
-import { stopServing } from "./server/shutdown.ts";
+import { SHUTDOWN_TIMEOUT_MS, stopServing } from "./server/shutdown.ts";
 import { createSettingsChecks } from "./server/settings-checks.ts";
 
 type TransportFactory = (host: HostRow) => T3CodeTransport;
@@ -35,32 +36,54 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   if (createTransport !== undefined && reports === undefined) {
     throw new Error("The runtime requires an agent report signing key.");
   }
-  const engine = createTransport === undefined ? options.engine : {
+  const bridge = createTransport && runtimeProvider(db, createTransport, reports!);
+  const engine = bridge === undefined ? options.engine : {
     ...options.engine,
-    runtime: runtimeProvider(db, createTransport, reports!),
+    runtime: bridge.forHost,
     onError: options.engine?.onError ?? (() => console.error("The engine could not complete a loop operation.")),
   };
   const reporting = engine?.reporting ?? (engine && reports && {
     url: new URL(REPORT_PATH, options.origins[0]).href,
     credential: reports.credential,
   });
-  return createApp(db, {
+  const app = createApp(db, {
     ...appOptions, engine: engine && { ...engine, reporting }, masterKeys, bearerPost: reports?.route,
     settingsChecks: createSettingsChecks(env, fetcher), taskSourceFetch: fetcher,
   });
+  if (bridge === undefined) return app;
+  let closing: Promise<void> | undefined;
+  return {
+    ...app,
+    close() {
+      return closing ??= Promise.allSettled([
+        Promise.resolve().then(app.close),
+        Promise.resolve().then(bridge.close),
+      ]).then((results) => {
+        if (results.some((result) => result.status === "rejected")) throw new Error("The engine could not close cleanly.");
+      });
+    },
+  };
 }
 
 function runtimeProvider(db: Db, createTransport: TransportFactory, reports: ReturnType<typeof createAgentReports>) {
-  const runtimes = new Map<number, T3CodeRuntime>();
-  return (hostId: number) => {
-    let runtime = runtimes.get(hostId);
-    if (runtime === undefined) {
+  const hosts = new Map<number, { runtime: T3CodeRuntime; transport: T3CodeTransport }>();
+  return {
+    forHost(hostId: number) {
+      const existing = hosts.get(hostId);
+      if (existing !== undefined) return existing.runtime;
       const host = getHost(db, hostId);
       if (host === undefined) throw new Error("Runtime host unavailable.");
-      runtime = new T3CodeRuntime(createTransport(host), reports.result);
-      runtimes.set(hostId, runtime);
-    }
-    return runtime;
+      const transport = createTransport(host);
+      const runtime = new T3CodeRuntime(transport, reports.result);
+      hosts.set(hostId, { runtime, transport });
+      return runtime;
+    },
+    async close() {
+      const transports = new Set([...hosts.values()].map((host) => host.transport));
+      hosts.clear();
+      const closed = await Promise.allSettled([...transports].map(async (transport) => transport.close?.()));
+      if (closed.some((result) => result.status === "rejected")) throw new Error("A transport could not close.");
+    },
   };
 }
 
@@ -69,6 +92,43 @@ async function configuredTransport(file: string | undefined): Promise<TransportF
   const module = await import(pathToFileURL(resolve(file)).href) as { createTransport?: TransportFactory };
   if (typeof module.createTransport !== "function") throw new Error("Missing T3 Code transport factory.");
   return module.createTransport;
+}
+
+/** Serve an app owned by this process, including signal handling and the final shutdown deadline. */
+export function serve(db: Db, app: ReturnType<typeof createConfiguredApp>, host: string, port: number): void {
+  const server = createServer(app.handler);
+  let stopping = false;
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    void stopServing(server, app.close).finally(() => db.close()).catch(() => { process.exitCode = 1; });
+    // A leaked adapter handle keeps an unreferenced watchdog alive without delaying a clean exit.
+    setTimeout(() => {
+      try {
+        writeSync(2, "Shutdown deadline exceeded. Forcing process exit.\n");
+      } finally {
+        process.exit(1);
+      }
+    }, SHUTDOWN_TIMEOUT_MS + 100).unref();
+  }
+  server.once("error", () => {
+    console.error("The app could not listen on the configured address.");
+    stop();
+    process.exitCode = 1;
+  });
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  server.listen(port, host, () => {
+    if (stopping) return;
+    void app.start().then(() => {
+      if (!stopping) console.log(`The app is listening on port ${port}.`);
+    }).catch(() => {
+      if (stopping) return;
+      console.error("The engine loop could not start.");
+      process.exitCode = 1;
+      stop();
+    });
+  });
 }
 
 async function start(): Promise<void> {
@@ -83,31 +143,7 @@ async function start(): Promise<void> {
   const db = openDatabase(process.env.APP_DB_FILE ?? "app.db");
   try {
     const app = createConfiguredApp(db, { origins, timezone: process.env.APP_TIMEZONE, asset, createTransport });
-    const server = createServer(app.handler);
-    let stopping = false;
-    function stop() {
-      if (stopping) return;
-      stopping = true;
-      void stopServing(server, app.close).finally(() => db.close()).catch(() => { process.exitCode = 1; });
-    }
-    server.once("error", () => {
-      console.error("The app could not listen on the configured address.");
-      stop();
-      process.exitCode = 1;
-    });
-    process.once("SIGTERM", stop);
-    process.once("SIGINT", stop);
-    server.listen(port, host, () => {
-      if (stopping) return;
-      void app.start().then(() => {
-        if (!stopping) console.log(`The app is listening on port ${port}.`);
-      }).catch(() => {
-        if (stopping) return;
-        console.error("The engine loop could not start.");
-        process.exitCode = 1;
-        stop();
-      });
-    });
+    serve(db, app, host, port);
   } catch (error) {
     db.close();
     throw error;

@@ -171,7 +171,7 @@ export interface CardAction {
 export type NeedKind =
   | "ready_to_merge" | "run_overdue" | "start_unclear" | "cancel_unclear" | "run_failed"
   | "attempts_used" | "fix_rounds_used" | "pr_closed" | "blocked" | "cannot_place" | "batch_stuck"
-  | "awaiting_pr" | "task_closed" | "task_issue_access" | "delivery_unclear" | "processing_failed";
+  | "awaiting_pr" | "task_closed" | "task_issue_access" | "delivery_unclear" | "label_delivery_unclear" | "processing_failed";
 
 export interface Need {
   id: Id;

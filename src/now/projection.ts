@@ -192,6 +192,7 @@ const NEED_OPTIONS: Record<NeedKind, string[]> = {
   task_closed: ["wait_for_pr", "drop"],
   task_issue_access: [],
   delivery_unclear: ["acknowledge"],
+  label_delivery_unclear: ["label_applied", "label_not_applied"],
   processing_failed: ["acknowledge"],
 };
 
@@ -202,6 +203,8 @@ export function needOptionIds(kind: NeedKind): readonly string[] {
 function optionLabel(kind: NeedKind, id: string): string {
   switch (id) {
     case "acknowledge": return "Acknowledge";
+    case "label_applied": return "The label change applied";
+    case "label_not_applied": return "The label change did not apply";
     case "merge_on_github": return "Merge on GitHub";
     case "send_back": return "Send back to the worker";
     case "wait_longer": return "Wait 30 min more";
@@ -438,7 +441,7 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
         : id === "open_pr_on_github" ? n.newPrUrl ?? null : null;
       const link = id === "merge_on_github" || id === "change_settings" || id === "open_pr_on_github";
       return {
-        id, label: n.optionLabels?.[id] ?? optionLabel(n.kind, id), recommended: i === 0, kind: link ? "link" : "decide", href,
+        id, label: n.optionLabels?.[id] ?? optionLabel(n.kind, id), recommended: i === 0 && n.kind !== "label_delivery_unclear", kind: link ? "link" : "decide", href,
         needsNote: id === "send_back", enabled: viewerMayAct,
       };
     });

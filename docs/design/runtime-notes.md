@@ -74,7 +74,8 @@ The server starts the engine when `APP_T3CODE_TRANSPORT_MODULE` names a trusted 
 module exporting `createTransport(host)`. The factory receives the selected host row and
 returns a `T3CodeTransport` that satisfies the durable lookup and delivery contract above.
 The T3 Code CLI commands listed earlier do not supply that contract. Each configured host
-gets its own adapter. The bridge maps the runtime start request's repository to its project.
+gets its own adapter. A transport with sockets, timers, or other owned resources releases
+or unreferences them in its shutdown `close()` hook. The bridge maps the runtime start request's repository to its project.
 The adapter uses its configured model defaults unless the engine supplies a provider-qualified
 model name such as `provider/model`.
 

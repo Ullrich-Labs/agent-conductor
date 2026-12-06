@@ -53,8 +53,8 @@ import type {
 
 const SEVERITIES: readonly FindingSeverity[] = ["blocker", "major", "minor", "nit"];
 const RUN_SCOPED: readonly NeedKind[] = ["run_overdue", "start_unclear", "cancel_unclear"];
-/** Entries that stay open when a card ends: they concern a run that may still exist. */
-const KEEP_ON_END: readonly NeedKind[] = ["start_unclear", "cancel_unclear"];
+/** Decisions that remain actionable after a card ends. */
+const KEEP_ON_END: readonly NeedKind[] = ["start_unclear", "cancel_unclear", "label_delivery_unclear"];
 const STAGES: readonly CardStage[] = ["up_next", "working", "review", "fix", "gate", "merge", "done", "dropped"];
 
 function isSha(value: unknown): value is string {
@@ -476,7 +476,7 @@ class Draft {
 type Outcome = NoChangeReason | null;
 
 /** What a new entry is about (see `NeedInfo`). */
-type NeedScope = { run_id?: number; dependency_ids?: number[] };
+type NeedScope = { run_id?: number; dependency_ids?: number[]; outbox_id?: number };
 
 /** The run an entry is about (`needs_owner.run_id`); a run reserved in the same list has no id yet. */
 function runScope(run: DraftRun): NeedScope {
@@ -547,6 +547,14 @@ function handle(d: Draft, fact: Fact): Outcome {
         const run = openRunOf(d.runs);
         if (run === undefined || run.cancel_requested_at === null) return "no_cancel_requested";
         d.openNeed("cancel_unclear", `${run.kind}: cancel not confirmed`, runScope(run));
+      } else if (fact.kind === "label") {
+        const label = fact.label;
+        if (label === undefined) return "invalid";
+        const target = `${label.repo}#${label.issue}`;
+        const operation = label.present ? "add" : "remove";
+        d.openNeed("label_delivery_unclear",
+          `Confirm whether the label ${operation} for "${label.name}" on ${target} took effect. Wait until the request can no longer land.`,
+          { outbox_id: fact.outbox_id });
       } else {
         d.openNeed("delivery_unclear", `Could not confirm delivery of ${fact.kind} (outbox item ${fact.outbox_id})`);
       }

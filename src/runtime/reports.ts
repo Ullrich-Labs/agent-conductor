@@ -51,18 +51,28 @@ function store(db: Db, report: AgentReport, at: number): number {
   });
 }
 
+export class InvalidStoredReport extends Error {
+  constructor() { super("Stored report is invalid."); }
+}
+
 export function readStoredAgentReport(run: RunRow): AgentReport {
   const payload = run.late_report_result ?? run.result;
-  if (run.report_id === null || payload === null) throw new Error("Stored report is unavailable.");
+  if (run.report_id === null || payload === null) throw new InvalidStoredReport();
   const { launch_key } = run;
-  const stored: unknown = JSON.parse(payload);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    throw new InvalidStoredReport();
+  }
+  const stored = parsed;
   const blocked = typeof stored === "object" && stored !== null && "status" in stored && stored.status === "blocked";
   const report = parseAgentReport({
     version: REPORT_VERSION, report_id: run.report_id, run_id: run.id, card_id: run.card_id,
     launch_key, role: run.kind, status: blocked ? "blocked" : "done",
     result: blocked && "reason" in stored ? { reason: stored.reason } : stored,
   });
-  if (!report) throw new Error("Stored report is invalid.");
+  if (!report) throw new InvalidStoredReport();
   return report;
 }
 

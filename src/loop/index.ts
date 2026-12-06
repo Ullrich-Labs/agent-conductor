@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { acquireLoopOwner, ownsLoop, releaseLoopOwner, renewLoopOwner } from "../db/loop-owner.ts";
 import * as db from "../db/index.ts";
 import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy, type ProcessingFailed } from "../engine/index.ts";
-import { readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
+import { InvalidStoredReport, readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
 import { syncProjectTasks } from "../task-source/sync.ts";
 import { callPort, type PortCall } from "./call.ts";
 import { applyFact, applyTaskFact } from "./facts.ts";
@@ -63,6 +63,8 @@ export class EngineLoop {
   #outbox: Outbox;
   #runtime: RunRuntime;
   #safetyInterval: number;
+  #retryBaseMs: number;
+  #reportRetries = new Map<number, number>();
   #nextSafety = 0;
   #scheduleRetryAt = 0;
   #failedDeadlines = new Map<number, { deadline: number; retryAt: number }>();
@@ -86,6 +88,7 @@ export class EngineLoop {
     this.#db = options.db;
     this.#clock = options.clock;
     this.#safetyInterval = positive(options.safetyIntervalMs ?? 5 * 60_000);
+    this.#retryBaseMs = positive(options.retryBaseMs ?? 1_000);
     this.#leaseMs = positive(options.ownerLeaseMs ?? 30_000);
     if (this.#leaseMs < 3) throw new RangeError("The engine loop lease must last at least 3 ms");
     const timeout = positive(options.portTimeoutMs ?? 30_000);
@@ -101,7 +104,7 @@ export class EngineLoop {
       consumeReport: (run, at, ref) => this.#consumeReport(run, at, ref),
       assertOwner: () => this.#assertOwner(),
       safetyIntervalMs: this.#safetyInterval,
-      retryBaseMs: positive(options.retryBaseMs ?? 1_000),
+      retryBaseMs: this.#retryBaseMs,
       maxAttempts: positive(options.maxOutboxAttempts ?? 4),
       maxLookupAttempts: positive(options.maxLookupAttempts ?? 4),
       apply: (fact, at) => this.#apply(fact, at, "outbox").reason === "applied",
@@ -128,6 +131,7 @@ export class EngineLoop {
     this.#nextSafety = this.#clock.now();
     this.#scheduleRetryAt = 0;
     this.#failedDeadlines.clear();
+    this.#reportRetries.clear();
     this.#active = true;
     this.wake();
   }
@@ -177,7 +181,7 @@ export class EngineLoop {
       const run = db.getRun(this.#db, fact.run_id);
       if (run?.state !== "running") return;
       const at = this.#clock.now();
-      this.#consumeReport(run, at, fact.external_ref);
+      if (!this.#consumeReport(run, at, fact.external_ref)) return;
       if (db.getRun(this.#db, run.id)?.state === "running") {
         this.#tryItem({ type: "ProcessingFailed", item: "observation", card_id: run.card_id }, at,
           () => { this.#apply(fact, at, "safety"); });
@@ -255,7 +259,8 @@ export class EngineLoop {
           ? Math.max(retryAt, db.nextOutboxTime(this.#db, at, lane) ?? (retryAt || Infinity)) : Infinity;
       }));
       const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
-      const next = Math.min(this.#scheduleRetryAt || deadline, nextSafety, nextSend, this.#renewAt);
+      const nextReport = Math.min(...this.#reportRetries.values());
+      const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport), nextSafety, nextSend, this.#renewAt);
       if (this.#active && Number.isFinite(next)) this.#arm(next);
     } catch (error) {
       this.#reportError(error);
@@ -339,6 +344,7 @@ export class EngineLoop {
       this.#assertOwner();
       this.#processDeadlines(db.listOpenRuns(this.#db), at);
       for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at);
+      this.#outbox.reviewFailedLabels(at);
       const { views, slots, loads } = buildSchedule(this.#db);
       const result = assign(views.map((view) => want(view, this.#policy(view.card?.project_id))), slots, loads, this.#policy());
       for (const fact of [...result.grants, ...result.impossible, ...result.stuck]) {
@@ -349,18 +355,38 @@ export class EngineLoop {
     });
   }
 
-  #consumeReport(run: db.RunRow, at: number, externalRef?: string): void {
-    if (run.report_id === null || run.report_applied_at !== null) return;
+  /** True once this run has no pending report to protect from conflicting reconciliation. */
+  #consumeReport(run: db.RunRow, at: number, externalRef?: string): boolean {
+    const { report_id } = run;
+    if (report_id === null || run.report_applied_at !== null) return true;
+    if ((this.#reportRetries.get(run.id) ?? 0) > at) return false;
     this.#processDeadlines([run], at);
-    this.#tryItem({ type: "ProcessingFailed", item: "report", card_id: run.card_id }, at, () => {
-      const fact = reportedFact(readStoredAgentReport(db.getRun(this.#db, run.id)!));
-      const result = this.#apply({ ...fact, external_ref: externalRef }, at, "inbox");
-      if (result.reason !== "late" && result.reason !== "applied") throw new Error("Stored report could not be applied.");
-      if (result.reason === "late" && run.late_report_result === null) {
-        db.recordEvent(this.#db, { kind: "RunReportedLate", actor: "engine", at, card_id: run.card_id, run_id: run.id });
-      }
-    });
-    db.markRunReportApplied(this.#db, run.report_id, at);
+    try {
+      db.transaction(this.#db, () => {
+        const current = db.getRun(this.#db, run.id)!;
+        let fact: ReturnType<typeof reportedFact> | undefined;
+        try {
+          fact = reportedFact(readStoredAgentReport(current));
+        } catch (error) {
+          if (!(error instanceof InvalidStoredReport)) throw error;
+          this.#apply({ type: "ProcessingFailed", item: "report", card_id: run.card_id }, at, "engine");
+        }
+        if (fact !== undefined) {
+          const result = this.#apply({ ...fact, external_ref: externalRef }, at, "inbox");
+          if (result.reason !== "late" && result.reason !== "applied") throw new Error("Stored report could not be applied.");
+          if (result.reason === "late" && current.late_report_result === null) {
+            db.recordEvent(this.#db, { kind: "RunReportedLate", actor: "engine", at, card_id: run.card_id, run_id: run.id });
+          }
+        }
+        if (!db.markRunReportApplied(this.#db, report_id, at)) throw new Error("Could not mark the report handled.");
+      });
+    } catch (error) {
+      this.#reportError(error);
+      this.#reportRetries.set(run.id, at + this.#retryBaseMs);
+      return false;
+    }
+    this.#reportRetries.delete(run.id);
+    return true;
   }
 
   async #check(): Promise<void> {

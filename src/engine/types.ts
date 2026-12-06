@@ -72,6 +72,7 @@ export type NeedKind =
   | "task_closed"
   | "task_issue_access"
   | "delivery_unclear"
+  | "label_delivery_unclear"
   | "processing_failed";
 
 // The card view ------------------------------------------------------------------------------------------------
@@ -269,7 +270,8 @@ export interface OutboxLookupExhausted {
   type: "OutboxLookupExhausted";
   card_id: Id;
   outbox_id: Id;
-  kind: "comment" | "label" | "nudge" | "cancel";
+  kind: "comment" | "nudge" | "cancel" | "label";
+  label?: { repo: string; issue: number; name: string; present: boolean };
 }
 export interface CancelConfirmed { type: "CancelConfirmed"; run_id: Id }
 export interface DeadlinePassed { type: "DeadlinePassed"; run_id: Id; deadline_at: Ms }
@@ -437,6 +439,7 @@ export type Change =
       run_id?: Id;
       /** `needs_owner.dependency_ids`: the dropped dependencies a `blocked` entry asks about (see `NeedInfo`). */
       dependency_ids?: Id[];
+      outbox_id?: Id;
       at: Ms;
     }
   | { type: "need_resolve"; need_id: Id; resolution: string; resolved_by: Id | null; at: Ms }

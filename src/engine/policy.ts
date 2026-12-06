@@ -43,6 +43,7 @@ export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
   task_closed: ["wait_for_pr", "drop"],
   task_issue_access: [],
   delivery_unclear: ["acknowledge"],
+  label_delivery_unclear: ["label_applied", "label_not_applied"],
   processing_failed: ["acknowledge"],
 };
 

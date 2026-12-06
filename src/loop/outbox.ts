@@ -22,7 +22,7 @@ export interface OutboxOptions {
   notifier?: Notifier;
   taskSource?: TaskSource;
   reporting?: { url: string; credential(runId: number): string };
-  consumeReport(run: db.RunRow, at: number, externalRef?: string): void;
+  consumeReport(run: db.RunRow, at: number, externalRef?: string): boolean;
   apply(fact: Fact, at: number): boolean;
   retryBaseMs: number;
   maxAttempts: number;
@@ -170,6 +170,16 @@ export class Outbox {
     });
   }
 
+  reviewFailedLabels(at: number): void {
+    const { db: conn, apply } = this.#options;
+    for (const row of db.labelsAwaitingOwner(conn)) {
+      const action = readAction(conn, row, undefined);
+      if (action?.kind !== "label" || row.card_id === null) continue;
+      apply({ type: "OutboxLookupExhausted", card_id: row.card_id, outbox_id: row.id, kind: "label",
+        label: { repo: action.repo, issue: action.issue, name: action.label, present: action.present } }, at);
+    }
+  }
+
   defer(row: db.OutboxRow): void {
     const { db: conn, clock, retryBaseMs, safetyIntervalMs } = this.#options;
     this.#write(() => {
@@ -197,10 +207,11 @@ export class Outbox {
       if (!db.moveOutbox(conn, row.id, "pending", "sending", { attempts, next_attempt_at: null })) return;
       const run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
       const action = readAction(conn, row, run);
-      if (action === null || (action.kind !== "cancel" && attempts > this.#options.maxAttempts)) {
+      if (action === null || attempts > this.#options.maxAttempts) {
         db.moveOutbox(conn, row.id, "sending", "failed", {
           attempts: current.attempts, last_error: action === null ? "unsupported_action" : "attempts_used",
         });
+        if (action?.kind === "cancel" && stillNeeded(run, action)) this.#escalate(row, "cancel", at);
         return;
       }
       if (action.kind === "label" && db.hasNewerLabelIntent(conn, row.id, action.repo, action.issue, action.label)) {
@@ -320,7 +331,10 @@ export class Outbox {
       const at = clock.now();
       let run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
       if (run !== undefined && run.report_id !== null && run.report_applied_at === null) {
-        consumeReport(run, at, found?.handle.reference);
+        if (!consumeReport(run, at, found?.handle.reference)) {
+          db.moveOutbox(conn, row.id, "unknown", "unknown", { next_attempt_at: at + this.#options.retryBaseMs });
+          return;
+        }
         run = db.getRun(conn, run.id);
       }
       const current = db.getOutbox(conn, row.id);
@@ -346,6 +360,10 @@ export class Outbox {
         db.moveOutbox(conn, row.id, "unknown", "cancelled", { next_attempt_at: null });
         return;
       }
+      if (action.kind === "cancel" && (lookup.state === "not_found" || runtimeHandle(action.run) !== undefined)) {
+        this.#retry(current, "unknown", at, current.attempts, false, "cancel_unconfirmed");
+        return;
+      }
       if (lookup.state === "unclear" || (start && run?.state === "running")) {
         this.#deferLookup(current, action, at);
         return;
@@ -356,7 +374,7 @@ export class Outbox {
   }
 
   #deferLookup(row: db.OutboxRow, action: Action, at: number): void {
-    const { db: conn, apply, maxLookupAttempts, safetyIntervalMs } = this.#options;
+    const { db: conn, maxLookupAttempts, safetyIntervalMs } = this.#options;
     if (isStart(action)) {
       db.moveOutbox(conn, row.id, "unknown", "unknown", { next_attempt_at: at + safetyIntervalMs });
       return;
@@ -367,8 +385,12 @@ export class Outbox {
       lookup_attempts, next_attempt_at: exhausted ? null : at + safetyIntervalMs, last_error: "lookup_unclear",
     });
     // The alert already points to an owner entry. A failed alert must never generate another alert about itself.
-    if (exhausted && action.kind !== "alert" && row.card_id !== null) {
-      apply({ type: "OutboxLookupExhausted", card_id: row.card_id, outbox_id: row.id, kind: action.kind }, at);
+    if (exhausted && action.kind !== "alert" && action.kind !== "label") this.#escalate(row, action.kind, at);
+  }
+
+  #escalate(row: db.OutboxRow, kind: "comment" | "nudge" | "cancel", at: number): void {
+    if (row.card_id !== null) {
+      this.#options.apply({ type: "OutboxLookupExhausted", card_id: row.card_id, outbox_id: row.id, kind }, at);
     }
   }
 
@@ -394,7 +416,7 @@ export class Outbox {
       const found = await runtime.status(action.run);
       if (found?.observation.status === "gone") return { state: "found", value: undefined };
       // Cancelling this exact logical run again is safe, including while the first request is in flight.
-      return found?.observation.status === "running" ? { state: "not_found" } : { state: "unclear" };
+      return found === undefined ? { state: "unclear" } : { state: "not_found" };
     } catch {
       return { state: "unclear" };
     }
@@ -404,10 +426,11 @@ export class Outbox {
     row: db.OutboxRow, from: "sending" | "unknown", at: number, attempts: number, final: boolean, reason: string,
   ): void {
     const { db: conn, maxAttempts, retryBaseMs, safetyIntervalMs } = this.#options;
-    const retry = !final && (row.kind === "cancel" || attempts < maxAttempts);
+    const retry = !final && attempts < maxAttempts;
     const delay = Math.min(safetyIntervalMs, retryBaseMs * 2 ** Math.max(0, attempts - 1));
     db.moveOutbox(conn, row.id, from, retry ? "pending" : "failed", {
       next_attempt_at: retry ? at + delay : null, last_error: reason,
     });
+    if (!retry && row.kind === "cancel") this.#escalate(row, "cancel", at);
   }
 }
