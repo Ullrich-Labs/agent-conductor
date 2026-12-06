@@ -52,16 +52,16 @@ A run failed and the app needs your decision before trying again.
 
 The run reached its attempt limit.
 
-- **Allow one more attempt** gives that step one extra try.
-- **Hold the card** (safe default) pauses new work while you check why the attempts failed.
+- **Allow one more attempt** (recommended on Now) gives that step one extra try.
+- **Hold the card** is safer if you’re unsure why the attempts failed. It pauses new work while you investigate.
 - **Drop the card** ends work on the card.
 
 ### Fix rounds used up
 
 The card reached its limit for rounds of fixes.
 
-- **Allow one more fix round** gives the worker another round to address the review.
-- **Hold the card** (safe default) pauses new work while you check the remaining review findings.
+- **Allow one more fix round** (recommended on Now) gives the worker another round to address the review.
+- **Hold the card** is safer if you’re unsure why findings remain open. It pauses new work while you investigate.
 - **Drop the card** ends work on the card.
 
 ## Work missing from GitHub
