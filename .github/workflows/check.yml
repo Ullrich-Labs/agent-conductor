@@ -11,6 +11,10 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # node:sqlite is experimental on Node 22 (ADR 0001), so the gate runs on both supported lines.
+        node-version: ['22', '24']
     steps:
       - uses: actions/checkout@v6
         with:
@@ -18,7 +22,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
       - run: npm run check

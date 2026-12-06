@@ -85,7 +85,8 @@ npm run build
 ```
 
 `npm run check` runs type checks, lint, tests, the name check, the privacy scan and the append-only log check.
-GitHub Actions runs the same gate. The build compiles `src/` to `dist/`.
+GitHub Actions runs the same gate on Node.js 22 and 24. The build compiles `src/` to `dist/`. The tests run the
+TypeScript sources directly, so they need a Node.js build with type stripping (the official builds have it).
 
 The privacy scan reads tracked and unignored working-tree files. It checks paths and UTF-8 text for
 contact details, private host and path patterns, common credential formats and URLs outside the approved
@@ -93,9 +94,9 @@ public hosts. It checks the locally configured Git author's full name and machin
 Set `PRIVACY_DENYLIST` to newline-separated private names or hosts for additional coverage. Keep that list
 outside the repository. Review screenshots and other binary assets for private details before adding them.
 
-Source lives in `src/`, scripts in `scripts/dev/`, `scripts/ops/` and `scripts/release/`, and shared
-configuration in `config/`. See the [decision register](docs/decisions.md) for architecture decisions
-and [project logs](logs/README.md) for the append-only log format.
+Source lives in `src/` (the database module in `src/db/`), scripts in `scripts/dev/`, `scripts/ops/` and
+`scripts/release/`, and shared configuration in `config/`. See the [decision register](docs/decisions.md) for
+architecture decisions and [project logs](logs/README.md) for the append-only log format.
 
 ## The name
 

@@ -1,0 +1,159 @@
+// Servers and slots: hosts, slot rows and slot leases.
+// Capacity is the number of slots that are not retired. The database refuses to retire a slot with an open lease
+// and to grant a lease on a retired slot (rule 6), and allows one open lease per slot and per run (rule 5).
+
+import { all, insert, one, run, transaction, type Db } from "./connection.ts";
+import type { HostState, SlotRole } from "./enums.ts";
+import { recordAudit } from "./settings.ts";
+
+export interface HostRow {
+  id: number;
+  name: string;
+  enabled: 0 | 1;
+  state: HostState;
+  created_at: number;
+}
+
+export interface HostSlotRow {
+  id: number;
+  host_id: number;
+  role: SlotRole;
+  slot_no: number;
+  retired_at: number | null;
+  created_at: number;
+}
+
+export interface SlotLeaseRow {
+  id: number;
+  host_slot_id: number;
+  run_id: number;
+  acquired_at: number;
+  released_at: number | null;
+}
+
+/** Who changed a server setting: a user id, or null for the app itself. Written to the audit log. */
+export type ChangedBy = number | null;
+
+export function insertHost(db: Db, host: { name: string; enabled?: boolean }, at: number, by: ChangedBy): number {
+  return transaction(db, () => {
+    const id = insert(db, "INSERT INTO host (name, enabled, created_at) VALUES (:name, :enabled, :at)", {
+      name: host.name,
+      enabled: host.enabled === false ? 0 : 1,
+      at,
+    });
+    recordAudit(db, { at, user_id: by, action: "host.create", target: `host:${id}`, detail: { name: host.name } });
+    return id;
+  });
+}
+
+export function setHostEnabled(db: Db, hostId: number, enabled: boolean, at: number, by: ChangedBy): void {
+  transaction(db, () => {
+    run(db, "UPDATE host SET enabled = :enabled WHERE id = :id", { id: hostId, enabled: enabled ? 1 : 0 });
+    recordAudit(db, { at, user_id: by, action: "host.enabled", target: `host:${hostId}`, detail: { enabled } });
+  });
+}
+
+/** Records the health state of a host, as seen by the health check. Not a settings change, so not audited. */
+export function setHostState(db: Db, hostId: number, state: HostState): void {
+  run(db, "UPDATE host SET state = :state WHERE id = :id", { id: hostId, state });
+}
+
+export function getHost(db: Db, id: number): HostRow | undefined {
+  return one<HostRow>(db, "SELECT * FROM host WHERE id = :id", { id });
+}
+
+export function listHosts(db: Db): HostRow[] {
+  return all<HostRow>(db, "SELECT * FROM host ORDER BY name");
+}
+
+/** Adds one slot of a role to a host, with the next free slot number. */
+export function addSlot(db: Db, hostId: number, role: SlotRole, at: number, by: ChangedBy): number {
+  return transaction(db, () => {
+    const slotNo =
+      one<{ next: number }>(
+        db,
+        `SELECT coalesce(max(slot_no), 0) + 1 AS next FROM host_slot
+         WHERE host_id = :host_id AND role = :role AND retired_at IS NULL`,
+        { host_id: hostId, role },
+      )?.next ?? 1;
+    const id = insert(
+      db,
+      "INSERT INTO host_slot (host_id, role, slot_no, created_at) VALUES (:host_id, :role, :slot_no, :at)",
+      { host_id: hostId, role, slot_no: slotNo, at },
+    );
+    recordAudit(db, { at, user_id: by, action: "slot.add", target: `host:${hostId}`, detail: { role, slot: id } });
+    return id;
+  });
+}
+
+/** Retires a slot. The database refuses while a lease on it is open. */
+export function retireSlot(db: Db, slotId: number, at: number, by: ChangedBy): void {
+  transaction(db, () => {
+    const slot = getSlot(db, slotId);
+    if (slot === undefined) throw new Error(`slot ${slotId} does not exist`);
+    run(db, "UPDATE host_slot SET retired_at = :at WHERE id = :id", { id: slotId, at });
+    recordAudit(db, {
+      at,
+      user_id: by,
+      action: "slot.retire",
+      target: `host:${slot.host_id}`,
+      detail: { role: slot.role, slot: slotId },
+    });
+  });
+}
+
+export function getSlot(db: Db, id: number): HostSlotRow | undefined {
+  return one<HostSlotRow>(db, "SELECT * FROM host_slot WHERE id = :id", { id });
+}
+
+/** Slots that are not retired, by host and role. */
+export function listActiveSlots(db: Db): HostSlotRow[] {
+  return all<HostSlotRow>(db, "SELECT * FROM host_slot WHERE retired_at IS NULL ORDER BY host_id, role, slot_no");
+}
+
+/** Slots of a role that are not retired, on an enabled host, with no open lease. */
+export function listFreeSlots(db: Db, role: SlotRole): HostSlotRow[] {
+  return all<HostSlotRow>(
+    db,
+    `SELECT s.* FROM host_slot s JOIN host h ON h.id = s.host_id
+     WHERE s.role = :role AND s.retired_at IS NULL AND h.enabled = 1
+       AND NOT EXISTS (SELECT 1 FROM slot_lease l WHERE l.host_slot_id = s.id AND l.released_at IS NULL)
+     ORDER BY h.name, s.slot_no`,
+    { role },
+  );
+}
+
+/** Gives a slot to a run. The database refuses a busy or retired slot and a run that already holds one. */
+export function acquireLease(db: Db, slotId: number, runId: number, at: number): number {
+  return insert(
+    db,
+    "INSERT INTO slot_lease (host_slot_id, run_id, acquired_at) VALUES (:slot, :run, :at)",
+    { slot: slotId, run: runId, at },
+  );
+}
+
+/** Releases the open lease of a run, if any, at `at` raised to its start. Returns whether a lease was released. */
+export function releaseLease(db: Db, runId: number, at: number): boolean {
+  return (
+    run(
+      db,
+      "UPDATE slot_lease SET released_at = max(:at, acquired_at) WHERE run_id = :run AND released_at IS NULL",
+      { run: runId, at },
+    ) > 0
+  );
+}
+
+export function getOpenLease(db: Db, runId: number): SlotLeaseRow | undefined {
+  return one<SlotLeaseRow>(db, "SELECT * FROM slot_lease WHERE run_id = :run AND released_at IS NULL", {
+    run: runId,
+  });
+}
+
+/** Open leases with their slot, for the server view. */
+export function listOpenLeases(db: Db): (SlotLeaseRow & { host_id: number; role: SlotRole })[] {
+  return all(
+    db,
+    `SELECT l.*, s.host_id, s.role FROM slot_lease l JOIN host_slot s ON s.id = l.host_slot_id
+     WHERE l.released_at IS NULL ORDER BY l.id`,
+  );
+}

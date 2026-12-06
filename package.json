@@ -9,9 +9,9 @@
   },
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p test/tsconfig.json",
     "lint": "eslint . --max-warnings 0",
-    "test": "node --test",
+    "test": "node --test \"test/**/*.test.mjs\" \"test/**/*.test.ts\"",
     "check": "npm run typecheck && npm run lint && npm test && node scripts/dev/brand.mjs --check && node scripts/dev/privacy.mjs && node scripts/dev/check-logs.mjs",
     "dev:sample": "tsc && node dist/now/sample/serve.js"
   },
