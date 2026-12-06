@@ -100,6 +100,31 @@ test("the real auth boundary surrounds every app route, and checks Host, Origin 
   })).json(), { error: "Send a JSON object.", field: null });
 });
 
+test("unauthenticated screen redirects honor the client's HTML preference", async (t) => {
+  const f = fixture(t, FIXED_CLOCK, undefined, {
+    asset: (path) => path === "/sign-in" ? { type: "text/html", body: "Sign in" } : undefined,
+  });
+  for (const [path, location] of [["/", "/sign-in"], ["/settings", "/sign-in?next=/settings"]]) {
+    for (const accept of ["text/html;q=0", "application/json, text/html;q=0.000, */*;q=1"]) {
+      const response = await f.request(path, { headers: { accept } });
+      assert.equal(response.statusCode, 401, `${path} with ${accept}`);
+      assert.equal(response.headers.has("location"), false);
+      assert.deepEqual(response.chunks, []);
+    }
+    for (const accept of ["text/html", "application/json, text/html;q=0.5"]) {
+      const response = await f.request(path, { headers: { accept } });
+      assert.equal(response.statusCode, 302, `${path} with ${accept}`);
+      assert.equal(response.headers.get("location"), location);
+    }
+  }
+  for (const path of ["/api/now", "/api/settings"]) {
+    const response = await f.request(path, { headers: { accept: "text/html" } });
+    assert.equal(response.statusCode, 401, path);
+    assert.equal(response.headers.has("location"), false);
+    assert.deepEqual(response.chunks, []);
+  }
+});
+
 test("offline bootstrap creates the only first admin and that account can sign in", async (t) => {
   const passphrase = randomBytes(24).toString("hex");
   const db = openDatabase(":memory:");

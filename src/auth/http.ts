@@ -141,6 +141,14 @@ function redirect(res: ServerResponse, location: string): void {
   res.writeHead(302, { Location: location }).end();
 }
 
+function acceptsHtml(accept: string | undefined): boolean {
+  return accept?.split(",").some((range) => {
+    const [mediaType, ...parameters] = range.split(";");
+    return mediaType.trim().toLowerCase() === "text/html" &&
+      !parameters.some((parameter) => /^q\s*=\s*0(?:\.0{0,3})?$/i.test(parameter.trim()));
+  }) ?? false;
+}
+
 function accountResponse(res: ServerResponse, result: keyof typeof ACCOUNT_STATUS): void {
   if (result === "busy") res.setHeader("Retry-After", 1);
   noBody(res, ACCOUNT_STATUS[result]);
@@ -193,7 +201,7 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
     }
     if (!signIn && !session) {
       if (safe && (path === "/" || path === "/settings") && options.asset?.("/sign-in") &&
-        req.headers.accept?.split(",").some((value) => value.split(";")[0].trim() === "text/html")) {
+        acceptsHtml(req.headers.accept)) {
         return redirect(res, path === "/settings" ? "/sign-in?next=/settings" : "/sign-in");
       }
       return noBody(res, 401);
