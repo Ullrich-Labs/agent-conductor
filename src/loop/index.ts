@@ -2,7 +2,7 @@ import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { acquireLoopOwner, ownsLoop, releaseLoopOwner, renewLoopOwner } from "../db/loop-owner.ts";
 import * as db from "../db/index.ts";
-import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy } from "../engine/index.ts";
+import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy, type ProcessingFailed } from "../engine/index.ts";
 import { readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
 import { syncProjectTasks } from "../task-source/sync.ts";
 import { callPort, type PortCall } from "./call.ts";
@@ -15,6 +15,12 @@ import { buildSchedule } from "./view.ts";
 export { buildBatch, buildSlots, buildView } from "./view.ts";
 export type * from "./ports.ts";
 export type { TaskStatus } from "./outbox.ts";
+
+export class LoopLeaseBusy extends Error {
+  constructor() { super("This database already has a running engine loop"); }
+}
+
+const LANES = ["cancel", "delivery"] as const;
 
 class LoopLeaseLost extends Error {
   constructor() { super("The engine loop lost its database lease"); }
@@ -37,7 +43,7 @@ export interface LoopOptions {
   notifier?: Notifier;
   reporting?: OutboxOptions["reporting"];
   /** Read the latest routing and limits. The supplied installation id must remain the launch-key namespace. */
-  policy?: (installationId: string) => Policy;
+  policy?: (installationId: string, projectId?: number) => Policy;
   safetyIntervalMs?: number;
   portTimeoutMs?: number;
   ownerLeaseMs?: number;
@@ -58,11 +64,14 @@ export class EngineLoop {
   #runtime: RunRuntime;
   #safetyInterval: number;
   #nextSafety = 0;
-  #senderRetryAt = 0;
+  #scheduleRetryAt = 0;
+  #failedDeadlines = new Map<number, { deadline: number; retryAt: number }>();
+  #lanes: Record<db.OutboxLane, { pending?: Promise<void>; retryAt: number }> = {
+    cancel: { retryAt: 0 }, delivery: { retryAt: 0 },
+  };
   #active = false;
   #queued = false;
   #cancelTimer?: () => void;
-  #sender?: Promise<void>;
   #safety?: Promise<void>;
   #ownerId = randomUUID();
   #leaseMs: number;
@@ -89,13 +98,13 @@ export class EngineLoop {
       ...options,
       call: this.#call,
       runtime: this.#runtime,
-      consumeReport: (run, at, ref) => this.#consumeReport(run, at, this.#policy(), ref),
+      consumeReport: (run, at, ref) => this.#consumeReport(run, at, ref),
       assertOwner: () => this.#assertOwner(),
       safetyIntervalMs: this.#safetyInterval,
       retryBaseMs: positive(options.retryBaseMs ?? 1_000),
       maxAttempts: positive(options.maxOutboxAttempts ?? 4),
       maxLookupAttempts: positive(options.maxLookupAttempts ?? 4),
-      apply: (fact, at) => this.#apply(fact, at, this.#policy(), "outbox").reason === "applied",
+      apply: (fact, at) => this.#apply(fact, at, "outbox").reason === "applied",
     };
     this.#outbox = new Outbox(sender);
   }
@@ -107,7 +116,7 @@ export class EngineLoop {
     const acquiredAt = db.transaction(this.#db, () => {
       const at = this.#clock.now();
       if (!acquireLoopOwner(this.#db, this.#ownerId, at, at + this.#leaseMs)) {
-        throw new Error("This database already has a running engine loop");
+        throw new LoopLeaseBusy();
       }
       this.#outbox.recover();
       return at;
@@ -115,8 +124,10 @@ export class EngineLoop {
     this.#renewAt = acquiredAt + Math.floor(this.#leaseMs / 3);
     this.#shutdown = new AbortController();
     this.#wakeContext = new AsyncResource("EngineLoop");
-    this.#senderRetryAt = 0;
+    for (const lane of LANES) this.#lanes[lane].retryAt = 0;
     this.#nextSafety = this.#clock.now();
+    this.#scheduleRetryAt = 0;
+    this.#failedDeadlines.clear();
     this.#active = true;
     this.wake();
   }
@@ -131,7 +142,7 @@ export class EngineLoop {
     this.#stopping = this.#wakeContext!.runInAsyncScope(async () => {
       await Promise.resolve();
       try {
-        await Promise.allSettled([this.#sender, this.#safety]);
+        await Promise.allSettled([this.#safety, ...LANES.map((lane) => this.#lanes[lane].pending)]);
         releaseLoopOwner(this.#db, this.#ownerId);
       } finally {
         this.#wakeContext?.emitDestroy();
@@ -145,14 +156,15 @@ export class EngineLoop {
   }
 
   #assertOwner(): void {
-    if (!ownsLoop(this.#db, this.#ownerId, this.#clock.now())) throw new LoopLeaseLost();
+    const now = this.#clock.now();
+    if (!ownsLoop(this.#db, this.#ownerId, now)) this.#heartbeat(now, true);
   }
 
-  #heartbeat(at: number): void {
-    if (at < this.#renewAt) return;
+  #heartbeat(at: number, force = false): void {
+    if (!force && at < this.#renewAt) return;
     const renewedAt = db.transaction(this.#db, () => {
       const now = this.#clock.now();
-      if (!renewLoopOwner(this.#db, this.#ownerId, now, now + this.#leaseMs)) throw new LoopLeaseLost();
+      if (!renewLoopOwner(this.#db, this.#ownerId, now + this.#leaseMs)) throw new LoopLeaseLost();
       return now;
     });
     this.#renewAt = renewedAt + Math.floor(this.#leaseMs / 3);
@@ -165,15 +177,17 @@ export class EngineLoop {
       const run = db.getRun(this.#db, fact.run_id);
       if (run?.state !== "running") return;
       const at = this.#clock.now();
-      const policy = this.#policy();
-      this.#consumeReport(run, at, policy, fact.external_ref);
-      if (db.getRun(this.#db, run.id)?.state === "running") this.#apply(fact, at, policy, "safety");
+      this.#consumeReport(run, at, fact.external_ref);
+      if (db.getRun(this.#db, run.id)?.state === "running") {
+        this.#tryItem({ type: "ProcessingFailed", item: "observation", card_id: run.card_id }, at,
+          () => { this.#apply(fact, at, "safety"); });
+      }
     });
     this.wake();
   }
 
   accept(fact: Fact, actor = "input"): ApplyResult {
-    const result = db.transaction(this.#db, () => this.#apply(fact, this.#clock.now(), this.#policy(), actor));
+    const result = db.transaction(this.#db, () => this.#apply(fact, this.#clock.now(), actor));
     this.wake();
     return result;
   }
@@ -195,13 +209,13 @@ export class EngineLoop {
     });
   }
 
-  #policy(): Policy {
+  #policy(projectId?: number): Policy {
     const id = db.getInstallationId(this.#db);
-    return { ...(this.#options.policy ?? defaultPolicy)(id), installation_id: id };
+    return { ...(this.#options.policy ?? defaultPolicy)(id, projectId), installation_id: id };
   }
 
-  #apply(fact: Fact, at: number, policy: Policy, actor: string): ApplyResult {
-    return applyFact(this.#db, fact, at, policy, actor);
+  #apply(fact: Fact, at: number, actor: string): ApplyResult {
+    return applyFact(this.#db, fact, at, (projectId) => this.#policy(projectId), actor);
   }
 
   #pass(): void {
@@ -210,7 +224,16 @@ export class EngineLoop {
     const at = this.#clock.now();
     try {
       this.#heartbeat(at);
-      this.#schedule(at);
+      if (at >= this.#scheduleRetryAt) {
+        try {
+          this.#schedule(at);
+          this.#scheduleRetryAt = 0;
+        } catch (error) {
+          this.#scheduleRetryAt = at + this.#safetyInterval;
+          this.#reportError(error);
+          if (!this.#active) return;
+        }
+      }
       if (this.#safety === undefined && this.#nextSafety <= at) {
         this.#safety = this.#check()
           .catch((error: unknown) => this.#reportError(error))
@@ -221,41 +244,49 @@ export class EngineLoop {
           });
       }
 
-      if (this.#sender === undefined && this.#senderRetryAt <= at) {
-        if (this.#senderRetryAt !== 0) {
-          this.#outbox.recover();
-          this.#senderRetryAt = 0;
-        }
-        const row = db.nextDueOutbox(this.#db, at);
-        if (row !== undefined) {
-          this.#sender = this.#outbox.process(row)
-            .catch((error: unknown) => {
-              this.#reportError(error);
-              if (!this.#active) return;
-              try {
-                this.#outbox.defer(row);
-              } catch (deferError) {
-                this.#senderRetryAt = this.#clock.now() + this.#safetyInterval;
-                this.#reportError(deferError);
-              }
-            })
-            .finally(() => {
-              this.#sender = undefined;
-              this.wake();
-            });
-        }
-      }
-
-      const deadline = db.listOpenRuns(this.#db).reduce((first, r) => Math.min(first, r.deadline_at ?? Infinity), Infinity);
-      const nextSend = this.#sender === undefined
-        ? Math.max(this.#senderRetryAt, db.nextOutboxTime(this.#db, at) ?? (this.#senderRetryAt || Infinity)) : Infinity;
+      for (const lane of LANES) this.#startSender(lane, at);
+      const open = db.listOpenRuns(this.#db);
+      const openIds = new Set(open.map((run) => run.id));
+      for (const id of this.#failedDeadlines.keys()) if (!openIds.has(id)) this.#failedDeadlines.delete(id);
+      const deadline = open.reduce((first, run) => Math.min(first, this.#deadlineWake(run)), Infinity);
+      const nextSend = Math.min(...LANES.map((lane) => {
+        const { pending, retryAt } = this.#lanes[lane];
+        return pending === undefined
+          ? Math.max(retryAt, db.nextOutboxTime(this.#db, at, lane) ?? (retryAt || Infinity)) : Infinity;
+      }));
       const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
-      const next = Math.min(deadline, nextSafety, nextSend, this.#renewAt);
+      const next = Math.min(this.#scheduleRetryAt || deadline, nextSafety, nextSend, this.#renewAt);
       if (this.#active && Number.isFinite(next)) this.#arm(next);
     } catch (error) {
       this.#reportError(error);
       if (this.#active) this.#arm(Math.min(at + this.#safetyInterval, Math.max(at + 1_000, this.#renewAt)));
     }
+  }
+
+  #startSender(lane: db.OutboxLane, at: number): void {
+    const sender = this.#lanes[lane];
+    if (sender.pending !== undefined || sender.retryAt > at) return;
+    if (sender.retryAt !== 0) {
+      this.#outbox.recover(lane);
+      sender.retryAt = 0;
+    }
+    const row = db.nextDueOutbox(this.#db, at, lane);
+    if (row === undefined) return;
+    sender.pending = this.#outbox.process(row)
+      .catch((error: unknown) => {
+        this.#reportError(error);
+        if (!this.#active) return;
+        try {
+          this.#outbox.defer(row);
+        } catch (deferError) {
+          sender.retryAt = this.#clock.now() + this.#safetyInterval;
+          this.#reportError(deferError);
+        }
+      })
+      .finally(() => {
+        sender.pending = undefined;
+        this.wake();
+      });
   }
 
   #arm(at: number): void {
@@ -273,26 +304,62 @@ export class EngineLoop {
     }
   }
 
+  #tryItem(failure: ProcessingFailed, at: number, process: () => void): boolean {
+    try {
+      db.transaction(this.#db, process);
+      return true;
+    } catch (error) {
+      this.#reportError(error);
+      if (!this.#active) throw error;
+      db.transaction(this.#db, () => { this.#apply(failure, at, "engine"); });
+      return false;
+    }
+  }
+
+  #deadlineWake(run: db.RunRow): number {
+    const failed = this.#failedDeadlines.get(run.id);
+    if (failed !== undefined && failed.deadline === run.deadline_at) return failed.retryAt;
+    return run.deadline_at ?? Infinity;
+  }
+
+  #processDeadlines(runs: readonly db.RunRow[], at: number): void {
+    const dueRuns = new Map(runs.filter((run) => this.#deadlineWake(run) <= at).map((run) => [run.id, run]));
+    for (const fact of due([...dueRuns.values()], at)) {
+      const run = dueRuns.get(fact.run_id)!;
+      const ok = this.#tryItem({ type: "ProcessingFailed", item: "deadline", card_id: run.card_id }, at,
+        () => { this.#apply(fact, at, "timer"); });
+      if (ok) this.#failedDeadlines.delete(run.id);
+      else this.#failedDeadlines.set(run.id, { deadline: fact.deadline_at, retryAt: at + this.#safetyInterval });
+    }
+  }
+
   #schedule(at: number): void {
-    // Keep the slot snapshot and its grants under one write lock. Each fact writes its own audit and change list.
+    // Keep the slot snapshot and grants under one write lock. Individual facts get independent savepoints.
     db.transaction(this.#db, () => {
       this.#assertOwner();
-      const policy = this.#policy();
-      for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at, policy);
-      for (const fact of due(db.listOpenRuns(this.#db), at)) this.#apply(fact, at, policy, "timer");
+      this.#processDeadlines(db.listOpenRuns(this.#db), at);
+      for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at);
       const { views, slots, loads } = buildSchedule(this.#db);
-      const result = assign(views.map((view) => want(view, policy)), slots, loads, policy);
-      for (const fact of [...result.grants, ...result.impossible, ...result.stuck]) this.#apply(fact, at, policy, "scheduler");
+      const result = assign(views.map((view) => want(view, this.#policy(view.card?.project_id))), slots, loads, this.#policy());
+      for (const fact of [...result.grants, ...result.impossible, ...result.stuck]) {
+        const subject = "card_id" in fact ? { card_id: fact.card_id } : { batch_id: fact.batch_id };
+        this.#tryItem({ type: "ProcessingFailed", item: "schedule", ...subject }, at,
+          () => { this.#apply(fact, at, "scheduler"); });
+      }
     });
   }
 
-  #consumeReport(run: db.RunRow, at: number, policy: Policy, externalRef?: string): void {
+  #consumeReport(run: db.RunRow, at: number, externalRef?: string): void {
     if (run.report_id === null || run.report_applied_at !== null) return;
-    const fact = reportedFact(readStoredAgentReport(run));
-    const result = this.#apply({ ...fact, external_ref: externalRef }, at, policy, "inbox");
-    if (result.reason === "late" && run.late_report_result === null) {
-      db.recordEvent(this.#db, { kind: "RunReportedLate", actor: "engine", at, card_id: run.card_id, run_id: run.id });
-    }
+    this.#processDeadlines([run], at);
+    this.#tryItem({ type: "ProcessingFailed", item: "report", card_id: run.card_id }, at, () => {
+      const fact = reportedFact(readStoredAgentReport(db.getRun(this.#db, run.id)!));
+      const result = this.#apply({ ...fact, external_ref: externalRef }, at, "inbox");
+      if (result.reason !== "late" && result.reason !== "applied") throw new Error("Stored report could not be applied.");
+      if (result.reason === "late" && run.late_report_result === null) {
+        db.recordEvent(this.#db, { kind: "RunReportedLate", actor: "engine", at, card_id: run.card_id, run_id: run.id });
+      }
+    });
     db.markRunReportApplied(this.#db, run.report_id, at);
   }
 
@@ -322,7 +389,7 @@ export class EngineLoop {
             this.#shutdown!.signal.throwIfAborted();
             this.#assertOwner();
           },
-          applyFact: (fact) => applyTaskFact(this.#db, fact, at, this.#policy()),
+          applyFact: (fact) => applyTaskFact(this.#db, fact, at, (projectId) => this.#policy(projectId)),
         });
         this.wake();
       });

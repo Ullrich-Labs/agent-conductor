@@ -43,6 +43,7 @@ export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
   task_closed: ["wait_for_pr", "drop"],
   task_issue_access: [],
   delivery_unclear: ["acknowledge"],
+  processing_failed: ["acknowledge"],
 };
 
 /** Options that are links in the screen; deciding them is refused. */

@@ -11,9 +11,10 @@ export function ownsLoop(db: Db, ownerId: string, now: number): boolean {
     WHERE id = 1 AND owner_id = :ownerId AND expires_at > :now`, { ownerId, now }) !== undefined;
 }
 
-export function renewLoopOwner(db: Db, ownerId: string, now: number, expiresAt: number): boolean {
+/** The recorded owner may renew after a pause unless another owner has taken the lease. */
+export function renewLoopOwner(db: Db, ownerId: string, expiresAt: number): boolean {
   return run(db, `UPDATE engine_loop_owner SET expires_at = :expiresAt
-    WHERE id = 1 AND owner_id = :ownerId AND expires_at > :now`, { ownerId, now, expiresAt }) === 1;
+    WHERE id = 1 AND owner_id = :ownerId`, { ownerId, expiresAt }) === 1;
 }
 
 export function releaseLoopOwner(db: Db, ownerId: string): void {

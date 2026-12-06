@@ -3,6 +3,7 @@ import type { PortCall } from "./call.ts";
 import type { Fact } from "../engine/index.ts";
 import { reportInstructions } from "../runtime/report-instructions.ts";
 import { isReportRole } from "../runtime/report-schema.ts";
+import { GitHubRateLimitError, GitHubRequestError } from "../task-source/github.ts";
 import { RuntimeError, type RuntimeRun, type RuntimeStart } from "../runtime/runtime.ts";
 import { observedStatus, runtimeHandle, type RunRuntime } from "./runtime.ts";
 import type {
@@ -149,11 +150,11 @@ export class Outbox {
   }
 
   /** Run at process start, before the sole sender can take work. */
-  recover(): void {
+  recover(lane?: db.OutboxLane): void {
     const { db: conn, clock, apply } = this.#options;
     const at = clock.now();
     this.#write(() => {
-      for (const row of db.interruptedEngineActions(conn)) {
+      for (const row of db.interruptedEngineActions(conn, lane)) {
         const run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
         if (run !== undefined && startsRun(row, run)) {
           if (db.settleClosedStart(conn, run, at)) continue;
@@ -196,7 +197,7 @@ export class Outbox {
       if (!db.moveOutbox(conn, row.id, "pending", "sending", { attempts, next_attempt_at: null })) return;
       const run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
       const action = readAction(conn, row, run);
-      if (action === null || attempts > this.#options.maxAttempts) {
+      if (action === null || (action.kind !== "cancel" && attempts > this.#options.maxAttempts)) {
         db.moveOutbox(conn, row.id, "sending", "failed", {
           attempts: current.attempts, last_error: action === null ? "unsupported_action" : "attempts_used",
         });
@@ -287,6 +288,10 @@ export class Outbox {
       if (error instanceof RuntimeError && error.kind !== "unclear") {
         return { state: "refused", error_class: error.kind === "refused" ? "transient" : "permanent" };
       }
+      if ((action.kind === "comment" || action.kind === "label") && error instanceof GitHubRequestError) {
+        if (error instanceof GitHubRateLimitError || error.status === 429) return { state: "refused", error_class: "transient" };
+        if ([400, 401, 403, 404, 422].includes(error.status)) return { state: "refused", error_class: "permanent" };
+      }
       return { state: "unclear" };
     }
   }
@@ -375,16 +380,10 @@ export class Outbox {
       if (action.kind === "comment") {
         if (taskSource === undefined) return { state: "unclear" };
         const found = await call((signal) => taskSource.findComment(action.repo, action.issue, marker, signal));
-        return found === null ? { state: "not_found" } : { state: "found", value: undefined };
+        return found === null ? { state: "unclear" } : { state: "found", value: undefined };
       }
-      if (action.kind === "label") {
-        if (taskSource === undefined) return { state: "unclear" };
-        const { issues } = await call((signal) => taskSource.readChanges(action.repo, null, { issues: [action.issue], pullRequests: [] }, signal));
-        const labels = issues.find((issue) => issue.number === action.issue)?.labels;
-        if (labels === undefined) return { state: "unclear" };
-        const present = labels.some((label) => label.toLowerCase() === action.label.toLowerCase());
-        return present === action.present ? { state: "found", value: undefined } : { state: "not_found" };
-      }
+      // An issue snapshot cannot prove an older label write completed, even when the label already matches.
+      if (action.kind === "label") return { state: "unclear" };
       if (action.kind === "start") {
         const found = await runtime.lookup(action.run);
         return found === undefined ? { state: "not_found" } : { state: "found", value: found };
@@ -393,8 +392,9 @@ export class Outbox {
         return await runtime.wasSent(action.run, marker) ? { state: "found", value: undefined } : { state: "not_found" };
       }
       const found = await runtime.status(action.run);
-      // A live status cannot rule out a cancel request that is still in flight.
-      return found?.observation.status === "gone" ? { state: "found", value: undefined } : { state: "unclear" };
+      if (found?.observation.status === "gone") return { state: "found", value: undefined };
+      // Cancelling this exact logical run again is safe, including while the first request is in flight.
+      return found?.observation.status === "running" ? { state: "not_found" } : { state: "unclear" };
     } catch {
       return { state: "unclear" };
     }
@@ -404,7 +404,7 @@ export class Outbox {
     row: db.OutboxRow, from: "sending" | "unknown", at: number, attempts: number, final: boolean, reason: string,
   ): void {
     const { db: conn, maxAttempts, retryBaseMs, safetyIntervalMs } = this.#options;
-    const retry = !final && attempts < maxAttempts;
+    const retry = !final && (row.kind === "cancel" || attempts < maxAttempts);
     const delay = Math.min(safetyIntervalMs, retryBaseMs * 2 ** Math.max(0, attempts - 1));
     db.moveOutbox(conn, row.id, from, retry ? "pending" : "failed", {
       next_attempt_at: retry ? at + delay : null, last_error: reason,

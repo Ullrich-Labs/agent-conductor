@@ -71,7 +71,8 @@ export type NeedKind =
   | "awaiting_pr"
   | "task_closed"
   | "task_issue_access"
-  | "delivery_unclear";
+  | "delivery_unclear"
+  | "processing_failed";
 
 // The card view ------------------------------------------------------------------------------------------------
 
@@ -336,7 +337,13 @@ export interface BatchStuck {
   cards: { card_id: Id; reason: WaitReason }[];
 }
 
+export type ProcessingFailed = {
+  type: "ProcessingFailed";
+  item: "report" | "deadline" | "schedule" | "observation";
+} & ({ card_id: Id } | { batch_id: Id });
+
 export type Fact =
+  | ProcessingFailed
   | StartSending
   | StartConfirmed
   | StartRefused

@@ -306,6 +306,8 @@ export class World {
       case "PullRequestObserved":
       case "TaskChanged":
       case "TaskIssueAccessChanged":
+      case "ProcessingFailed":
+        return "card_id" in fact ? this.cardView(fact.card_id) : this.emptyView(fact.batch_id);
       case "OutboxLookupExhausted":
       case "Granted":
       case "CannotPlace":

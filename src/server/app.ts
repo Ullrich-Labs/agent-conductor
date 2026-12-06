@@ -1,8 +1,9 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type KeyProbe, type MasterKeys } from "../auth/index.ts";
 import { RequestError } from "../auth/http.ts";
 import { all, getSettingValue, type Db, type Synchronous } from "../db/index.ts";
-import { EngineLoop, systemClock, type Clock, type LoopOptions } from "../loop/index.ts";
+import { EngineLoop, LoopLeaseBusy, systemClock, type Clock, type LoopOptions } from "../loop/index.ts";
 import type { Choices } from "../settings/contract.ts";
 import { readPolicy } from "./board-rows.ts";
 import { CommandRefusal } from "./command-error.ts";
@@ -12,13 +13,14 @@ import { batchCommand, decide } from "./now-commands.ts";
 import type { AgentLink } from "./now-view.ts";
 import { finishSettingsTest, settingsCommand, settingsCommandId } from "./settings-commands.ts";
 import type { SettingsChecks } from "./settings-checks.ts";
-import { CONNECTIONS, DEFAULT_CHOICES, type TestOutcome } from "./settings-data.ts";
+import { CONNECTIONS, DEFAULT_CHOICES, projectPolicy, type TestOutcome } from "./settings-data.ts";
 import { storedTaskSource } from "./task-source.ts";
 import { createSettingsWorker } from "./settings-worker.ts";
 
 const SETTINGS_COMMAND = "/api/settings/command";
 const NOW_COMMAND = /^\/api\/(needs|batches)\/([1-9][0-9]*)\/(decide|command)$/;
 const TEST_TIMEOUT_MS = 60_000;
+const STARTUP_WAIT_MS = 35_000;
 
 export interface AppOptions extends HttpOptions {
   timezone?: string;
@@ -27,7 +29,7 @@ export interface AppOptions extends HttpOptions {
   asset?: (url: string) => { type: string; body: string | Buffer } | undefined;
   agentLink?: AgentLink;
   settingsChecks?: SettingsChecks;
-  engine?: Omit<LoopOptions, "db" | "clock"> & { clock?: Clock };
+  engine?: Omit<LoopOptions, "db" | "clock"> & { clock?: Clock; startupWaitMs?: number };
   taskSourceFetch?: typeof fetch;
 }
 
@@ -41,9 +43,11 @@ export function createApp(db: Db, options: AppOptions) {
     [CONNECTIONS[1].secretName, options.settingsChecks?.runtime],
   ]), now);
   const engineOptions = options.engine;
+  const startup = new AbortController();
+  let starting: Promise<void> | undefined;
   const loop = engineOptions && new EngineLoop({
     ...engineOptions, db, clock: engineOptions.clock ?? { ...systemClock, now },
-    policy: engineOptions.policy ?? (() => readPolicy(db)),
+    policy: engineOptions.policy ?? ((_id, projectId) => projectPolicy(db, readPolicy(db), projectId)),
     taskSource: engineOptions.taskSource ?? (keyStore && storedTaskSource(db, keyStore, options.taskSourceFetch)),
   });
   function write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
@@ -93,7 +97,8 @@ export function createApp(db: Db, options: AppOptions) {
           write(() => nowCommand(db, id, body, context.require("operator").userId, now()));
         } else {
           const id = settingsCommandId(body);
-          write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id), id);
+          write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id,
+            loop && ((host_id, enabled) => { loop.accept({ type: "HostChanged", host_id, enabled }, "settings"); })), id);
           if (body.command === "test") void worker?.wake();
         }
       });
@@ -127,14 +132,31 @@ export function createApp(db: Db, options: AppOptions) {
 
   const timer = setInterval(tick, BEAT_MS).unref();
   void worker?.wake();
+  async function startLoop(): Promise<void> {
+    if (!loop) return;
+    const deadline = performance.now() + (engineOptions?.startupWaitMs ?? STARTUP_WAIT_MS);
+    for (;;) {
+      startup.signal.throwIfAborted();
+      try {
+        loop.start();
+        return;
+      } catch (error) {
+        const remaining = deadline - performance.now();
+        if (!(error instanceof LoopLeaseBusy) || remaining <= 0) throw error;
+        await delay(Math.min(250, remaining), undefined, { signal: startup.signal });
+      }
+    }
+  }
+
   return {
     handler,
-    start: () => loop?.start(),
+    start: () => starting ??= startLoop(),
     write,
     setRuntimeHealth: live.setRuntimeHealth,
     completeTest,
     tick,
     close() {
+      startup.abort();
       clearInterval(timer);
       worker?.close();
       live.close();

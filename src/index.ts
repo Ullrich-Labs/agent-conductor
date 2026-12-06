@@ -6,6 +6,7 @@ import { getHost, openDatabase, type Db, type HostRow } from "./db/index.ts";
 import { createAgentReports, REPORT_PATH, T3CodeRuntime, type T3CodeTransport } from "./runtime/index.ts";
 import { createApp, type AppOptions } from "./server/app.ts";
 import { loadAssets } from "./server/assets.ts";
+import { stopServing } from "./server/shutdown.ts";
 import { createSettingsChecks } from "./server/settings-checks.ts";
 
 type TransportFactory = (host: HostRow) => T3CodeTransport;
@@ -87,8 +88,7 @@ async function start(): Promise<void> {
     function stop() {
       if (stopping) return;
       stopping = true;
-      const stopped = Promise.resolve(app.close()).catch(() => { process.exitCode = 1; });
-      server.close(() => { void stopped.then(() => db.close()); });
+      void stopServing(server, app.close).finally(() => db.close()).catch(() => { process.exitCode = 1; });
     }
     server.once("error", () => {
       console.error("The app could not listen on the configured address.");
@@ -98,15 +98,15 @@ async function start(): Promise<void> {
     process.once("SIGTERM", stop);
     process.once("SIGINT", stop);
     server.listen(port, host, () => {
-      try {
+      if (stopping) return;
+      void app.start().then(() => {
+        if (!stopping) console.log(`The app is listening on port ${port}.`);
+      }).catch(() => {
         if (stopping) return;
-        app.start();
-        console.log(`The app is listening on port ${port}.`);
-      } catch {
         console.error("The engine loop could not start.");
         process.exitCode = 1;
         stop();
-      }
+      });
     });
   } catch (error) {
     db.close();

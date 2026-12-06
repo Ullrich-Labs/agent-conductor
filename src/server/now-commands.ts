@@ -2,8 +2,9 @@ import { getNeedsOwner, recordEvent, recordOwnerAction, type Db } from "../db/in
 import { apply, LINK_OPTIONS, type BatchCommand, type OwnerDecision } from "../engine/index.ts";
 import { readBoardRows } from "./board-rows.ts";
 import { isId, refuse } from "./command-error.ts";
+import { notifyDependents } from "../loop/facts.ts";
 import { writeEngineChanges } from "../loop/changes.ts";
-import { projectRules } from "./settings-data.ts";
+import { projectPolicy } from "./settings-data.ts";
 
 type Body = Record<string, unknown>;
 
@@ -41,8 +42,7 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision, cardId: number
   batchId: number | undefined, userId: number, at: number): void {
   const rows = readBoardRows(db);
   const view = rows.view(cardId, batchId);
-  const project = rows.projects.find((p) => p.id === (view.card?.project_id ?? view.batch?.project_id));
-  const policy = project ? { ...rows.policy, max_fix_rounds: projectRules(db, project, rows.policy).maxFixRounds } : rows.policy;
+  const policy = projectPolicy(db, rows.policy, view.card?.project_id ?? view.batch?.project_id);
   const result = apply(view, fact, at, policy);
   if (result.reason !== "applied") {
     if (result.reason === "empty_batch") refuse(409, "Add cards to the batch first.");
@@ -58,4 +58,5 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision, cardId: number
     needs_owner_id: decision ? fact.need_id : null, at, detail });
   recordEvent(db, { at, kind, card_id: cardId, actor, data: detail });
   writeEngineChanges(db, result.changes, at, actor);
+  notifyDependents(db, result.changes, at, (projectId) => projectPolicy(db, rows.policy, projectId));
 }

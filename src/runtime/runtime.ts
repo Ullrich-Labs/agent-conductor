@@ -47,7 +47,7 @@ export interface AgentRuntime {
   status(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeObservation>;
   /** The explicit agent report, if accepted by the app. */
   result(handle: RuntimeHandle): Promise<AgentReport | undefined>;
-  /** Success confirms the run cannot keep executing. */
+  /** Idempotent for this logical run. Success confirms the run cannot keep executing. */
   cancel(handle: RuntimeHandle, signal?: AbortSignal): Promise<void>;
   /** An empty result is definitive. An unresolved or failed lookup throws. Includes retained ended runs. */
   list(launchKey: string, signal?: AbortSignal): Promise<readonly RuntimeRun[]>;

@@ -121,7 +121,7 @@ function startTest(db: Db, body: Body, at: number, commandId: string | undefined
 export function settingsCommand(db: Db, context: RequestContext, body: Body, current: {
   projects: { id: number; rules: RulesDefaults }[];
 }, choices: Choices, keyStore: ReturnType<typeof createKeyStore> | undefined, at: number,
-commandId: string | undefined): void {
+commandId: string | undefined, hostChanged?: (id: number, enabled: boolean) => void): void {
   const actor = context.require("viewer");
   const name = body.command as CommandName;
   if (typeof name !== "string" || !COMMAND_NAMES.has(name)) refuse(400, "Unknown command.");
@@ -174,7 +174,9 @@ commandId: string | undefined): void {
       const name = string(body, "name").trim();
       if (!SERVER_NAME.test(name)) refuse(422, "Use 1 to 40 lower-case letters, digits and dashes.", "name");
       if (listHosts(db).some((h) => h.name === name)) refuse(409, "A server with that name exists.", "name");
-      addHostWithSlots(db, name, desiredSlots(body, choices), at, by);
+      const slots = desiredSlots(body, choices);
+      const id = addHostWithSlots(db, name, slots, at, by);
+      if (SLOT_ROLES.some((role) => slots[role] > 0)) hostChanged?.(id, true);
       return;
     }
     case "server.edit": {
@@ -189,6 +191,9 @@ commandId: string | undefined): void {
       }
       if (SLOT_ROLES.every((role) => all.filter((row) => row.role === role).length === slots[role])) refuse(409, NOTHING);
       editHostSlots(db, host.id, slots, at, by);
+      if (host.enabled && SLOT_ROLES.some((role) => slots[role] > all.filter((row) => row.role === role).length)) {
+        hostChanged?.(host.id, true);
+      }
       return;
     }
     case "server.set_enabled": {
@@ -197,6 +202,7 @@ commandId: string | undefined): void {
       const on = enabled(body);
       if (on === Boolean(host.enabled)) refuse(409, NOTHING);
       setHostEnabled(db, host.id, on, at, by);
+      hostChanged?.(host.id, on);
       recordEvent(db, { at, kind: "host.changed", actor: `user:${by}`, data: { host_id: host.id, enabled: on } });
       return;
     }

@@ -1,11 +1,13 @@
 import * as db from "../db/index.ts";
-import { apply, type ApplyResult, type Fact, type Policy } from "../engine/index.ts";
+import { apply, type ApplyResult, type Change, type Fact, type Policy } from "../engine/index.ts";
 import type { TaskFact } from "../task-source/sync.ts";
 import { writeEngineChanges } from "./changes.ts";
 import { buildView } from "./view.ts";
 
+export type FactPolicy = Policy | ((projectId?: number) => Policy);
+
 /** In a write transaction, so audit, view, and changes all see the same state. */
-export function applyFact(conn: db.Db, fact: Fact, at: number, policy: Policy, actor: string): ApplyResult {
+export function applyFact(conn: db.Db, fact: Fact, at: number, policy: FactPolicy, actor: string): ApplyResult {
   if (fact.type !== "HostChanged") return applyToSubject(conn, fact, at, policy, actor);
   const entries = db.listOpenNeedsOwner(conn).filter((need) => need.kind === "cannot_place" && need.card_id !== null);
   const results = fact.enabled ? entries.map((need) => applyToSubject(conn, fact, at, policy, actor, need.card_id!)) : [];
@@ -32,18 +34,19 @@ function subject(conn: db.Db, fact: Fact) {
     };
   }
   if (fact.type === "PullRequestObserved") return { cardId: fact.card_id, prNumber: fact.number };
-  if (fact.type === "BatchCommand" || fact.type === "BatchStuck") {
+  if (fact.type === "BatchCommand" || fact.type === "BatchStuck" || (fact.type === "ProcessingFailed" && "batch_id" in fact)) {
     return { batchId: fact.batch_id, cardId: fact.type === "BatchCommand" ? fact.card_id : undefined };
   }
   return { cardId: "card_id" in fact ? fact.card_id : undefined };
 }
 
 function applyToSubject(
-  conn: db.Db, fact: Fact, at: number, policy: Policy, actor: string, cardIdOverride?: number, recorded = false,
+  conn: db.Db, fact: Fact, at: number, policy: FactPolicy, actor: string, cardIdOverride?: number, recorded = false,
 ): ApplyResult {
   const target = subject(conn, fact);
   const view = buildView(conn, { ...target, cardId: cardIdOverride ?? target.cardId });
-  const result = apply(view, fact, at, policy);
+  const current = typeof policy === "function" ? policy(view.card?.project_id ?? (target.batchId === undefined ? undefined : db.getBatch(conn, target.batchId)?.project_id)) : policy;
+  const result = apply(view, fact, at, current);
   if (!recorded) {
     // Reports are stored on their run when accepted. The audit keeps the key and disposition even for invalid reports.
     const detail = fact.type === "RunReported" ? { launch: fact.launch_key } : fact;
@@ -57,7 +60,13 @@ function applyToSubject(
       needs_owner_id: fact.need_id, at, detail: { option: fact.option } });
   }
   writeEngineChanges(conn, result.changes, at, actor);
-  for (const change of result.changes) {
+  notifyDependents(conn, result.changes, at, policy);
+  return result;
+}
+
+/** Apply dependent-card facts within the transaction that changed the dependency. */
+export function notifyDependents(conn: db.Db, changes: readonly Change[], at: number, policy: FactPolicy): void {
+  for (const change of changes) {
     if (change.type !== "card_stage") continue;
     if (change.to !== "dropped" && change.to !== "done") continue;
     const dependents = db.all<{ card_id: number }>(conn, `SELECT card_id FROM card_dependency
@@ -66,11 +75,10 @@ function applyToSubject(
       applyToSubject(conn, { type: "TaskChanged", card_id, closed: false }, at, policy, "engine");
     }
   }
-  return result;
 }
 
 /** syncProjectTasks already wrote the source observation and its event in this transaction. */
-export function applyTaskFact(conn: db.Db, fact: TaskFact, at: number, policy: Policy): undefined {
+export function applyTaskFact(conn: db.Db, fact: TaskFact, at: number, policy: FactPolicy): undefined {
   const card_id = fact.cardId;
   let engineFact: Fact;
   switch (fact.kind) {

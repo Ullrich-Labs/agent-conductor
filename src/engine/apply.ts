@@ -527,6 +527,18 @@ function handle(d: Draft, fact: Fact): Outcome {
       }
       return null;
     }
+    case "ProcessingFailed": {
+      if (!["report", "deadline", "schedule", "observation"].includes(fact.item)) return "invalid";
+      const reason = `The engine could not process this ${fact.item}.`;
+      if ("card_id" in fact) {
+        if (d.card?.id !== fact.card_id) return "no_card";
+        d.openNeed("processing_failed", reason);
+      } else {
+        if (d.batch?.id !== fact.batch_id) return "batch_mismatch";
+        d.openBatchNeed("processing_failed", reason);
+      }
+      return null;
+    }
     case "OutboxLookupExhausted": {
       if (d.card === null) return "no_card";
       if (fact.card_id !== d.card.id) return "wrong_card";

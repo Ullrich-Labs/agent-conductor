@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer, get } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
 import {
-  acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getNeedsOwner, getOpenRun, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOutboxInState,
-  listOwnerActions, moveOutbox, openDatabase, readTransaction, reserveRun, setCardWaitingOn, transitionRun, type Db,
+  acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getNeedsOwner, getOpenRun, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOpenNeedsOwner, listOutboxInState,
+  listOwnerActions, moveOutbox, openDatabase, putSecret, readTransaction, reserveRun, setCardWaitingOn, transitionRun, writeSettingValue, type Db,
 } from "../src/db/index.ts";
+import { acquireLoopOwner } from "../src/db/loop-owner.ts";
 import { createConfiguredApp } from "../src/index.ts";
 import { createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, type RuntimeStart } from "../src/runtime/index.ts";
 import { applyOps } from "../src/now/apply.ts";
@@ -17,6 +20,9 @@ import { applySettingsOps } from "../src/settings/apply.ts";
 import type { SettingsMessage, SettingsSnapshot } from "../src/settings/contract.ts";
 import { SETTINGS_SCENARIOS } from "../src/settings/sample/scenarios.ts";
 import { assemble as sampleSettings, CHOICES } from "../src/settings/sample/world.ts";
+import { CONNECTIONS } from "../src/server/settings-data.ts";
+import { stopServing } from "../src/server/shutdown.ts";
+import { storedTaskSource } from "../src/server/task-source.ts";
 import { dayStartAt } from "../src/server/now-view.ts";
 import { renderSettingsPage } from "../src/web/settings-view.ts";
 import { cursor, dispatch, fixture, ORIGIN, session } from "./support/server-http.ts";
@@ -628,7 +634,7 @@ test("the configured server starts the engine and consumes scoped reports throug
         } } : { engine: { runtime } }),
       }, { APP_REPORT_SIGNING_KEY: encoded });
       t.after(async () => { await app.close(); db.close(); });
-      app.start();
+      await app.start();
       assert.equal((await dispatch(app.handler, `/api/batches/${batch}/command`, {
         ...admin, method: "POST", body: { command: "start" },
       })).statusCode, 202);
@@ -657,4 +663,124 @@ test("the configured server starts the engine and consumes scoped reports throug
       assert.equal(getCard(db, card)?.pr_number, 4);
     });
   }
+});
+
+function engineServer(t: TestContext, options: { now?: () => number; startupWaitMs?: number } = {}) {
+  const db = openDatabase(":memory:");
+  const admin = session(db, "engine-admin", "admin", FIXED_CLOCK);
+  const project = insertProject(db, { name: "example", repo: "example/work" }, FIXED_CLOCK);
+  const card = newCard(db, FIXED_CLOCK, 1);
+  const worker = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+  const reviewer = insertHost(db, { name: "reviewer" }, FIXED_CLOCK, null);
+  addSlot(db, worker, "worker", FIXED_CLOCK, null);
+  addSlot(db, reviewer, "reviewer", FIXED_CLOCK, null);
+  const batch = insertBatch(db, { project_id: project, name: "Batch", parallel_limit: 1 }, FIXED_CLOCK);
+  addCardToBatch(db, { batch_id: batch, card_id: card, position: 0 }, FIXED_CLOCK);
+  const material = randomBytes(32);
+  const encoded = material.toString("base64");
+  const app = createConfiguredApp(db, {
+    origins: [ORIGIN], now: options.now ?? (() => FIXED_CLOCK),
+    engine: { runtime: new FakeAgentRuntime(), startupWaitMs: options.startupWaitMs },
+  }, { APP_REPORT_SIGNING_KEY: encoded });
+  t.after(async () => { await app.close(); db.close(); });
+  const post = (url: string, body: unknown) => dispatch(app.handler, url, { ...admin, method: "POST", body });
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  async function report(result: unknown) {
+    const run = getOpenRun(db, card)!;
+    const { launch_key } = run;
+    const authorization = "Bearer " + createAgentReports(db, material).credential(run.id);
+    assert.equal((await dispatch(app.handler, REPORT_PATH, {
+      method: "POST", headers: { authorization }, sendOrigin: false,
+      body: { version: 1, report_id: randomUUID(), run_id: run.id, card_id: card, launch_key,
+        role: run.kind, status: "done", result },
+    })).statusCode, 204);
+    await settle();
+  }
+  return { db, project, card, worker, batch, app, post, settle, report };
+}
+
+test("configured startup waits for a stale lease and caps the wait for a live owner", async (t) => {
+  let now = FIXED_CLOCK;
+  const f = engineServer(t, { now: () => now, startupWaitMs: 500 });
+  assert.ok(acquireLoopOwner(f.db, "abandoned", now, now + 10));
+  const starting = f.app.start();
+  now += 10;
+  await starting;
+  assert.notEqual(f.db.prepare("SELECT owner_id FROM engine_loop_owner").get()?.owner_id, "abandoned");
+
+  const other = engineServer(t, { startupWaitMs: 15 });
+  assert.ok(acquireLoopOwner(other.db, "live", FIXED_CLOCK, FIXED_CLOCK + 60_000));
+  await assert.rejects(other.app.start(), /already has a running engine loop/);
+});
+
+test("enabling the only worker in Settings clears cannot_place and starts the card", async (t) => {
+  const f = engineServer(t);
+  await f.app.start();
+  const toggle = (enabled: boolean) => f.post("/api/settings/command", { command: "server.set_enabled", id: f.worker, enabled });
+  assert.equal((await toggle(false)).statusCode, 202);
+  assert.equal((await f.post(`/api/batches/${f.batch}/command`, { command: "start" })).statusCode, 202);
+  await f.settle();
+  const need = listOpenNeedsOwner(f.db).find((entry) => entry.kind === "cannot_place")!;
+  assert.ok(need);
+  assert.equal(getOpenRun(f.db, f.card), undefined);
+  assert.equal((await toggle(true)).statusCode, 202);
+  await f.settle();
+  assert.equal(getNeedsOwner(f.db, need.id)?.resolution, "host_enabled");
+  assert.equal(getOpenRun(f.db, f.card)?.state, "running");
+});
+
+test("the live scheduler requires owner approval for a project's first fix when its limit is zero", async (t) => {
+  const f = engineServer(t);
+  writeSettingValue(f.db, `project.${f.project}.rules`, {
+    parallelLimit: 1, maxFixRounds: 0, workModel: "default", reviewModel: "default",
+  }, FIXED_CLOCK, null);
+  await f.app.start();
+  assert.equal((await f.post(`/api/batches/${f.batch}/command`, { command: "start" })).statusCode, 202);
+  await f.settle();
+  const sha = "4".repeat(40);
+  await f.report({ pr_number: 4, head_sha: sha, summary: "Ready for review" });
+  assert.equal(getOpenRun(f.db, f.card)?.kind, "review");
+  await f.report({ verdict: "changes", reviewed_sha: sha, findings: [{ severity: "major", title: "Fix this" }] });
+  const need = listOpenNeedsOwner(f.db).find((entry) => entry.kind === "fix_rounds_used")!;
+  assert.ok(need);
+  assert.equal(getOpenRun(f.db, f.card), undefined);
+  assert.equal((await f.post(`/api/needs/${need.id}/decide`, { optionId: "one_more" })).statusCode, 202);
+  await f.settle();
+  assert.equal(getOpenRun(f.db, f.card)?.kind, "fix");
+});
+
+test("the live GitHub source reads the credential per request even at the same stored revision", async (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const name = CONNECTIONS[0].secretName;
+  putSecret(db, { name, key_version: 1, ciphertext: Buffer.alloc(32), nonce: Buffer.alloc(12) }, FIXED_CLOCK, null);
+  let reads = 0;
+  const headers: (string | null)[] = [];
+  const source = storedTaskSource(db, {
+    async useStored<T>(_name: string, use: (bytes: Uint8Array) => Promise<T>): Promise<T> {
+      return use(Buffer.from(`fixture-${++reads}`));
+    },
+  }, async (_input, init) => {
+    headers.push(new Headers(init?.headers).get("authorization"));
+    return Response.json([]);
+  });
+  await source.findComment("example/tasks", 1, "first");
+  await source.findComment("example/tasks", 1, "second");
+  assert.deepEqual(headers, ["Bearer fixture-1", "Bearer fixture-2"]);
+  assert.equal(reads, 2);
+});
+
+test("the shutdown deadline closes a live HTTP connection even if the app fails to stop", { timeout: 1000 }, async (t) => {
+  const server = createServer(() => {});
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.closeAllConnections());
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const request = get(`http://127.0.0.1:${address.port}/`);
+  const disconnected = new Promise<void>((resolve) => request.once("error", () => resolve()));
+  await once(server, "request");
+  await assert.rejects(stopServing(server, () => new Promise(() => {}), 20), /shutdown deadline/);
+  await disconnected;
+  assert.equal(server.listening, false);
 });

@@ -81,14 +81,14 @@ export function createKeyStore(db: Db, master: MasterKeys, tests: ReadonlyMap<st
     }
   }
 
-  /** Use a configured credential inside the server without exposing it through HTTP or retaining its bytes. */
+  /** Consume the credential bytes synchronously when starting a request. */
   async function useStored<T>(name: string, use: (value: Uint8Array) => Promise<T>): Promise<T | undefined> {
     if (!tests.has(name)) return;
     const row = readSecretForUse(db, name);
     if (row === undefined) return;
     const plaintext = decrypt(row);
     try {
-      return await use(plaintext);
+      return use(plaintext);
     } finally {
       plaintext.fill(0);
     }

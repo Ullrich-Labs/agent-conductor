@@ -192,6 +192,7 @@ const NEED_OPTIONS: Record<NeedKind, string[]> = {
   task_closed: ["wait_for_pr", "drop"],
   task_issue_access: [],
   delivery_unclear: ["acknowledge"],
+  processing_failed: ["acknowledge"],
 };
 
 export function needOptionIds(kind: NeedKind): readonly string[] {

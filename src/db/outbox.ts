@@ -141,8 +141,12 @@ export function listOutboxInState(db: Db, state: OutboxState): OutboxRow[] {
   return all<OutboxRow>(db, "SELECT * FROM outbox WHERE state = :state ORDER BY id", { state });
 }
 
-export function interruptedEngineActions(db: Db): OutboxRow[] {
-  return all<OutboxRow>(db, "SELECT * FROM outbox WHERE state = 'sending' AND kind <> 'settings_test' ORDER BY id");
+export type OutboxLane = "delivery" | "cancel";
+const IN_LANE = "(:lane IS NULL OR (item.kind = 'cancel') = (:lane = 'cancel'))";
+
+export function interruptedEngineActions(db: Db, lane: OutboxLane | null = null): OutboxRow[] {
+  return all<OutboxRow>(db, `SELECT item.* FROM outbox AS item WHERE item.state = 'sending'
+    AND item.kind <> 'settings_test' AND ${IN_LANE} ORDER BY item.id`, { lane });
 }
 
 /** Compare the GitHub issue and label in existing rows as well as newly enqueued ones. */
@@ -156,20 +160,20 @@ export function hasNewerLabelIntent(db: Db, id: number, repo: string, issue: num
 // Wait for older uncertain label writes on the same issue. Other targets can keep sending.
 const READY_OUTBOX = `item.kind <> 'settings_test' AND item.state IN ('pending', 'unknown') AND (item.kind <> 'label' OR NOT EXISTS (
   SELECT 1 FROM outbox AS earlier WHERE earlier.id < item.id AND earlier.kind = 'label'
-    AND earlier.state IN ('sending', 'unknown')
+    AND (earlier.state IN ('sending', 'unknown') OR (earlier.state = 'failed' AND earlier.last_error = 'lookup_unclear'))
     AND json_extract(earlier.payload, '$.repo') = json_extract(item.payload, '$.repo') COLLATE NOCASE
     AND json_extract(earlier.payload, '$.issue') = json_extract(item.payload, '$.issue')
     AND json_extract(earlier.payload, '$.label') = json_extract(item.payload, '$.label') COLLATE NOCASE
 ))`;
 
 /** Earliest pending send or reconciliation that the sender can take. */
-export function nextOutboxTime(db: Db, at: number): number | null {
+export function nextOutboxTime(db: Db, at: number, lane: OutboxLane | null = null): number | null {
   return one<{ next: number | null }>(db, `SELECT min(coalesce(item.next_attempt_at, :at)) AS next
-    FROM outbox AS item WHERE ${READY_OUTBOX}`, { at })!.next;
+    FROM outbox AS item WHERE ${READY_OUTBOX} AND ${IN_LANE}`, { at, lane })!.next;
 }
 
 /** Keep older actions ahead of newer ones when both are due, including actions that need reconciliation. */
-export function nextDueOutbox(db: Db, at: number): OutboxRow | undefined {
-  return one<OutboxRow>(db, `SELECT item.* FROM outbox AS item WHERE ${READY_OUTBOX}
-    AND (item.next_attempt_at IS NULL OR item.next_attempt_at <= :at) ORDER BY item.id LIMIT 1`, { at });
+export function nextDueOutbox(db: Db, at: number, lane: OutboxLane | null = null): OutboxRow | undefined {
+  return one<OutboxRow>(db, `SELECT item.* FROM outbox AS item WHERE ${READY_OUTBOX} AND ${IN_LANE}
+    AND (item.next_attempt_at IS NULL OR item.next_attempt_at <= :at) ORDER BY item.id LIMIT 1`, { at, lane });
 }

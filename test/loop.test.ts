@@ -12,7 +12,7 @@ import {
 } from "../src/loop/index.ts";
 import { FakeT3CodeTransport, RuntimeError, T3CodeRuntime, T3CodeTransportError } from "../src/runtime/index.ts";
 import type { Checkpoint } from "../src/loop/outbox.ts";
-import type { TaskSourceBatch } from "../src/task-source/index.ts";
+import { GitHubRequestError, type TaskSourceBatch } from "../src/task-source/index.ts";
 
 const SHA1 = "1".repeat(40);
 const SHA2 = "2".repeat(40);
@@ -424,6 +424,7 @@ test("status actions look up unclear delivery, back off, and stop at the deliver
   taskSource.postComment = async (_repo, _issue, _body, key) => {
     assert.equal(db.getOutboxByKey(conn, key)?.state, "sending");
     calls.push(`post:${key}`);
+    if (key.endsWith(":missing")) throw new GitHubRequestError(429);
     throw new Error("lost response");
   };
   taskSource.findComment = async (_repo, _issue, key) => {
@@ -437,14 +438,14 @@ test("status actions look up unclear delivery, back off, and stop at the deliver
   await drain();
   assert.equal(db.getOutbox(conn, found)?.state, "sent");
   assert.equal(db.getOutbox(conn, missing)?.state, "pending");
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 3);
   clock.advance(9);
   await drain();
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 3);
   clock.advance(1);
   await drain();
   const key = `task:${first}:missing`;
-  assert.deepEqual(calls.slice(-4), [`post:${key}`, `lookup:${key}`, `post:${key}`, `lookup:${key}`]);
+  assert.deepEqual(calls.filter((call) => call.endsWith(key)), [`post:${key}`, `post:${key}`]);
   assert.equal(db.getOutbox(conn, missing)?.state, "failed");
   assert.equal(db.getOutbox(conn, missing)?.attempts, 2);
   assert.deepEqual(errors, []);
@@ -709,6 +710,7 @@ test("a second connection cannot recover a live claim, and an expired owner cann
   finish(sent("stale"));
   await drain();
   assert.equal(running(other, first).external_ref, "agent-1");
+  assert.equal(db.listCardHistory(other, first).some((event) => event.kind === "StartConfirmed"), false);
   assert.equal(active.errors.length, 1);
   await active.loop.stop();
   assert.throws(() => setup(conn, later, runtime).loop.start(), /already has a running engine loop/);
@@ -821,7 +823,7 @@ test("a delayed add cannot undo a newer remove for the same issue label", async 
   const writes: boolean[] = [];
   taskSource.setLabel = async (_repo, _issue, _label, desired) => {
     writes.push(desired);
-    if (writes.length === 1) throw new Error("label write did not land");
+    if (writes.length === 1) throw new GitHubRequestError(429);
     present = desired;
   };
   taskSource.readChanges = async () => ({
@@ -869,7 +871,7 @@ test("an unresolved label delivery holds only newer intents for that same label"
   });
   clock.advance(100);
   await drain();
-  assert.deepEqual(writes, ["working:true", "reviewed:true", "working:false"]);
+  assert.deepEqual(writes, ["working:true", "reviewed:true"]);
   await loop.stop();
   conn.close();
 });
@@ -1127,6 +1129,275 @@ test("the engine lease recovery leaves the Settings worker's outbox rows alone",
   await drain();
   assert.equal(db.getOutbox(conn, pending!)?.state, "pending");
   assert.equal(db.getOutbox(conn, sending!)?.state, "sending");
+  await loop.stop();
+  conn.close();
+});
+
+test("a paused loop renews its own expired lease and resumes deliveries", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { first } = fixture(conn, clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime(), { ownerLeaseMs: 30 });
+  loop.start();
+  await drain();
+  clock.advance(31);
+  await drain();
+  const id = loop.enqueueStatus(first, "after-pause", { kind: "comment", body: "Ready" })!;
+  await drain();
+  assert.equal(db.getOutbox(conn, id)?.state, "sent");
+  assert.deepEqual(errors, []);
+  await loop.stop();
+  conn.close();
+});
+
+test("heartbeat keeps the lease owned through repeated renewals while the loop is idle", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { loop } = setup(conn, clock, new FakeRuntime(), { ownerLeaseMs: 30 });
+  const later = new FakeClock();
+  const contender = setup(conn, later, new FakeRuntime(), { ownerLeaseMs: 30 });
+  loop.start();
+  await drain();
+  for (let i = 0; i < 5; i++) {
+    clock.advance(10);
+    await drain();
+    later.time = clock.now() + 21;
+    assert.throws(() => contender.loop.start(), /already has a running engine loop/);
+  }
+  await loop.stop();
+  contender.loop.start();
+  await contender.loop.stop();
+  conn.close();
+});
+
+test("safety observations advance a failed running agent and release its slot", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const { loop } = setup(conn, clock, runtime);
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  runtime.status = async () => ({ id: "worker-failed", status: "errored" });
+  clock.advance(100);
+  await drain();
+  assert.equal(db.getRun(conn, run.id)?.state, "failed");
+  assert.deepEqual(db.listRunObservations(conn, run.id), ["worker-failed"]);
+  assert.equal(db.getOpenLease(conn, run.id), undefined);
+  await loop.stop();
+  conn.close();
+});
+
+test("a due deadline is processed before a report found in the same pass", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first, card, worker } = fixture(conn, clock, 2);
+  const second = card(2);
+  db.addSlot(conn, worker, "worker", clock.now(), null);
+  db.addCardToBatch(conn, { batch_id: batchId, card_id: second, position: 1 }, clock.now());
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  persistReport(conn, run, { pr_number: 2, head_sha: SHA1, summary: "Arrived on the deadline" });
+  clock.advance(50);
+  await drain();
+  const events = db.listCardHistory(conn, first);
+  const deadline = events.find((e) => e.kind === "DeadlinePassed" && e.run_id === run.id)!;
+  const reported = events.find((e) => e.kind === "RunReported" && e.actor === "inbox")!;
+  const otherDeadline = db.listCardHistory(conn, second).find((e) => e.kind === "DeadlinePassed")!;
+  assert.ok(deadline.id < reported.id);
+  assert.ok(otherDeadline.id < reported.id);
+  assert.equal(db.getRun(conn, run.id)?.state, "succeeded");
+  await loop.stop();
+  conn.close();
+});
+
+test("closing a dependency immediately notifies a waiting dependent card", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { first, card } = fixture(conn, clock);
+  const dependency = card(2);
+  db.addDependency(conn, first, dependency, clock.now());
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  loop.accept({ type: "TaskChanged", card_id: dependency, closed: true });
+  const entry = db.listOpenNeedsOwnerFor(conn, { card_id: first })[0];
+  assert.equal(entry?.kind, "blocked");
+  assert.deepEqual(JSON.parse(entry.dependency_ids!), [dependency]);
+  conn.close();
+});
+
+test("a missing comment snapshot does not replay a write that can still land", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { first } = fixture(conn, clock);
+  const { loop, taskSource } = setup(conn, clock, new FakeRuntime());
+  let posted = 0;
+  let visible = false;
+  taskSource.postComment = async () => { posted++; throw new Error("reply lost while the write was pending"); };
+  taskSource.findComment = async () => visible ? 42 : null;
+  const id = loop.enqueueStatus(first, "slow-comment", { kind: "comment", body: "Ready" })!;
+  loop.start();
+  await drain();
+  assert.equal(db.getOutbox(conn, id)?.state, "unknown");
+  clock.advance(10);
+  await drain();
+  assert.equal(posted, 1);
+  visible = true;
+  clock.advance(90);
+  await drain();
+  assert.equal(db.getOutbox(conn, id)?.state, "sent");
+  assert.equal(posted, 1);
+  await loop.stop();
+  conn.close();
+});
+
+test("an uncertain label keeps conflicting changes behind it even after escalation", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { first } = fixture(conn, clock);
+  const { loop, taskSource } = setup(conn, clock, new FakeRuntime(), { maxLookupAttempts: 2 });
+  const writes: boolean[] = [];
+  taskSource.setLabel = async (_repo, _issue, _label, present) => {
+    writes.push(present);
+    if (present) throw new Error("older add may still land");
+  };
+  taskSource.readChanges = async () => ({ ...emptyTasks(), issues: [{
+    id: 1, number: 1, updatedAt: clock.now(), state: "open", title: "Task 1",
+    url: "https://github.com/example/tasks/issues/1", labels: [],
+  }] });
+  const add = loop.enqueueStatus(first, "uncertain-add", { kind: "label", label: "working", present: true })!;
+  loop.start();
+  await drain();
+  const remove = loop.enqueueStatus(first, "new-remove", { kind: "label", label: "working", present: false })!;
+  clock.advance(10);
+  await drain();
+  assert.equal(db.getOutbox(conn, remove)?.state, "pending");
+  clock.advance(90);
+  await drain();
+  assert.equal(db.getOutbox(conn, add)?.state, "failed");
+  assert.equal(db.getOutbox(conn, remove)?.state, "pending");
+  assert.deepEqual(writes, [true]);
+  assert.equal(db.listOpenNeedsOwnerFor(conn, { card_id: first })[0]?.kind, "delivery_unclear");
+  await loop.stop();
+  conn.close();
+});
+
+test("a running target allows idempotent cancel retries beyond the ordinary attempt limit", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let attempts = 0;
+  runtime.onCancel = async () => ++attempts <= 4 ? { state: "unclear" } : sent(undefined);
+  const { loop } = setup(conn, clock, runtime);
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA1 });
+  await drain();
+  for (const backoff of [10, 20, 40, 80]) {
+    clock.advance(backoff);
+    await drain();
+  }
+  assert.equal(attempts, 5);
+  assert.equal(db.getRun(conn, run.id)?.state, "cancelled");
+  assert.equal(db.getOutboxByKey(conn, `cancel:${run.launch_key}`)?.state, "sent");
+  await loop.stop();
+  conn.close();
+});
+
+test("a cancel is delivered while an unrelated port call is still hung", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const { loop, taskSource } = setup(conn, clock, runtime);
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  taskSource.postComment = () => new Promise(() => {});
+  const comment = loop.enqueueStatus(first, "hung", { kind: "comment", body: "Still pending" })!;
+  await drain();
+  assert.equal(db.getOutbox(conn, comment)?.state, "sending");
+  loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA1 });
+  await drain();
+  assert.equal(db.getRun(conn, run.id)?.state, "cancelled");
+  assert.equal(db.getOutbox(conn, comment)?.state, "sending");
+  await loop.stop();
+  conn.close();
+});
+
+test("obsolete reminders and cancels are skipped at claim time", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const { loop } = setup(conn, clock, runtime);
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  loop.accept({ type: "RunObserved", run_id: run.id, observation_id: "idle", status: "idle" });
+  loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA1 });
+  loop.accept({ type: "CancelConfirmed", run_id: run.id });
+  await drain();
+  assert.equal(db.getOutboxByKey(conn, `nudge:${run.launch_key}:1`)?.state, "cancelled");
+  assert.equal(db.getOutboxByKey(conn, `cancel:${run.launch_key}`)?.state, "cancelled");
+  assert.equal(runtime.calls.some((call) => /^(report|cancel):/.test(call)), false);
+  await loop.stop();
+  conn.close();
+});
+
+test("a malformed inbox report escalates once while other reports and deliveries progress", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first, card, worker } = fixture(conn, clock, 2);
+  const second = card(2);
+  db.addSlot(conn, worker, "worker", clock.now(), null);
+  db.addCardToBatch(conn, { batch_id: batchId, card_id: second, position: 1 }, clock.now());
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  startBatch(loop, batchId);
+  await drain();
+  const bad = running(conn, first);
+  const good = running(conn, second);
+  persistReport(conn, bad, { pr_number: 0, head_sha: SHA1, summary: "Invalid" });
+  persistReport(conn, good, { pr_number: 2, head_sha: SHA1, summary: "Ready" });
+  const comment = loop.enqueueStatus(second, "ready", { kind: "comment", body: "Ready for review" })!;
+  await drain();
+  assert.equal(db.getRun(conn, good.id)?.state, "succeeded");
+  assert.equal(db.getOutbox(conn, comment)?.state, "sent");
+  assert.equal(db.getRun(conn, bad.id)?.state, "running");
+  assert.equal(db.getRun(conn, bad.id)?.report_applied_at, clock.now());
+  assert.equal(db.listOpenNeedsOwnerFor(conn, { card_id: first })[0]?.kind, "processing_failed");
+  loop.wake();
+  await drain();
+  assert.equal(db.listCardHistory(conn, first).filter((event) => event.kind === "ProcessingFailed").length, 1);
+  await loop.stop();
+  conn.close();
+});
+
+test("a failing deadline rolls back only that fact and leaves the sender and other runs live", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first, card, worker } = fixture(conn, clock, 2);
+  const second = card(2);
+  db.addSlot(conn, worker, "worker", clock.now(), null);
+  db.addCardToBatch(conn, { batch_id: batchId, card_id: second, position: 1 }, clock.now());
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  startBatch(loop, batchId);
+  await drain();
+  const failed = running(conn, first);
+  conn.exec(`CREATE TEMP TRIGGER fail_deadline BEFORE INSERT ON event
+    WHEN NEW.kind = 'DeadlinePassed' AND NEW.run_id = ${failed.id}
+    BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;`);
+  clock.advance(50);
+  const comment = loop.enqueueStatus(second, "working", { kind: "comment", body: "Still working" })!;
+  await drain();
+  assert.equal(db.getRun(conn, failed.id)?.deadline_at, failed.deadline_at);
+  assert.equal(db.listOpenNeedsOwnerFor(conn, { card_id: first })[0]?.kind, "processing_failed");
+  assert.equal(db.listOpenNeedsOwnerFor(conn, { card_id: second })[0]?.kind, "run_overdue");
+  assert.equal(db.getOutbox(conn, comment)?.state, "sent");
   await loop.stop();
   conn.close();
 });

@@ -43,19 +43,27 @@ class GitHubTransportError extends Error {
   }
 }
 
+type WithBearer = (request: (bearer: string) => Promise<Response>) => Promise<Response>;
+
+function authorization(bearer: string): string {
+  if (typeof bearer !== "string" || bearer.length === 0 || bearer.length > MAX_CREDENTIAL_LENGTH ||
+    /[^A-Za-z0-9._~+/=-]/.test(bearer)) throw new TypeError("Invalid GitHub credential");
+  return `Bearer ${bearer}`;
+}
+
 export class GitHubTaskSource implements TaskSource {
-  readonly #authorization: string;
+  readonly #withBearer: WithBearer;
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
   readonly #commentWrites = new Map<string, Promise<void>>();
   #rateLimit: GitHubRateLimitError | null = null;
 
-  constructor(bearer: string, options: { fetch?: typeof fetch; now?: () => number } = {}) {
-    if (typeof bearer !== "string" || bearer.length === 0 || bearer.length > MAX_CREDENTIAL_LENGTH ||
-      /[^A-Za-z0-9._~+/=-]/.test(bearer)) {
-      throw new TypeError("Invalid GitHub credential");
+  constructor(bearer: string | WithBearer, options: { fetch?: typeof fetch; now?: () => number } = {}) {
+    if (typeof bearer === "function") this.#withBearer = bearer;
+    else {
+      authorization(bearer);
+      this.#withBearer = (request) => request(bearer);
     }
-    this.#authorization = `Bearer ${bearer}`;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now ?? Date.now;
   }
@@ -291,19 +299,22 @@ export class GitHubTaskSource implements TaskSource {
     const timeout = AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS);
     let response: Response;
     try {
-      const headers = new Headers({
-        accept: "application/vnd.github+json",
-        authorization: this.#authorization,
-        "x-github-api-version": "2022-11-28",
-      });
-      if (options.etag !== undefined) headers.set("if-none-match", options.etag);
-      if (options.body !== undefined) headers.set("content-type", "application/json");
-      response = await this.#fetch(url, {
-        method: options.method ?? "GET",
-        headers,
-        body: JSON.stringify(options.body),
-        redirect: "manual",
-        signal: options.signal === undefined ? timeout : AbortSignal.any([timeout, options.signal]),
+      response = await this.#withBearer((bearer) => {
+        options.signal?.throwIfAborted();
+        const headers = new Headers({
+          accept: "application/vnd.github+json",
+          authorization: authorization(bearer),
+          "x-github-api-version": "2022-11-28",
+        });
+        if (options.etag !== undefined) headers.set("if-none-match", options.etag);
+        if (options.body !== undefined) headers.set("content-type", "application/json");
+        return this.#fetch(url, {
+          method: options.method ?? "GET",
+          headers,
+          body: JSON.stringify(options.body),
+          redirect: "manual",
+          signal: options.signal === undefined ? timeout : AbortSignal.any([timeout, options.signal]),
+        });
       });
     } catch (error) {
       // Transport errors can echo headers. Never attach the original cause.
