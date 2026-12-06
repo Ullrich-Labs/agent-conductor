@@ -30,10 +30,11 @@ export class T3CodeTransportError extends Error {
   }
 }
 
-/** Boundary for a T3 Code HTTP/CLI bridge. The bridge owns durable launch deduplication. */
+/** Boundary for a T3 Code HTTP/CLI bridge. The bridge owns durable launch and message deduplication. */
 export abstract class T3CodeTransport {
   abstract ensureRun(request: RuntimeStart): Promise<string>;
-  abstract sendToRun(reference: string, message: string): Promise<void>;
+  abstract sendToRun(reference: string, message: string, dedupeKey: string): Promise<void>;
+  abstract wasSentToRun(reference: string, dedupeKey: string): Promise<boolean>;
   abstract readRun(reference: string): Promise<T3CodeRun>;
   abstract findRun(launchKey: string): Promise<T3CodeRun | undefined>;
   abstract stopRun(reference: string): Promise<void>;
@@ -80,8 +81,16 @@ export class T3CodeRuntime implements AgentRuntime {
     });
   }
 
-  send(handle: RuntimeHandle, message: string): Promise<void> {
-    return call(() => this.#transport.sendToRun(handle.reference, message));
+  send(handle: RuntimeHandle, message: string, dedupeKey: string): Promise<void> {
+    return call(() => this.#transport.sendToRun(handle.reference, message, dedupeKey));
+  }
+
+  wasSent(handle: RuntimeHandle, dedupeKey: string): Promise<boolean> {
+    return call(async () => {
+      const sent = await this.#transport.wasSentToRun(handle.reference, dedupeKey);
+      if (typeof sent !== "boolean") throw new RuntimeError("unclear");
+      return sent;
+    });
   }
 
   status(handle: RuntimeHandle): Promise<RuntimeObservation> {

@@ -1,3 +1,4 @@
+import { toUSVString } from "node:util";
 import { FINDING_SEVERITIES } from "../db/enums.ts";
 import type { FixResult, ReviewResult, WorkResult } from "../engine/types.ts";
 
@@ -39,7 +40,11 @@ function integerId(value: unknown): value is number {
 }
 
 function text(value: unknown, bytes: number): value is string {
-  return typeof value === "string" && value.trim() !== "" && Buffer.byteLength(value) <= bytes;
+  return typeof value === "string" && value.trim() !== "" && Buffer.byteLength(value) <= bytes && toUSVString(value) === value;
+}
+
+function reportText(value: unknown, bytes: number): value is string {
+  return text(value, bytes) && !/[\p{Cc}\p{Bidi_Control}]/u.test(value);
 }
 
 function commit(value: unknown): value is string {
@@ -53,7 +58,7 @@ function parseFindings(value: unknown): ReviewResult["findings"] | undefined {
     if (!object(item) || !fields(item, Object.hasOwn(item, "location") ? ["severity", "title", "location"] : ["severity", "title"])) return;
     const severity = FINDING_SEVERITIES.find((level) => level === item.severity);
     const { title, location = null } = item;
-    if (!severity || !text(title, 512) || (location !== null && !text(location, 512))) return;
+    if (!severity || !reportText(title, 512) || (location !== null && !text(location, 512))) return;
     findings.push({ severity, title, location });
   }
   return findings;
@@ -68,14 +73,14 @@ export function parseAgentReport(value: unknown): AgentReport | undefined {
     !integerId(run_id) || !integerId(card_id) || !text(launch_key, 256) || !isReportRole(role) || !object(result)) return;
 
   const envelope = { version, report_id, run_id, card_id, launch_key } as const;
-  if (status === "blocked" && fields(result, ["reason"]) && text(result.reason, 2048)) {
+  if (status === "blocked" && fields(result, ["reason"]) && reportText(result.reason, 2048)) {
     return { ...envelope, role, status, result: { reason: result.reason } };
   }
   if (status !== "done") return;
 
   if (role === "work") {
     const { pr_number, head_sha, summary } = result;
-    if (fields(result, ["pr_number", "head_sha", "summary"]) && integerId(pr_number) && commit(head_sha) && text(summary, 2048)) {
+    if (fields(result, ["pr_number", "head_sha", "summary"]) && integerId(pr_number) && commit(head_sha) && reportText(summary, 2048)) {
       return { ...envelope, role, status, result: { pr_number, head_sha: head_sha.toLowerCase(), summary } };
     }
   } else if (role === "review") {

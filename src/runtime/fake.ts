@@ -6,21 +6,29 @@ import { T3CodeTransport, T3CodeTransportError, type T3CodeFailure, type T3CodeR
 
 interface FakeRun {
   readonly handle: RuntimeHandle;
+  readonly sent: Set<string>;
   observation: RuntimeObservation;
 }
+
+type FakeFailure = RuntimeFailure | "lost-reply";
 
 export class FakeAgentRuntime implements AgentRuntime {
   readonly #runs = new Map<string, FakeRun>();
   readonly #readReport: ReportReader;
   #nextObservation = 0;
-  #startFailure: RuntimeFailure | "lost-reply" | undefined;
+  #startFailure: FakeFailure | undefined;
+  #sendFailure: FakeFailure | undefined;
 
   constructor(readReport: ReportReader = () => undefined) {
     this.#readReport = readReport;
   }
 
-  failNextStart(failure: RuntimeFailure | "lost-reply"): void {
+  failNextStart(failure: FakeFailure): void {
     this.#startFailure = failure;
+  }
+
+  failNextSend(failure: FakeFailure): void {
+    this.#sendFailure = failure;
   }
 
   get starts(): number {
@@ -34,7 +42,7 @@ export class FakeAgentRuntime implements AgentRuntime {
     this.#startFailure = undefined;
     if (failure && failure !== "lost-reply") throw new RuntimeError(failure);
     const handle = { launchKey: request.launchKey, reference: `run-${this.starts + 1}` };
-    this.#runs.set(handle.launchKey, { handle, observation: this.#observe("running") });
+    this.#runs.set(handle.launchKey, { handle, sent: new Set(), observation: this.#observe("running") });
     if (failure === "lost-reply") throw new RuntimeError("unclear");
     return { ...handle };
   }
@@ -56,9 +64,20 @@ export class FakeAgentRuntime implements AgentRuntime {
     run.observation = this.#observe(status);
   }
 
-  async send(handle: RuntimeHandle, message: string): Promise<void> {
-    if (!message) throw new RuntimeError("refused");
+  async send(handle: RuntimeHandle, message: string, dedupeKey: string): Promise<void> {
+    const run = this.#get(handle);
+    if (run.sent.has(dedupeKey)) return;
+    if (!message || !dedupeKey) throw new RuntimeError("refused");
+    const failure = this.#sendFailure;
+    this.#sendFailure = undefined;
+    if (failure && failure !== "lost-reply") throw new RuntimeError(failure);
     this.setStatus(handle, "running");
+    run.sent.add(dedupeKey);
+    if (failure === "lost-reply") throw new RuntimeError("unclear");
+  }
+
+  async wasSent(handle: RuntimeHandle, dedupeKey: string): Promise<boolean> {
+    return this.#get(handle).sent.has(dedupeKey);
   }
 
   async status(handle: RuntimeHandle): Promise<RuntimeObservation> {
@@ -96,31 +115,47 @@ function transportObservation({ handle, observation }: RuntimeRun): T3CodeRun {
   return { reference: handle.reference, phase: PHASES[observation.status], revision: observation.id };
 }
 
+async function transportCall<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error instanceof T3CodeTransportError) throw error;
+    throw new T3CodeTransportError(error instanceof RuntimeError ? FAILURES[error.kind] : "outcome-unknown");
+  }
+}
+
 /** In-memory T3 Code bridge. Reuse the instance to simulate adapter restarts. */
 export class FakeT3CodeTransport extends T3CodeTransport {
-  readonly #backend = new FakeAgentRuntime();
+  readonly #backend: FakeAgentRuntime;
   readonly #handles = new Map<string, RuntimeHandle>();
+
+  constructor(backend = new FakeAgentRuntime()) {
+    super();
+    this.#backend = backend;
+  }
 
   get starts(): number {
     return this.#backend.starts;
   }
 
-  failNextStart(failure: RuntimeFailure | "lost-reply"): void {
+  failNextStart(failure: FakeFailure): void {
     this.#backend.failNextStart(failure);
+  }
+
+  failNextSend(failure: FakeFailure): void {
+    this.#backend.failNextSend(failure);
   }
 
   setStatus(handle: RuntimeHandle, status: RuntimeStatus): void {
     this.#backend.setStatus(handle, status);
   }
 
-  async ensureRun(request: RuntimeStart): Promise<string> {
-    try {
+  ensureRun(request: RuntimeStart): Promise<string> {
+    return transportCall(async () => {
       const handle = await this.#backend.start(request);
       this.#handles.set(handle.reference, handle);
       return handle.reference;
-    } catch (error) {
-      throw new T3CodeTransportError(error instanceof RuntimeError ? FAILURES[error.kind] : "outcome-unknown");
-    }
+    });
   }
 
   #handle(reference: string): RuntimeHandle {
@@ -129,32 +164,35 @@ export class FakeT3CodeTransport extends T3CodeTransport {
     return handle;
   }
 
-  async sendToRun(reference: string, message: string): Promise<void> {
-    try {
-      await this.#backend.send(this.#handle(reference), message);
-    } catch (error) {
-      if (error instanceof T3CodeTransportError) throw error;
-      throw new T3CodeTransportError(error instanceof RuntimeError ? FAILURES[error.kind] : "outcome-unknown");
-    }
+  sendToRun(reference: string, message: string, dedupeKey: string): Promise<void> {
+    return transportCall(() => this.#backend.send(this.#handle(reference), message, dedupeKey));
   }
 
-  async readRun(reference: string): Promise<T3CodeRun> {
-    const handle = this.#handle(reference);
-    return transportObservation({ handle, observation: await this.#backend.status(handle) });
+  wasSentToRun(reference: string, dedupeKey: string): Promise<boolean> {
+    return transportCall(() => this.#backend.wasSent(this.#handle(reference), dedupeKey));
   }
 
-  async findRun(launchKey: string): Promise<T3CodeRun | undefined> {
-    const [run] = await this.#backend.list(launchKey);
-    if (!run) return;
-    this.#handles.set(run.handle.reference, run.handle);
-    return transportObservation(run);
+  readRun(reference: string): Promise<T3CodeRun> {
+    return transportCall(async () => {
+      const handle = this.#handle(reference);
+      return transportObservation({ handle, observation: await this.#backend.status(handle) });
+    });
   }
 
-  async stopRun(reference: string): Promise<void> {
-    await this.#backend.cancel(this.#handle(reference));
+  findRun(launchKey: string): Promise<T3CodeRun | undefined> {
+    return transportCall(async () => {
+      const [run] = await this.#backend.list(launchKey);
+      if (!run) return;
+      this.#handles.set(run.handle.reference, run.handle);
+      return transportObservation(run);
+    });
   }
 
-  async checkHealth(): Promise<boolean> {
-    return (await this.#backend.health()).available;
+  stopRun(reference: string): Promise<void> {
+    return transportCall(() => this.#backend.cancel(this.#handle(reference)));
+  }
+
+  checkHealth(): Promise<boolean> {
+    return transportCall(async () => (await this.#backend.health()).available);
   }
 }

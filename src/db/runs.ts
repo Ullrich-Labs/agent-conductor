@@ -31,6 +31,8 @@ export interface RunRow {
   result: string | null;
   report_id: string | null;
   report_hash: Uint8Array | null;
+  report_applied_at: number | null;
+  late_report_result: string | null;
   error_class: string | null;
   tokens_in: number | null;
   tokens_out: number | null;
@@ -239,10 +241,24 @@ export function getReportReceipt(db: Db, reportId: string): { id: number; report
 }
 
 /** Write the receipt with its result. The caller groups this with the report's findings and audit entry. */
-export function writeRunReport(db: Db, runId: number, reportId: string, hash: Uint8Array, result: object): void {
-  const changed = run(db, `UPDATE run SET report_id = :report_id, report_hash = :hash, result = :result
-    WHERE id = :id AND report_id IS NULL`, { id: runId, report_id: reportId, hash, result: json(result) });
+export function writeRunReport(db: Db, runId: number, reportId: string, hash: Uint8Array, result: object, late: boolean): void {
+  const changed = run(db, `UPDATE run SET report_id = :report_id, report_hash = :hash,
+      result = CASE WHEN :late THEN result ELSE :result END,
+      late_report_result = CASE WHEN :late THEN :result END
+    WHERE id = :id AND report_id IS NULL`, {
+    id: runId, report_id: reportId, hash, result: json(result), late: late ? 1 : 0,
+  });
   if (!changed) throw new Error("Run report receipt could not be written.");
+}
+
+export function listPendingReportRuns(db: Db): RunRow[] {
+  return all(db, `SELECT * FROM run WHERE report_id IS NOT NULL AND report_applied_at IS NULL ORDER BY id`);
+}
+
+/** Call in the same transaction as the engine changes or the decision that the report was late. */
+export function markRunReportApplied(db: Db, reportId: string, at: number): boolean {
+  return run(db, `UPDATE run SET report_applied_at = :at WHERE report_id = :report_id AND report_applied_at IS NULL`,
+    { report_id: reportId, at }) === 1;
 }
 
 /** The open run of a card, if any (rule 1 allows at most one). */

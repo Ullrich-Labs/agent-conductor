@@ -12,6 +12,7 @@ interface Fixture {
   reconnect(): AgentRuntime;
   starts(): number;
   failNextStart(error: RuntimeFailure | "lost-reply"): void;
+  failNextSend(error: RuntimeFailure | "lost-reply"): void;
   setStatus(handle: RuntimeHandle, status: RuntimeStatus): void;
 }
 
@@ -21,6 +22,7 @@ const implementations: Record<string, (readReport: ReportReader) => Fixture> = {
     return {
       runtime: fake, reconnect: () => fake, starts: () => fake.starts,
       failNextStart: (failure) => fake.failNextStart(failure),
+      failNextSend: (failure) => fake.failNextSend(failure),
       setStatus: (handle, status) => fake.setStatus(handle, status),
     };
   },
@@ -31,6 +33,7 @@ const implementations: Record<string, (readReport: ReportReader) => Fixture> = {
       reconnect: () => new T3CodeRuntime(transport, readReport),
       starts: () => transport.starts,
       failNextStart: (failure) => transport.failNextStart(failure),
+      failNextSend: (failure) => transport.failNextSend(failure),
       setStatus: (handle, status) => transport.setStatus(handle, status),
     };
   },
@@ -98,6 +101,35 @@ for (const [name, fixture] of Object.entries(implementations)) {
     }
   });
 
+  test(`${name}: keyed sends can be reconciled after a lost reply without redelivering`, async () => {
+    const { runtime, reconnect, failNextSend, setStatus } = fixture(() => undefined);
+    const handle = await runtime.start(start);
+    const attempt = "reminder-1";
+    const next = "reminder-2";
+    const message = "Send a report.";
+    setStatus(handle, "idle");
+    assert.equal(await runtime.wasSent(handle, attempt), false);
+    failNextSend("lost-reply");
+    await assert.rejects(runtime.send(handle, message, attempt), failure("unclear"));
+    const client = reconnect();
+    assert.equal(await client.wasSent(handle, attempt), true);
+    assert.equal((await client.status(handle)).status, "running");
+
+    setStatus(handle, "idle");
+    const idle = await client.status(handle);
+    await Promise.all([client.send(handle, message, attempt), runtime.send(handle, message, attempt)]);
+    assert.deepEqual(await client.status(handle), idle);
+
+    failNextSend("refused");
+    await assert.rejects(client.send(handle, message, next), failure("refused"));
+    assert.equal(await client.wasSent(handle, next), false);
+    await client.send(handle, message, next);
+    assert.equal(await client.wasSent(handle, next), true);
+    assert.equal((await client.status(handle)).status, "running");
+    await client.cancel(handle);
+    assert.equal(await reconnect().wasSent(handle, attempt), true);
+  });
+
   test(`${name}: stable observation identities and explicit results across turns`, async () => {
     const reports = new Map<string, AgentReport>();
     const { runtime, reconnect, setStatus } = fixture((key) => reports.get(key));
@@ -113,7 +145,7 @@ for (const [name, fixture] of Object.entries(implementations)) {
     assert.equal(idle.status, "idle");
     assert.equal(await runtime.result(handle), undefined);
 
-    await runtime.send(handle, "Send a report.");
+    await runtime.send(handle, "Send a report.", "reminder-1");
     const runningAgain = await runtime.status(handle);
     assert.equal(runningAgain.status, "running");
     assert.notEqual(runningAgain.id, initial.id);
@@ -138,6 +170,33 @@ for (const [name, fixture] of Object.entries(implementations)) {
     assert.equal((await runtime.status(fix)).status, "running");
   });
 }
+
+test("T3 Code adapter rejects a status response for a different run", async () => {
+  class WrongRunTransport extends FakeT3CodeTransport {
+    override async readRun(reference: string) {
+      return { ...await super.readRun(reference), reference: "different-run" };
+    }
+  }
+  const runtime = new T3CodeRuntime(new WrongRunTransport(), () => undefined);
+  const handle = await runtime.start(start);
+  await assert.rejects(runtime.status(handle), failure("unclear"));
+});
+
+test("fake T3 Code transport preserves permanent backend errors on read and stop", async () => {
+  class FailingBackend extends FakeAgentRuntime {
+    override async status(): Promise<never> {
+      throw new RuntimeError("permanent");
+    }
+
+    override async cancel(): Promise<never> {
+      throw new RuntimeError("permanent");
+    }
+  }
+  const runtime = new T3CodeRuntime(new FakeT3CodeTransport(new FailingBackend()), () => undefined);
+  const handle = await runtime.start(start);
+  await assert.rejects(runtime.status(handle), failure("permanent"));
+  await assert.rejects(runtime.cancel(handle), failure("permanent"));
+});
 
 test("T3 Code adapter discards transport diagnostics, and an unavailable lookup never means absent", async () => {
   const diagnostic = "private transport diagnostic";

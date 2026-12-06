@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { createScopedTokenSigner, readJson, type BearerPost } from "../auth/index.ts";
 import {
-  addFinding, getReportReceipt, getRun, getRunByLaunchKey, recordEvent, transaction, writeRunReport,
+  addFinding, CLOSED_RUN_STATES, getReportReceipt, getRun, getRunByLaunchKey, listPendingReportRuns,
+  markRunReportApplied, recordEvent, transaction, writeRunReport,
   type Db, type RunRow,
 } from "../db/index.ts";
 import type { RunReported } from "../engine/types.ts";
@@ -38,13 +39,14 @@ function store(db: Db, report: AgentReport, at: number): number {
     const hash = createHash("sha256").update(JSON.stringify(report)).digest();
     const receipt = getReportReceipt(db, report.report_id);
     if (receipt) return receipt.id === run.id && hash.equals(receipt.report_hash) ? 204 : 409;
-    if (run.report_id !== null || !["starting", "unknown", "running"].includes(run.state)) return 409;
+    if (run.report_id !== null || run.state === "reserved") return 409;
 
-    writeRunReport(db, run.id, report.report_id, hash, storedResult(report));
-    if (report.status === "done" && report.role === "review") {
+    const late = CLOSED_RUN_STATES.includes(run.state);
+    writeRunReport(db, run.id, report.report_id, hash, storedResult(report), late);
+    if (!late && report.status === "done" && report.role === "review") {
       for (const finding of report.result.findings) addFinding(db, { ...finding, run_id: run.id }, at);
     }
-    recordEvent(db, { kind: "RunReported", actor: "agent", card_id: run.card_id, run_id: run.id, at });
+    recordEvent(db, { kind: late ? "RunReportedLate" : "RunReported", actor: "agent", card_id: run.card_id, run_id: run.id, at });
     return 204;
   });
 }
@@ -79,18 +81,33 @@ export function createAgentReports(db: Db, key: Uint8Array, now: () => number = 
     },
   };
 
-  function result(launchKey: string): AgentReport | undefined {
-    const run = getRunByLaunchKey(db, launchKey);
-    if (!run || run.report_id === null || run.result === null) return;
+  function readReport(run: RunRow): AgentReport {
+    const payload = run.late_report_result ?? run.result;
+    if (run.report_id === null || payload === null) throw new Error("Stored report is unavailable.");
     const { launch_key } = run;
-    const stored: unknown = JSON.parse(run.result);
+    const stored: unknown = JSON.parse(payload);
     const blocked = typeof stored === "object" && stored !== null && "status" in stored && stored.status === "blocked";
-    return parseAgentReport({
+    const report = parseAgentReport({
       version: REPORT_VERSION, report_id: run.report_id, run_id: run.id, card_id: run.card_id,
       launch_key, role: run.kind, status: blocked ? "blocked" : "done",
       result: blocked && "reason" in stored ? { reason: stored.reason } : stored,
     });
+    if (!report) throw new Error("Stored report is invalid.");
+    return report;
   }
 
-  return { credential, route, result };
+  function result(launchKey: string): AgentReport | undefined {
+    const run = getRunByLaunchKey(db, launchKey);
+    return run && run.report_id !== null ? readReport(run) : undefined;
+  }
+
+  function pending(): AgentReport[] {
+    return listPendingReportRuns(db).map(readReport);
+  }
+
+  function markApplied(reportId: string, at: number = now()): boolean {
+    return markRunReportApplied(db, reportId, at);
+  }
+
+  return { credential, route, result, pending, markApplied };
 }

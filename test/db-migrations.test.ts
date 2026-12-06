@@ -13,6 +13,7 @@ import {
   getCard,
   getInstallationId,
   getProject,
+  getRun,
   insertCard,
   insertProject,
   listRunObservations,
@@ -20,6 +21,7 @@ import {
   updateRun,
   type Db,
 } from "../src/db/index.ts";
+import { sql as blockedEntryDependencies } from "../src/db/migrations/0006-blocked-entry-dependencies.ts";
 import { rawFixture } from "./support/db.ts";
 
 const TABLES = [
@@ -63,7 +65,8 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 3, name: "auth", applied_at: 1000 },
     { version: 4, name: "account-enabled", applied_at: 1000 },
     { version: 5, name: "engine-state", applied_at: 1000 },
-    { version: 6, name: "agent-reports", applied_at: 1000 },
+    { version: 6, name: "blocked-entry-dependencies", applied_at: 1000 },
+    { version: 7, name: "agent-reports", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
@@ -103,6 +106,34 @@ test("the engine state migration keeps the observation each run already consumed
   assert.deepEqual(listRunObservations(upgraded, 1), ["obs-A"]);
   updateRun(upgraded, 1, { last_observation_id: "obs-B" }, 10);
   assert.deepEqual(listRunObservations(upgraded, 1).sort(), ["obs-A", "obs-B"]);
+  healthy(upgraded);
+});
+
+test("agent reports upgrade a database with the main branch's blocked dependency migration", (t) => {
+  const file = join(tempDir(t), "app.db");
+  const previous = openDatabase(file, {
+    now: () => 1,
+    migrations: [...MIGRATIONS.slice(0, 5), { version: 6, name: "blocked-entry-dependencies", sql: blockedEntryDependencies }],
+  });
+  rawFixture(previous);
+  updateRun(previous, 1, { result: { summary: "Existing result" } });
+  previous.exec(`
+    INSERT INTO card_dependency (card_id, depends_on_card_id, created_at) VALUES (1, 2, 0);
+    INSERT INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at, dependency_ids)
+      VALUES (1, 'blocked', 'test', 1, 0, 0, '[2]');
+  `);
+  previous.close();
+
+  const upgraded = openDatabase(file, { now: () => 2 });
+  t.after(() => upgraded.close());
+  assert.deepEqual(rows(upgraded, "SELECT version, name, applied_at FROM schema_migration WHERE version >= 6 ORDER BY version"), [
+    { version: 6, name: "blocked-entry-dependencies", applied_at: 1 },
+    { version: 7, name: "agent-reports", applied_at: 2 },
+  ]);
+  assert.equal(getRun(upgraded, 1)?.result, JSON.stringify({ summary: "Existing result" }));
+  assert.equal(getRun(upgraded, 1)?.report_applied_at, null);
+  assert.deepEqual(rows(upgraded, "SELECT card_id, dependency_ids FROM needs_owner"), [{ card_id: 1, dependency_ids: "[2]" }]);
+  assert.throws(() => upgraded.exec("UPDATE needs_owner SET card_id = 3"), /a blocked entry names dependencies of its own card/);
   healthy(upgraded);
 });
 

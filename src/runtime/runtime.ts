@@ -40,7 +40,10 @@ export type ReportReader = (launchKey: string) => AgentReport | undefined;
 export interface AgentRuntime {
   /** The same launch key always identifies the same run, including after lost replies and cancellation. */
   start(request: RuntimeStart): Promise<RuntimeHandle>;
-  send(handle: RuntimeHandle, message: string): Promise<void>;
+  /** Retrying an outbox dedupe key delivers at most one message to this run. */
+  send(handle: RuntimeHandle, message: string, dedupeKey: string): Promise<void>;
+  /** False means the runtime can rule out acceptance, including a still-pending send. */
+  wasSent(handle: RuntimeHandle, dedupeKey: string): Promise<boolean>;
   status(handle: RuntimeHandle): Promise<RuntimeObservation>;
   /** The explicit agent report, if accepted by the app. */
   result(handle: RuntimeHandle): Promise<AgentReport | undefined>;

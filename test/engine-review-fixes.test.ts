@@ -577,3 +577,23 @@ test("M5: the independent-suite adapter counts a grant of the current step, and 
     run(6, "review", "failed", "errored"), run(7, "review", "failed", "errored")];
   assert.throws(() => want(makeView({ card, runs: later, extraAttempts: { review: 1 } }), policy), /engine-notes\.md, D4/);
 });
+
+test("M2 (third re-check): a grant is never bound by today's limit; raising it hides no earlier recipient", () => {
+  const card = makeCard({ stage: "review", prNumber: 7, headSha: "head-1" });
+  const run = (id: number, kind: "work" | "review" | "fix", state: "succeeded" | "failed", errorClass: string | null = null) =>
+    makeRun({ id, kind, attempt: id, state, errorClass, headSha: "head-1" });
+  // Granted under a limit of one, for review 2 (its only try ran out). The step moved on (review 3, fix 4), and with
+  // the limit now two, reviews 5 and 6 used up the new step. The grant has lapsed, but a count does not say so:
+  // the adapter refuses (D4) instead of allowing a third review (before the fix, it read today's limit, missed
+  // review 2 as the recipient and allowed it).
+  const runs = [run(1, "work", "succeeded"), run(2, "review", "failed", "gone"), run(3, "review", "succeeded"),
+    run(4, "fix", "succeeded"), run(5, "review", "failed", "errored"), run(6, "review", "failed", "errored")];
+  assert.throws(() => want(makeView({ card, runs, extraAttempts: { review: 1 } }), makePolicy({ maxAttempts: 2 })), /engine-notes\.md, D4/);
+});
+
+test("M2 (third re-check): every step allows at least one try, so a limit below one cannot stall a card", () => {
+  const policy = defaultPolicy("test");
+  const { w } = world(1, 1, { ...policy, max_attempts: { ...policy.max_attempts, work: 0 } });
+  assert.equal(openRun(w, 1).kind, "work", "the first try of the step is granted");
+  assert.equal(openNeeds(w, 1).length, 0);
+});

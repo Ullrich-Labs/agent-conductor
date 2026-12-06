@@ -129,7 +129,9 @@ export function grantsInRound(view: View, kind: AgentKind): number {
 }
 
 export function allowedTries(view: View, kind: AgentKind, policy: Policy): number {
-  return policy.max_attempts[kind] + grantsInRound(view, kind);
+  // Every step allows at least one try: a limit below 1 would ask the owner at the start of a step about the run
+  // that ended the previous one, and that grant could never count (E12, E14).
+  return Math.max(1, policy.max_attempts[kind]) + grantsInRound(view, kind);
 }
 
 export function allowedFixRounds(view: View, policy: Policy): number {

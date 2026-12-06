@@ -26,14 +26,19 @@ The body is a versioned JSON object, limited to 24 KiB of UTF-8. Version 1 requi
 | `blocked`, any reporting role | A short `reason`. |
 
 Summary and reason allow up to 2048 bytes. Finding titles and locations allow up to 512 bytes.
-Arrays allow up to 100 entries. Commit hashes accept 40 or 64 hexadecimal characters and are
-stored in lowercase.
+Report text requires well-formed Unicode. Summary, reason, and title exclude control and
+bidirectional formatting characters. Arrays allow up to 100 entries. Commit hashes accept
+40 or 64 hexadecimal characters and are stored in lowercase.
 
-A starting, unknown, or running run may submit one terminal report. The result, report ID and
-normalized report hash go on the run row, individual findings go in `review_finding`, and an
-audit event records acceptance. These writes share one transaction. The event contains run
-and card identifiers and excludes the body and credentials. Identical replays return 204
-without any new writes, including after the run closes. A conflicting reuse of the report ID,
-a second terminal report, or a report for a reserved or already closed run returns 409.
-The request cannot cross the run identity or role on the credential. Agents reuse the same
-report ID and payload when a response is lost.
+A run may submit one terminal report after it leaves the reserved state. The result, report ID
+and normalized report hash go on the run row. For open runs, individual findings go in
+`review_finding`. A report received after the run closes is stored as a late result and
+leaves the run's prior result and findings intact. An audit event records acceptance or late
+receipt and contains run and card identifiers. These writes share one transaction.
+
+The run row keeps the report pending until the engine consumes it, including when
+cancellation closes the run in the meantime. Identical replays return 204 for the stored
+receipt without any new writes. A conflicting reuse of the report ID, a second terminal
+report, or a report for a reserved run returns 409. The request cannot cross the run
+identity or role on the credential. Agents reuse the same report ID and payload when a
+response is lost.
