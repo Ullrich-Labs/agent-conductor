@@ -46,6 +46,10 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
 - **Publication waits** store the succeeded work or fix run id and deadline on the card. The loop uses its regular
   deadline timer and retry path. Fresh task-source observations and the persisted last observation let either
   event order confirm the publication. The run row keeps the reported commit.
+  Findings stay open until the task source verifies a new PR head containing the reported fix.
+  Active PR verification has a separate request budget from issue discovery. Issue discovery
+  checkpoints the next page before yielding, and timed-out ancestry checks keep their retry
+  window even when applying the observation rolls back. PR misses expire after three poll intervals.
 - **Owner grants** count for the kind and step of the named run. The publication entry's rerun option also
   permits one more fix round.
 - **Explicit holds** persist while another entry is open. A release clears the explicit hold in `apply`;

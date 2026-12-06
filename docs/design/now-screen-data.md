@@ -492,9 +492,11 @@ always agree.
 | `dependency_open` | `dependency` | A `card_dependency` target is not `done` |
 | `not_in_batch`, `batch_draft`, `batch_paused`, `batch_limit` | `slot` | The card wants a run; its batch does not allow it |
 | `no_free_slot`, `reviewer_server_excluded`, `fix_server_busy` | `slot` | Scheduler rules 4, 5 and 6 |
+| `work_publication`, `fix_publication` | `merge` | The task source must verify the reported commit on the pull request |
+| `pr_unobserved` | `merge` | The task source must verify the current pull request head before review |
 | `none` | `nothing` | Done or dropped |
 
-In slice 1 `on` is never `gate` or `merge`: a card in `merge` waits on the owner (`owner_decision`).
+Slice 1 reserves `on: gate` for later use. A card ready to merge waits on the owner (`owner_decision`).
 
 ### 4.5 Slots per server and servers
 

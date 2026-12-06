@@ -65,7 +65,7 @@ export class FakeAgentRuntime implements AgentRuntime {
   }
 
   #observe(status: RuntimeStatus): RuntimeObservation {
-    return { id: `observation-${++this.#nextObservation}`, status };
+    return { id: `observation-${++this.#nextObservation}`, status, ...(status === "gone" && { goneConfirmed: true }) };
   }
 
   #get(handle: RuntimeHandle): FakeRun {
@@ -134,7 +134,8 @@ const FAILURES = {
 } as const satisfies Record<RuntimeFailure, T3CodeFailure>;
 
 function transportObservation({ handle, observation }: RuntimeRun): T3CodeRun {
-  return { reference: handle.reference, phase: PHASES[observation.status], revision: observation.id };
+  return { reference: handle.reference, phase: PHASES[observation.status], revision: observation.id,
+    ...(observation.goneConfirmed && { goneConfirmed: true }) };
 }
 
 async function transportCall<T>(operation: () => Promise<T>): Promise<T> {

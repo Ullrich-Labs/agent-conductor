@@ -464,12 +464,14 @@ export class EngineLoop {
     for (const project of taskSource === undefined ? [] : db.listProjects(this.#db)) {
       if (!this.#active) return;
       if (!project.enabled || taskSource === undefined) continue;
-      await this.#tryRead(async () => {
+      const missExpiryMs = 3 * this.#safetyInterval;
+      const polls = taskSource.separatePolls ? [{ lane: "pulls", missExpiryMs }, { lane: "issues", missExpiryMs }] as const : [undefined];
+      for (const poll of polls) await this.#tryRead(async () => {
         const at = this.#clock.now();
         await syncProjectTasks(this.#db, project.id, {
           readChanges: (repo, cursor, targets) => {
             const deadline = this.#clock.now() + this.#portTimeout;
-            return this.#call((signal) => taskSource.readChanges(repo, cursor, targets, signal, () => deadline - this.#clock.now()));
+            return this.#call((signal) => taskSource.readChanges(repo, cursor, targets, signal, () => deadline - this.#clock.now(), poll));
           },
         }, {
           at,
@@ -491,7 +493,7 @@ export class EngineLoop {
         if (!this.#active) return;
         db.transaction(this.#db, () => {
           this.#assertOwner();
-          db.setHostRuntimeHealth(this.#db, host.id, state, cancelConfirmation ?? null);
+          db.setHostRuntimeHealth(this.#db, host.id, state, this.#clock.now(), cancelConfirmation ?? null);
         });
         this.wake();
       });

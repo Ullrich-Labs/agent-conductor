@@ -265,7 +265,7 @@ export class Outbox {
       if (unclear) {
         db.moveOutbox(conn, row.id, "sending", "unknown", { next_attempt_at: at, last_error: "delivery_unclear" });
       } else if (result.state === "refused") {
-        this.#retry(row, "sending", at, claim.attempts, isStart(claim.action) || result.error_class === "permanent", result.error_class);
+        this.#retry(row, "sending", at, claim.attempts, isStart(claim.action) || result.error_class !== "transient", result.error_class);
       } else {
         if (claim.action.kind === "cancel") apply({ type: "CancelConfirmed", run_id: id }, at);
         db.moveOutbox(conn, row.id, "sending", "sent", { sent_at: at, last_error: null });
@@ -283,9 +283,10 @@ export class Outbox {
         case "start": {
           return { state: "sent", value: await runtime.start(action.run, this.#startRequest(action)) };
         }
-        case "nudge":
-          await runtime.send(action.run, "Send the terminal report for this run to the app.", marker);
+        case "nudge": {
+          await runtime.send(action.run, "Send the terminal report for this run to the app.", marker, this.#reportingFor(action.run.id));
           break;
+        }
         case "cancel":
           await runtime.cancel(action.run);
           break;
@@ -417,10 +418,15 @@ export class Outbox {
   }
 
   #startRequest(action: StartAction): RuntimeStart {
+    const reporting = this.#reportingFor(action.run.id);
+    return reporting === undefined ? action.request : { ...action.request, reporting };
+  }
+
+  #reportingFor(runId: number): RuntimeStart["reporting"] {
     const { reporting } = this.#options;
-    if (reporting === undefined) return action.request;
-    const bearer = reporting.credential(action.run.id);
-    return { ...action.request, reporting: { url: reporting.url, token: bearer } };
+    if (reporting === undefined) return;
+    const bearer = reporting.credential(runId);
+    return { url: reporting.url, token: bearer };
   }
 
   async #lookup(row: db.OutboxRow, action: Exclude<Action, { kind: "cancel" }>): Promise<LookupResult> {
@@ -463,5 +469,10 @@ export class Outbox {
       next_attempt_at: retry ? at + delay : null, last_error: reason,
     });
     if (!retry && row.kind === "cancel") this.#escalate(row, "cancel", at);
+    if (!retry && final && row.kind === "send" && row.dedupe_key.startsWith("nudge:") &&
+      row.card_id !== null && row.run_id !== null) {
+      this.#options.apply({ type: "OutboxLookupExhausted", card_id: row.card_id, outbox_id: row.id,
+        kind: "nudge", refused_run_id: row.run_id }, at);
+    }
   }
 }

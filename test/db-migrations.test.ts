@@ -76,6 +76,7 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 12, name: "cancel-and-report-review", applied_at: 1000 },
     { version: 13, name: "report-application-attempts", applied_at: 1000 },
     { version: 14, name: "publication-waits", applied_at: 1000 },
+    { version: 15, name: "host-health-time", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
@@ -164,6 +165,7 @@ test("agent reports upgrade a database with the main branch's blocked dependency
     { version: 12, name: "cancel-and-report-review", applied_at: 2 },
     { version: 13, name: "report-application-attempts", applied_at: 2 },
     { version: 14, name: "publication-waits", applied_at: 2 },
+    { version: 15, name: "host-health-time", applied_at: 2 },
   ]);
   assert.equal(getRun(upgraded, 1)?.result, JSON.stringify({ summary: "Existing result" }));
   assert.equal(getRun(upgraded, 1)?.report_applied_at, null);

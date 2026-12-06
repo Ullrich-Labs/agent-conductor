@@ -454,7 +454,9 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
   const needs: Need[] = openNeeds.map((n) => {
     const card = n.cardId === null ? null : cardById(n.cardId);
     const prUrl = card?.pr ? `${project(card.projectId).url}/pull/${card.pr.number}` : null;
-    const options: NeedOption[] = (n.options ?? NEED_OPTIONS[n.kind]).map((id, i) => {
+    const choices = (n.options ?? NEED_OPTIONS[n.kind])
+      .filter((id) => id !== "merge_on_github" || n.pullRequest?.headSha !== null);
+    const options: NeedOption[] = choices.map((id, i) => {
       const href = id === "merge_on_github" ? prUrl : id === "change_settings" ? "/settings"
         : id === "open_pr_on_github" ? n.newPrUrl ?? null : null;
       const link = id === "merge_on_github" || id === "change_settings" || id === "open_pr_on_github";

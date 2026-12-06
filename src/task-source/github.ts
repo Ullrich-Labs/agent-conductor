@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import type {
   ObservedReportedPullRequest, TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullRequest, TaskPullRequestForCommit, TaskSource, TaskSourceBatch, TaskState,
-  TaskTargets,
+  TaskPoll, TaskTargets,
 } from "./source.ts";
 
 const API = "https://api.github.com";
@@ -10,6 +11,8 @@ const PAGE_SIZE = 100;
 /** Pull requests that contain one commit: a handful in practice; more pages than this is an error, not a guess. */
 const MAX_COMMIT_PULL_PAGES = 10;
 const CURSOR_OVERLAP_MS = 60_000;
+const ISSUE_PAGES_PER_POLL = 5;
+const PR_MISS_EXPIRY_MS = 15 * 60_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const COMPARE_RETRY_MS = 10 * 60_000;
 const COMPARE_TIMEOUT_MS = 2_000;
@@ -55,6 +58,7 @@ function authorization(bearer: string): string {
 }
 
 export class GitHubTaskSource implements TaskSource {
+  readonly separatePolls = true;
   readonly #withBearer: WithBearer;
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
@@ -94,96 +98,69 @@ export class GitHubTaskSource implements TaskSource {
   }
 
   async readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal,
-    remainingMs?: () => number): Promise<TaskSourceBatch> {
+    remainingMs?: () => number, poll?: TaskPoll): Promise<TaskSourceBatch> {
     const root = repositoryPath(repo);
-    const listUrl = new URL(`${root}/issues`, API);
-    listUrl.search = new URLSearchParams({
-      state: "all", per_page: String(PAGE_SIZE), sort: "updated", direction: "asc",
-    }).toString();
-    const startedAt = this.#now();
-    const previousSince = cursor?.since ?? null;
-    if (previousSince !== null) {
-      const since = Math.max(0, Math.floor((previousSince - CURSOR_OVERLAP_MS) / 1000) * 1000);
-      listUrl.searchParams.set("since", new Date(since).toISOString().replace(".000Z", "Z"));
-    }
+    const validators = poll ? { ...cursor?.validators } : {};
+    const issueBatch = poll?.lane === "pulls" ? { cursor, issues: [], unavailable: [] }
+      : await this.#readIssues(repo, root, cursor, targets.issues, validators, signal, poll !== undefined, remainingMs);
+    if (poll?.lane === "issues") return { ...issueBatch, cursor: issueBatch.cursor!, pullRequests: [] };
 
-    const validators: Record<string, string> = {};
-    const issues = new Map<number, TaskIssue>();
-    const visited = new Set<string>();
-    let latest = previousSince;
-    let malformed = false;
-    for (let page: URL | null = listUrl; page !== null;) {
-      if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
-      visited.add(page.href);
-      const etag = page === listUrl ? cursor?.validators[page.href] : undefined;
-      const response = await this.#request(page, { etag, signal });
-      if (response.status === 304 && etag !== undefined) {
-        validators[page.href] = etag;
-        break;
-      }
-      requireSuccess(response);
-      const rows = await readJson(response);
-      if (!Array.isArray(rows)) throw new Error("GitHub issues response must be an array");
-      const next = nextPage(response, listUrl, /^\/repositories\/\d+\/issues$/);
-      for (const raw of rows) {
-        if (isRecord(raw) && Object.hasOwn(raw, "pull_request")) continue;
-        const issue = parseIssue(raw, repo);
-        if (issue === null) {
-          malformed = true;
-          continue;
+    // Pending work and fix reports are checked independently of the normal PR cursor. Compare immutable commits
+    // against the exact head read from the PR, so a push during the comparison cannot change the result.
+    const reportedPullRequests: ObservedReportedPullRequest[] = [];
+    const reportedByNumber = new Map<number, TaskPullRequest | null | undefined>();
+    for (const { number, commit } of targets.reportedPullRequests ?? []) {
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) continue;
+      let pull = reportedByNumber.get(number);
+      if (!reportedByNumber.has(number)) {
+        const response = await this.#request(new URL(`${root}/pulls/${positiveNumber(number)}`, API), { signal });
+        if (response.status === 404 || response.status === 410) {
+          await discardBody(response);
+          pull = null;
+        } else {
+          requireSuccess(response);
+          pull = parsePullRequest(await readJson(response), number) ?? undefined;
         }
-        const earlier = issues.get(issue.number);
-        if (earlier === undefined || issue.updatedAt >= earlier.updatedAt) issues.set(issue.number, issue);
-        const observedAt = Math.min(issue.updatedAt, startedAt);
-        latest = Math.max(latest ?? observedAt, observedAt);
+        reportedByNumber.set(number, pull);
       }
-      // A 304 can omit Link. Only cache a list confirmed to fit comfortably on one page.
-      if (page === listUrl && next === null && rows.length < PAGE_SIZE && !malformed) {
-        saveValidator(validators, page, response);
-      }
-      page = next;
-    }
-
-    const unavailable: TaskIssueUnavailable[] = [];
-    for (const number of new Set(targets.issues)) {
-      if (issues.has(number)) continue;
-      const url = new URL(issuePath(repo, number), API);
-      const etag = cursor?.validators[url.href];
-      const response = await this.#request(url, { etag, signal });
-      if (response.status === 304 && etag !== undefined) {
-        validators[url.href] = etag;
-        continue;
-      }
-      const reason = ISSUE_ACCESS_STATUS.get(response.status);
-      if (reason !== undefined) {
-        await discardBody(response);
-        unavailable.push({ number, reason });
-        continue;
-      }
-      requireSuccess(response);
-      const issue = parseIssue(await readJson(response), repo);
-      if (issue?.number === number) {
-        issues.set(number, issue);
-        saveValidator(validators, url, response);
-      }
+      if (pull !== undefined) reportedPullRequests.push({ number, commit, pull, containsCommit: pull?.headSha === commit });
     }
 
     const pullRequests: TaskPullRequest[] = [];
     const missingPullRequests: number[] = [];
-    const missedLastPoll = new Set(cursor?.missingPullRequests);
+    const now = this.#now();
+    const age = now - (cursor?.pullRequestMissesAt ?? -Infinity);
+    const missedLastPoll = new Set(age >= 0 && age <= (poll?.missExpiryMs ?? PR_MISS_EXPIRY_MS) ? cursor?.missingPullRequests : []);
     const missedThisPoll: number[] = [];
-    for (const number of new Set(targets.pullRequests)) {
+    const observeMissing = (number: number) => {
+      missedThisPoll.push(number);
+      if (missedLastPoll.has(number)) missingPullRequests.push(number);
+    };
+    const pulls = new Set(targets.pullRequests);
+    const pullsPrefix = new URL(`${root}/pulls/`, API).href;
+    const pullUrls = new Set([...pulls].map((number) => `${pullsPrefix}${positiveNumber(number)}`));
+    for (const url of Object.keys(validators)) {
+      if (url.startsWith(pullsPrefix) && !pullUrls.has(url)) delete validators[url];
+    }
+    for (const number of pulls) {
       const url = new URL(`${root}/pulls/${positiveNumber(number)}`, API);
+      if (reportedByNumber.has(number)) {
+        delete validators[url.href];
+        const reported = reportedByNumber.get(number);
+        if (reported) pullRequests.push(reported);
+        else if (reported === null) observeMissing(number);
+        continue;
+      }
       const etag = cursor?.validators[url.href];
       const response = await this.#request(url, { etag, signal });
       if (response.status === 304 && etag !== undefined) {
         validators[url.href] = etag;
         continue;
       }
+      delete validators[url.href];
       if (response.status === 404 || response.status === 410) {
         await discardBody(response);
-        missedThisPoll.push(number);
-        if (missedLastPoll.has(number)) missingPullRequests.push(number);
+        observeMissing(number);
         continue;
       }
       requireSuccess(response);
@@ -192,27 +169,6 @@ export class GitHubTaskSource implements TaskSource {
         pullRequests.push(pull);
         saveValidator(validators, url, response);
       }
-    }
-
-    // Pending work reports are checked independently of the normal PR cursor. Compare immutable commits
-    // against the exact head read from the PR, so a push during the comparison cannot change the result.
-    const reportedPullRequests: ObservedReportedPullRequest[] = [];
-    const reportedByNumber = new Map<number, TaskPullRequest | null>();
-    for (const { number, commit } of targets.reportedPullRequests ?? []) {
-      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) continue;
-      let pull = reportedByNumber.get(number);
-      if (pull === undefined) {
-        const response = await this.#request(new URL(`${root}/pulls/${positiveNumber(number)}`, API), { signal });
-        if (response.status === 404 || response.status === 410) {
-          await discardBody(response);
-          pull = null;
-        } else {
-          requireSuccess(response);
-          pull = parsePullRequest(await readJson(response), number);
-        }
-        reportedByNumber.set(number, pull);
-      }
-      reportedPullRequests.push({ number, commit, pull, containsCommit: pull?.headSha === commit });
     }
 
     // A card that continues with a new pull request has a head but no number: find the open pull request that
@@ -268,17 +224,139 @@ export class GitHubTaskSource implements TaskSource {
 
     return {
       cursor: {
-        since: malformed ? previousSince : latest, validators,
-        ...(missedThisPoll.length > 0 && { missingPullRequests: missedThisPoll }),
+        since: issueBatch.cursor?.since ?? null, validators,
+        ...(issueBatch.cursor?.issuePage && { issuePage: issueBatch.cursor.issuePage }),
+        ...(issueBatch.cursor?.nextIssue && { nextIssue: issueBatch.cursor.nextIssue }),
+        ...(missedThisPoll.length > 0 && { missingPullRequests: missedThisPoll, pullRequestMissesAt: now }),
         ...(Object.keys(compareRetryAt).length > 0 && { compareRetryAt }),
       },
-      issues: [...issues.values()],
-      unavailable,
+      issues: issueBatch.issues,
+      unavailable: issueBatch.unavailable,
       pullRequests,
       missingPullRequests,
       replacements,
       reportedPullRequests,
     };
+  }
+
+  async #readIssues(repo: string, root: string, cursor: TaskCursor | null, targets: readonly number[],
+    validators: Record<string, string>, signal: AbortSignal | undefined, bounded: boolean, remainingMs?: () => number) {
+    const listUrl = new URL(`${root}/issues`, API);
+    listUrl.search = new URLSearchParams({
+      state: "all", per_page: String(PAGE_SIZE), sort: "updated", direction: "asc",
+    }).toString();
+    const previousSince = cursor?.since ?? null;
+    if (previousSince !== null) {
+      const since = Math.max(0, Math.floor((previousSince - CURSOR_OVERLAP_MS) / 1000) * 1000);
+      listUrl.searchParams.set("since", new Date(since).toISOString().replace(".000Z", "Z"));
+    }
+
+    const checkpoint = cursor?.issuePage?.first === listUrl.href ? cursor.issuePage : undefined;
+    const issuePathPattern = /^\/repositories\/\d+\/issues$/;
+    const startedAt = checkpoint?.startedAt ?? this.#now();
+    const remaining = remainingMs?.() ?? REQUEST_TIMEOUT_MS;
+    const budget = bounded ? AbortSignal.timeout(Math.max(0, Math.floor(remaining - Math.min(POLL_FINISH_MARGIN_MS, remaining / 4)))) : undefined;
+    const requestSignal = signal && budget ? AbortSignal.any([signal, budget]) : signal ?? budget;
+    const read = <T>(operation: () => Promise<T>) => withinIssueBudget(operation, budget);
+    const ordered = [...new Set(targets)].sort((a, b) => a - b);
+    const issuePrefix = new URL(`${root}/issues`, API).href;
+    const issueUrls = new Set(ordered.map((number) => new URL(issuePath(repo, number), API).href));
+    for (const url of Object.keys(validators)) {
+      if (url.startsWith(issuePrefix) && url !== listUrl.href && !issueUrls.has(url)) delete validators[url];
+    }
+    const issues = new Map<number, TaskIssue>();
+    const visited = new Set(checkpoint?.visited);
+    let latest = checkpoint?.latest ?? previousSince;
+    let malformed = checkpoint?.malformed ?? false;
+    let page: URL | null = checkpoint ? paginationUrl(checkpoint.next, listUrl, issuePathPattern) : listUrl;
+    for (let readPages = 0; page !== null && (!bounded || readPages < ISSUE_PAGES_PER_POLL); readPages++) {
+      if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
+      const etag = page === listUrl ? cursor?.validators[page.href] : undefined;
+      const url = page;
+      const fetched = await read(async () => {
+        const response = await this.#request(url, { etag, signal: requestSignal });
+        if (response.status === 304 && etag !== undefined) return { response, rows: null };
+        requireSuccess(response);
+        const rows = await readJson(response);
+        if (!Array.isArray(rows)) throw new Error("GitHub issues response must be an array");
+        return { response, rows };
+      }).catch((error: unknown) => {
+        if (!bounded || readPages === 0 || signal?.aborted) throw error;
+        return undefined;
+      });
+      if (!fetched) break;
+      const { response, rows } = fetched;
+      if (rows === null) {
+        validators[page.href] = etag!;
+        page = null;
+        break;
+      }
+      visited.add(page.href);
+      delete validators[page.href];
+      const next = nextPage(response, listUrl, issuePathPattern);
+      for (const raw of rows) {
+        if (isRecord(raw) && Object.hasOwn(raw, "pull_request")) continue;
+        const issue = parseIssue(raw, repo);
+        if (issue === null) {
+          malformed = true;
+          continue;
+        }
+        const earlier = issues.get(issue.number);
+        if (earlier === undefined || issue.updatedAt >= earlier.updatedAt) issues.set(issue.number, issue);
+        const observedAt = Math.min(issue.updatedAt, startedAt);
+        latest = Math.max(latest ?? observedAt, observedAt);
+      }
+      // A 304 can omit Link. Only cache a list confirmed to fit comfortably on one page.
+      if (page === listUrl && next === null && rows.length < PAGE_SIZE && !malformed) {
+        saveValidator(validators, page, response);
+      }
+      page = next;
+    }
+
+    const unavailable: TaskIssueUnavailable[] = [];
+    let nextIssue: number | undefined;
+    let checkedIssue = false;
+    for (const number of ordered) {
+      if (number < (cursor?.nextIssue ?? 0)) continue;
+      if (issues.has(number)) continue;
+      const url = new URL(issuePath(repo, number), API);
+      const etag = cursor?.validators[url.href];
+      const fetched = await read(async () => {
+        const response = await this.#request(url, { etag, signal: requestSignal });
+        const reason = ISSUE_ACCESS_STATUS.get(response.status);
+        if (reason !== undefined) await discardBody(response);
+        else if (response.status !== 304 || etag === undefined) requireSuccess(response);
+        const issue = response.ok ? parseIssue(await readJson(response), repo) : null;
+        return { response, reason, issue };
+      }).catch((error: unknown) => {
+        if (!bounded || (!checkedIssue && issues.size === 0) || signal?.aborted) throw error;
+        return undefined;
+      });
+      if (!fetched) {
+        nextIssue = number;
+        break;
+      }
+      const { response, reason, issue } = fetched;
+      checkedIssue = true;
+      if (response.status === 304 && etag !== undefined) {
+        validators[url.href] = etag;
+        continue;
+      }
+      delete validators[url.href];
+      if (reason !== undefined) {
+        unavailable.push({ number, reason });
+        continue;
+      }
+      if (issue?.number === number) {
+        issues.set(number, issue);
+        saveValidator(validators, url, response);
+      }
+    }
+
+    signal?.throwIfAborted();
+    const issuePage = page === null ? undefined : { first: listUrl.href, next: page.href, latest, malformed, startedAt, visited: [...visited] };
+    const nextCursor = { ...cursor, since: issuePage || malformed ? previousSince : latest, validators, issuePage, nextIssue };
+    return { cursor: nextCursor, issues: [...issues.values()], unavailable };
   }
 
   async #verifyAncestry(root: string, key: string, commit: string, head: string, storedRetryAt: number | undefined,
@@ -288,7 +366,7 @@ export class GitHubTaskSource implements TaskSource {
     if (previous > this.#now()) return { contains: false, retryAt: previous };
     if (timeoutMs < 1) return { contains: false };
 
-    // Reserve the retry window before I/O. The returned cursor commits it alongside the other observations.
+    // Arm backoff before I/O. The sync persists it independently of the observed results.
     let retryAt = this.#now() + COMPARE_RETRY_MS;
     this.#compareRetryAt.set(fullKey, retryAt);
     const controller = new AbortController();
@@ -517,13 +595,31 @@ function saveValidator(validators: Record<string, string>, url: URL, response: R
 function nextPage(response: Response, listUrl: URL, repositoryPath: RegExp): URL | null {
   const links = response.headers.get("link");
   const target = links?.match(/<([^>]+)>\s*;\s*rel="next"/i)?.[1];
-  if (target === undefined) return null;
+  return target === undefined ? null : paginationUrl(target, listUrl, repositoryPath);
+}
+
+function paginationUrl(target: string, listUrl: URL, repositoryPath: RegExp): URL {
   const next = URL.parse(target, listUrl);
   if (next === null || next.origin !== listUrl.origin || next.username || next.password || next.hash ||
     (next.pathname.toLowerCase() !== listUrl.pathname.toLowerCase() && !repositoryPath.test(next.pathname))) {
     throw new Error("GitHub returned an invalid pagination link");
   }
   return next;
+}
+
+async function withinIssueBudget<T>(operation: () => Promise<T>, budget?: AbortSignal): Promise<T | undefined> {
+  if (!budget) return operation();
+  if (budget.aborted) return;
+  let expire!: () => void;
+  const deadline = new Promise<undefined>((resolve) => { expire = () => resolve(undefined); });
+  const listener = addAbortListener(budget, expire);
+  try {
+    return await Promise.race([deadline, operation()]);
+  } catch (error) {
+    if (!budget.aborted) throw error;
+  } finally {
+    listener[Symbol.dispose]();
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

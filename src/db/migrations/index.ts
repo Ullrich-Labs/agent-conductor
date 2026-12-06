@@ -13,6 +13,7 @@ import { sql as cancelAndReportReview } from "./0012-cancel-and-report-review.ts
 import { sql as reportApplicationAttempts } from "./0013-report-application-attempts.ts";
 
 import { sql as publication } from "./0014-publication-waits.ts";
+import { sql as hostHealthTime } from "./0015-host-health-time.ts";
 
 export interface Migration {
   readonly version: number;
@@ -36,4 +37,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 12, name: "cancel-and-report-review", sql: cancelAndReportReview },
   { version: 13, name: "report-application-attempts", sql: reportApplicationAttempts },
   { version: 14, name: "publication-waits", sql: publication },
+  { version: 15, name: "host-health-time", sql: hostHealthTime },
 ];

@@ -3,7 +3,7 @@ import { compareBatches } from "../now/apply.ts";
 import { AUDIT_LIMIT, PROJECT_TEST_PASSED, type AuditEntry, type Choices, type SettingsSnapshot, type SlotCounts } from "../settings/contract.ts";
 import { assembleNeutral } from "../settings/projection.ts";
 import type { readBoardRows } from "./board-rows.ts";
-import { CONNECTIONS, lastReachability, projectRules, readSettingsTests, testView, type TestRequest } from "./settings-data.ts";
+import { CONNECTIONS, projectRules, readSettingsTests, testView, type TestRequest } from "./settings-data.ts";
 
 const AUDIT_ACTIONS = new Map([
   ["secret.set", "Replaced key"], ["secret.rotate", "Rotated key encryption"], ["setting.set", "Changed a setting"],
@@ -87,7 +87,7 @@ export function readSettings(
       return {
         id: h.id, name: h.name, enabled: Boolean(h.enabled), reachable: h.state === "online", cancelConfirmation: h.cancel_confirmation,
         reportRelayWarning: relayWarningHosts.has(h.id),
-        checkedAt: lastReachability(db, "server", h.id)?.checkedAt ?? null, test: testView(history?.latest), slots: counts.get(h.id) ?? emptyCounts(),
+        checkedAt: h.health_checked_at, test: testView(history?.latest), slots: counts.get(h.id) ?? emptyCounts(),
       };
     }),
     audit: listAudit(db, AUDIT_LIMIT).map((row) => auditEntry(row, userNames.get(row.user_id ?? 0) ?? "The app", names)),

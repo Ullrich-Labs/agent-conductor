@@ -3,7 +3,7 @@ import type { createKeyStore, RequestContext } from "../auth/index.ts";
 import {
   addHostWithSlots, editHostSlots, editProject, enqueueOutbox, getHost, getOutbox, getProject, getSecretRevision, insertProject,
   listActiveSlots, listHosts, listOpenLeases, listProjects, moveOutbox, recordEvent, setHostEnabled,
-  setHostState, writeSettingValue, type Db,
+  setHostRuntimeHealth, writeSettingValue, type Db,
 } from "../db/index.ts";
 import { SLOT_ROLES, ROLE_COMMANDS, ROLE_DENIED, type Choices, type CommandName, type RulesDefaults, type SlotRole } from "../settings/contract.ts";
 import { projectName } from "../settings/projection.ts";
@@ -222,7 +222,7 @@ export function finishSettingsTest(db: Db, id: number, outcome: TestOutcome, at:
     sent_at: finishedAt, last_error: passed ? null : outcome,
   })) return;
   if ((passed || outcome === "unreachable") && request.target === "server" && typeof request.id === "number") {
-    setHostState(db, request.id, passed ? "online" : "offline");
+    setHostRuntimeHealth(db, request.id, passed ? "online" : "offline", finishedAt);
   }
   return request.commandId;
 }

@@ -260,6 +260,7 @@ export interface FixResult {
 
 export type RunResult = WorkResult | ReviewResult | FixResult;
 
+/** The runtime boundary turns provisional absence into an unresolved lookup. `gone` is confirmed. */
 export type ObservedStatus = "active" | "idle" | "errored" | "gone";
 
 export interface StartSending { type: "StartSending"; run_id: Id }
@@ -288,6 +289,7 @@ export interface OutboxLookupExhausted {
   card_id: Id;
   outbox_id: Id;
   kind: "comment" | "nudge" | "cancel" | "label";
+  refused_run_id?: Id;
   label?: { repo: string; issue: number; name: string; present: boolean };
 }
 export interface CancelConfirmed { type: "CancelConfirmed"; run_id: Id }

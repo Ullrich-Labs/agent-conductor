@@ -65,6 +65,15 @@ original key. A known thread that disappears or is archived produces a gone obse
 active run. A visible queued run has an explicit queued observation. The loop uses its existing
 running deadline and opens the overdue entry if the turn stays queued.
 
+A reminder for a missing report sends a keyed turn into the same thread. It keeps the
+original app run and uses a new socket scoped to the reminder turn. While that turn is
+unresolved, status and cancellation follow it. A permanent reminder refusal opens the
+overdue entry with Cancel and retry and Cancel and hold.
+
+A thread 404 is provisional until a second consecutive 404 arrives at least one second
+later. The bridge persists the provisional timestamp across restarts and keeps the slot
+occupied while it verifies absence. A non-404 response or failed request breaks the sequence.
+
 The reporter subprocess gets `APP_REPORT_URL` and `APP_REPORT_TOKEN` in its environment. The
 agent submits JSON through an owner-only local socket and receives an HTTP status. A hostile
 agent running as the same OS user could read the reporter's environment during submission. The

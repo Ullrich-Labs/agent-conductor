@@ -1042,6 +1042,7 @@ test("E31: Now hides and HTTP rejects PR decisions when the head is unavailable"
       const need = snapshot.needs.find(({ id }) => id === entryId)!;
       assert.deepEqual(need.pullRequest, { number: 8, headSha: null });
       assert.ok(!need.options.some(({ id }) => id === optionId));
+      assert.ok(!need.options.some(({ id }) => id === "merge_on_github"));
       const rejected = await f.post(`/api/needs/${entryId}/decide`, { optionId, pullRequest: need.pullRequest, note: "Fix the input" });
       assert.equal(rejected.statusCode, 422);
       assert.match(rejected.json<{ error: string }>().error, /known pull request head/i);

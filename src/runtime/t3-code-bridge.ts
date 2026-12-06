@@ -15,6 +15,7 @@ const PHASE = {
   completed: "waiting", failed: "failed", interrupted: "absent", cancelled: "absent", rolled_back: "absent",
 } as const satisfies Record<string, T3CodeRun["phase"]>;
 const REQUEST_MS = 10_000;
+const MISSING_THREAD_MINIMUM_MS = 1_000;
 const RELAY_VERIFY_CONCURRENCY = 4;
 const RELAY_VERIFY_REQUEST_MS = 3_000;
 const FINAL_REFUSALS = ["not-accepted", "unsupported", "resume-unavailable"] as const;
@@ -33,6 +34,8 @@ interface Intent {
   native_run: string | null;
   terminal_run: string | null;
   terminal_phase: T3CodeRun["phase"] | null;
+  missing_since: number | null;
+  nudge: number | null;
 }
 
 interface NativeRun {
@@ -133,6 +136,14 @@ export class T3CodeBridge extends T3CodeTransport {
           options.store.exec(`ALTER TABLE t3_bridge_launch ADD COLUMN ${name} TEXT`);
         }
       }
+      if (!columns.some((column) => column.name === "missing_since")) {
+        options.store.exec(`ALTER TABLE t3_bridge_launch ADD COLUMN missing_since INTEGER;
+          UPDATE t3_bridge_launch SET terminal_run = NULL, terminal_phase = NULL
+          WHERE terminal_run = 'gone:' || reference`);
+      }
+      if (!columns.some((column) => column.name === "nudge")) {
+        options.store.exec("ALTER TABLE t3_bridge_launch ADD COLUMN nudge INTEGER");
+      }
       options.store.exec("CREATE UNIQUE INDEX IF NOT EXISTS t3_bridge_report_digest ON t3_bridge_launch(report_digest)");
     });
     cleanStaleReportRelays(options.reportDirectory);
@@ -140,7 +151,7 @@ export class T3CodeBridge extends T3CodeTransport {
 
   #intent(column: "launch_key" | "reference", value: string) {
     return this.#options.store.prepare(`SELECT launch_key, reference, project, terminal_run, terminal_phase,
-      parent_ref, native_run, report_digest, coalesce(delivery, 'dispatching') AS delivery,
+      parent_ref, native_run, report_digest, missing_since, nudge, coalesce(delivery, 'dispatching') AS delivery,
       coalesce(thread_id, 'bridge:' || reference) AS thread_id
       FROM t3_bridge_launch WHERE ${column} = ?`).get(value) as Intent | undefined;
   }
@@ -205,6 +216,10 @@ export class T3CodeBridge extends T3CodeTransport {
   }
 
   async ensureRun(request: RuntimeStart, signal?: AbortSignal): Promise<string> {
+    return this.#ensureRun(request, signal);
+  }
+
+  async #ensureRun(request: RuntimeStart, signal?: AbortSignal, nudge = false): Promise<string> {
     const { launchKey, project, resume, reporting } = request;
     const reference = this.#reference(launchKey);
     let intent = this.#intent("launch_key", launchKey);
@@ -216,20 +231,22 @@ export class T3CodeBridge extends T3CodeTransport {
       throw new T3CodeTransportError("not-accepted");
     }
     const parent = resume && this.#intent("launch_key", resume.launchKey);
+    if (nudge && parent?.report_digest !== (reportDigest ?? null)) throw new T3CodeTransportError("unsupported");
+    const storedDigest = nudge ? null : reportDigest ?? null;
     if (!intent) {
       const threadId = parent?.thread_id ?? `bridge:${reference}`;
       // Lookup must see this reservation before any operation that can yield to another connection.
       this.#options.store.prepare(`INSERT INTO t3_bridge_launch
-        (launch_key, reference, project, thread_id, report_digest, delivery, parent_ref)
-        VALUES (?, ?, ?, ?, ?, 'pending', ?)
+        (launch_key, reference, project, thread_id, report_digest, delivery, parent_ref, nudge)
+        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
         ON CONFLICT(launch_key) DO NOTHING ON CONFLICT(report_digest) DO NOTHING`)
-        .run(launchKey, reference, project, threadId, reportDigest ?? null, resume?.reference ?? null);
+        .run(launchKey, reference, project, threadId, storedDigest, resume?.reference ?? null, nudge ? 1 : null);
       intent = this.#intent("launch_key", launchKey);
       if (!intent) throw new T3CodeTransportError("not-accepted");
       this.#checkIntent(intent, reference, project);
     }
     if (intent.delivery !== "pending") return (await this.#read(intent)).reference;
-    if (intent.parent_ref !== (resume?.reference ?? null) || intent.report_digest !== (reportDigest ?? null)) {
+    if (intent.parent_ref !== (resume?.reference ?? null) || intent.report_digest !== storedDigest || Boolean(intent.nudge) !== nudge) {
       // The caller supplied different inputs for an existing pre-dispatch reservation.
       return unknownOutcome();
     }
@@ -261,7 +278,7 @@ export class T3CodeBridge extends T3CodeTransport {
     }
     // An accepted message can precede its queued run record. The engine keeps its start deadline
     // until the bridge can identify the exact turn by message ID.
-    if (resume) return (await this.#read(this.#byReference(reference))).reference;
+    if (resume && !nudge) return (await this.#read(this.#byReference(reference), signal)).reference;
     return reference;
   }
 
@@ -314,8 +331,18 @@ export class T3CodeBridge extends T3CodeTransport {
 
   async #projection(intent: Intent, forResume = false, signal?: AbortSignal): Promise<ThreadProjection | undefined> {
     const threadId = intent.thread_id;
-    const response = await this.#http(`/api/orchestration/threads/${encodeURIComponent(threadId)}`, "GET", signal);
-    if (response.status === 404) return;
+    let response: Response;
+    try {
+      response = await this.#http(`/api/orchestration/threads/${encodeURIComponent(threadId)}`, "GET", signal);
+    } catch (error) {
+      this.#clearMissing(intent);
+      throw error;
+    }
+    if (response.status === 404) {
+      void response.body?.cancel().catch(() => undefined);
+      return;
+    }
+    this.#clearMissing(intent);
     if (forResume && [400, 401, 403, 409, 422].includes(response.status)) throw new T3CodeTransportError("unsupported");
     if (!response.ok) return unknownOutcome();
     const { projection } = await response.json() as { projection?: ThreadProjection };
@@ -364,7 +391,7 @@ export class T3CodeBridge extends T3CodeTransport {
     const shutdown = this.#relayShutdown.signal;
     const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(REPORT_RELAY_RECOVERY_MS), ...(signal ? [signal] : [])]);
     const rows = this.#options.store.prepare(`SELECT launch_key, reference FROM t3_bridge_launch
-      WHERE terminal_run IS NULL AND report_digest IS NOT NULL AND delivery IN ('dispatching', 'accepted')
+      WHERE terminal_run IS NULL AND (report_digest IS NOT NULL OR nudge = 1) AND delivery IN ('dispatching', 'accepted')
       ORDER BY launch_key`).all();
     const pending = new Set(rows.filter(({ launch_key, reference }) => reference === this.#reference(String(launch_key)))
       .map(({ launch_key }) => String(launch_key)));
@@ -379,7 +406,10 @@ export class T3CodeBridge extends T3CodeTransport {
         for (let item = remaining.next(); !item.done && !deadline.aborted; item = remaining.next()) {
           const result = await this.#verifyReportRelay(item.value, recover, deadline);
           if (result === "terminal") foundTerminal = true;
-          if (result === "credential-blocked") credentialBlocked.add(item.value);
+          if (result === "credential-blocked") {
+            const intent = this.#intent("launch_key", item.value);
+            if (intent) credentialBlocked.add(this.#reportOwner(intent).launch_key);
+          }
           if (result !== "pending") pending.delete(item.value);
         }
       }));
@@ -394,17 +424,24 @@ export class T3CodeBridge extends T3CodeTransport {
     if (credentialBlocked.size) {
       console.error("T3 Code report relay recovery could not verify stored credentials. Affected relays remain closed.");
     }
-    const timedOut = [...pending].filter((key) => recoveryCredential(recover, key) !== undefined);
+    const timedOut = [...pending].map((key) => this.#reportOwner(this.#intent("launch_key", key)!).launch_key)
+      .filter((key) => recoveryCredential(recover, key) !== undefined);
     if (timedOut.length) console.error("T3 Code report relay recovery timed out. Unverified relays remain closed.");
-    return [...credentialBlocked, ...timedOut];
+    return [...new Set([...credentialBlocked, ...timedOut])];
+  }
+
+  #reportOwner(intent: Intent): Intent {
+    return intent.nudge ? this.#byReference(intent.parent_ref!) : intent;
   }
 
   async #verifyReportRelay(key: string, recover: ReportRelayRecovery, deadline: AbortSignal) {
     const intent = this.#intent("launch_key", key);
     if (!intent) return "done";
-    const reporting = recoveryCredential(recover, key);
+    const owner = this.#reportOwner(intent);
+    if (!owner.report_digest) return "done";
+    const reporting = recoveryCredential(recover, owner.launch_key);
     if (reporting === undefined) return "done";
-    if (reporting === null || bridgeReportDigest(reporting.token) !== intent.report_digest) {
+    if (reporting === null || bridgeReportDigest(reporting.token) !== owner.report_digest) {
       this.#closeReportRelay(intent.reference);
       return "credential-blocked";
     }
@@ -412,7 +449,7 @@ export class T3CodeBridge extends T3CodeTransport {
       const probe = AbortSignal.any([deadline, AbortSignal.timeout(RELAY_VERIFY_REQUEST_MS)]);
       const turn = await this.#read(intent, probe);
       if (!isActive(turn.phase)) return "terminal";
-      const current = recoveryCredential(recover, key);
+      const current = recoveryCredential(recover, owner.launch_key);
       if (current === undefined) return "done";
       if (current === null || current.token !== reporting.token) {
         this.#closeReportRelay(intent.reference);
@@ -445,7 +482,8 @@ export class T3CodeBridge extends T3CodeTransport {
   #cachedTerminal(intent: Intent): T3CodeRun {
     if (!intent.terminal_run || !intent.terminal_phase) return unknownOutcome();
     this.#closeReportRelay(intent.reference);
-    return { reference: intent.reference, phase: intent.terminal_phase, revision: intent.terminal_run };
+    return { reference: intent.reference, phase: intent.terminal_phase, revision: intent.terminal_run,
+      ...(intent.terminal_phase === "absent" && { goneConfirmed: true }) };
   }
 
   #observe(intent: Intent, run: NativeRun): T3CodeRun {
@@ -475,17 +513,39 @@ export class T3CodeBridge extends T3CodeTransport {
     if (intent.terminal_run) return this.#cachedTerminal(intent);
     const projection = await this.#projection(intent, false, signal);
     signal?.throwIfAborted();
-    if (!projection || unavailable(projection)) {
-      if (!projection && intent.delivery !== "accepted" && !intent.native_run &&
+    if (!projection) {
+      if (intent.delivery !== "accepted" && !intent.native_run &&
         intent.thread_id === `bridge:${intent.reference}`) return unknownOutcome();
-      return this.#terminal(intent, `gone:${intent.reference}`, "absent");
+      const now = Date.now();
+      return transaction(this.#options.store, () => {
+        const current = this.#byReference(intent.reference);
+        if (current.terminal_run) return this.#cachedTerminal(current);
+        if (current.missing_since !== null && now - current.missing_since >= MISSING_THREAD_MINIMUM_MS) {
+          return this.#terminal(current, `gone:${current.reference}`, "absent");
+        }
+        if (current.missing_since === null || now < current.missing_since) {
+          this.#options.store.prepare("UPDATE t3_bridge_launch SET missing_since = ? WHERE reference = ?")
+            .run(now, current.reference);
+        }
+        return undefined;
+      }) ?? unknownOutcome();
+    }
+    if (unavailable(projection)) {
+      const run = this.#matchingRun(intent, projection);
+      if (isActive(PHASE[run.status])) return unknownOutcome();
+      return this.#observe(intent, run);
     }
     return this.#observe(intent, this.#matchingRun(intent, projection));
   }
 
-  async findRun(launchKey: string): Promise<T3CodeRun | undefined> {
+  #clearMissing(intent: Intent): void {
+    this.#options.store.prepare("UPDATE t3_bridge_launch SET missing_since = NULL WHERE reference = ? AND missing_since IS NOT NULL")
+      .run(intent.reference);
+  }
+
+  async findRun(launchKey: string, signal?: AbortSignal): Promise<T3CodeRun | undefined> {
     const intent = this.#intent("launch_key", launchKey);
-    return intent ? this.#read(intent) : undefined;
+    return intent ? this.#readLogicalRun(intent, signal) : undefined;
   }
 
   #byReference(reference: string): Intent {
@@ -494,8 +554,20 @@ export class T3CodeBridge extends T3CodeTransport {
     return intent;
   }
 
-  async readRun(reference: string): Promise<T3CodeRun> {
-    return this.#read(this.#byReference(reference));
+  #currentTurn(intent: Intent): Intent {
+    const latest = this.#options.store.prepare(`SELECT reference FROM t3_bridge_launch
+      WHERE parent_ref = ? AND nudge = 1 AND delivery IN ('dispatching', 'accepted') ORDER BY rowid DESC LIMIT 1`)
+      .get(intent.reference);
+    return latest ? this.#byReference(String(latest.reference)) : intent;
+  }
+
+  async #readLogicalRun(intent: Intent, signal?: AbortSignal): Promise<T3CodeRun> {
+    const turn = await this.#read(this.#currentTurn(intent), signal);
+    return { ...turn, reference: intent.reference };
+  }
+
+  async readRun(reference: string, signal?: AbortSignal): Promise<T3CodeRun> {
+    return this.#readLogicalRun(this.#byReference(reference), signal);
   }
 
   async #confirmStop(intent: Intent, run: T3CodeRun): Promise<T3CodeStop> {
@@ -513,9 +585,10 @@ export class T3CodeBridge extends T3CodeTransport {
   }
 
   async stopRun(reference: string): Promise<T3CodeStop> {
-    const intent = this.#byReference(reference);
+    const intent = this.#currentTurn(this.#byReference(reference));
+    const confirm = async (run: T3CodeRun) => this.#confirmStop(intent, { ...run, reference });
     const run = await this.#read(intent);
-    if (!isActive(run.phase)) return this.#confirmStop(intent, run);
+    if (!isActive(run.phase)) return confirm(run);
 
     await this.#rpc("orchestration.dispatchCommand", {
       type: run.phase === "queued" ? "queued-run.cancel" : "run.interrupt",
@@ -523,21 +596,36 @@ export class T3CodeBridge extends T3CodeTransport {
     });
     const deadline = Date.now() + REQUEST_MS;
     while (Date.now() < deadline) {
-      const current = await this.readRun(reference);
-      if (!isActive(current.phase)) return this.#confirmStop(intent, current);
+      const current = await this.#read(intent);
+      if (!isActive(current.phase)) return confirm(current);
       if (current.revision !== run.revision) return unknownOutcome();
       await delay(100);
     }
     return unknownOutcome();
   }
 
-  async sendToRun(): Promise<never> {
-    throw new T3CodeTransportError("unsupported");
+  #nudgeKey(reference: string, dedupeKey: string): string {
+    return `nudge:${createHash("sha256").update(JSON.stringify([reference, dedupeKey])).digest("hex")}`;
   }
 
-  async wasSentToRun(reference: string): Promise<boolean> {
+  async sendToRun(reference: string, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: Reporting): Promise<void> {
+    const parent = this.#byReference(reference);
+    if (parent.nudge || !message || !dedupeKey) throw new T3CodeTransportError("unsupported");
+    const launchKey = this.#nudgeKey(reference, dedupeKey);
+    if (await this.wasSentToRun(reference, dedupeKey, signal)) return;
+    await this.#ensureRun({ launchKey, project: parent.project, prompt: message, reporting,
+      resume: { reference, launchKey: parent.launch_key } }, signal, true);
+  }
+
+  async wasSentToRun(reference: string, dedupeKey: string, signal?: AbortSignal): Promise<boolean> {
     this.#byReference(reference);
-    return false;
+    const intent = this.#intent("launch_key", this.#nudgeKey(reference, dedupeKey));
+    if (!intent || intent.delivery === "pending" || isRefusal(intent.delivery)) return false;
+    if (intent.delivery === "accepted") return true;
+    const turn = await this.#read(intent, signal);
+    if (turn.revision === `gone:${intent.reference}`) return unknownOutcome();
+    this.#moveDelivery(intent.reference, "dispatching", "accepted");
+    return true;
   }
 
   async checkHealth(): Promise<boolean> {

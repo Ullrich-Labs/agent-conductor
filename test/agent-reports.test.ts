@@ -310,6 +310,7 @@ test("bridge bearers only authorize one report while their run is open", async (
   assert.equal((await submit(firstBearer)).status, 204);
   assert.equal((await submit(firstBearer, { ...report, report_id: randomUUID() })).status, 409);
   transitionRun(db, first.id, "cancelled", 31, "CancelConfirmed");
+  assert.deepEqual(reports.route.authenticate(firstBearer), { id: first.id, scope: "bridge" });
   assert.equal((await submit(firstBearer)).status, 401);
   assert.throws(() => reports.bridgeCredential(first.id), /unavailable/);
 

@@ -2,6 +2,12 @@
 
 Tasks 9, 10 and 13 (slice 1). Built to [now-screen-data.md](now-screen-data.md).
 
+## Publication waits
+
+Task 16A records `on: merge` for publication and pull request head verification. The card is waiting
+for GitHub to confirm a head before it can move into review. A merge decision with an unavailable head
+hides the Merge on GitHub link until the task source verifies a head again.
+
 ## Run it
 
 Install dependencies and build before creating the first account. Use the offline bootstrap procedure

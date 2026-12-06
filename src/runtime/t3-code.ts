@@ -18,6 +18,7 @@ export interface T3CodeRun {
   readonly phase: keyof typeof STATUSES;
   /** Durable identity of the current run occurrence, including a tombstone for an ended run. */
   readonly revision: string;
+  readonly goneConfirmed?: boolean;
 }
 
 export interface T3CodeStop {
@@ -57,7 +58,7 @@ export abstract class T3CodeTransport {
   abstract recoverPendingStart(request: RuntimeStart, signal?: AbortSignal): Promise<string | undefined>;
   /** Return the launch keys whose report relays remain blocked after verification. */
   abstract restoreReportRelays(recover: ReportRelayRecovery, signal?: AbortSignal): Promise<readonly string[]>;
-  abstract sendToRun(reference: string, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void>;
+  abstract sendToRun(reference: string, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]): Promise<void>;
   abstract wasSentToRun(reference: string, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
   abstract readRun(reference: string, signal?: AbortSignal): Promise<T3CodeRun>;
   abstract findRun(launchKey: string, signal?: AbortSignal): Promise<T3CodeRun | undefined>;
@@ -77,7 +78,7 @@ function observation(run: T3CodeRun): RuntimeObservation {
   }
   const status = STATUSES[run.phase];
   const id = createHash("sha256").update(JSON.stringify([run.reference, run.revision, status])).digest("hex");
-  return { id, status };
+  return { id, status, ...(status === "gone" && { goneConfirmed: run.goneConfirmed === true }) };
 }
 
 async function call<T>(operation: () => T | Promise<T>): Promise<T> {
@@ -146,8 +147,8 @@ export class T3CodeRuntime implements AgentRuntime {
     });
   }
 
-  send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void> {
-    return call(() => this.#transport.sendToRun(handle.reference, message, dedupeKey, signal));
+  send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]): Promise<void> {
+    return call(() => this.#transport.sendToRun(handle.reference, message, dedupeKey, signal, reporting));
   }
 
   wasSent(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal): Promise<boolean> {

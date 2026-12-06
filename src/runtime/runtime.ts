@@ -28,6 +28,8 @@ export interface RuntimeObservation {
   /** Stable across reads of the same occurrence, distinct when a later occurrence returns to this status. */
   readonly id: string;
   readonly status: RuntimeStatus;
+  /** Termination evidence required before the loop can release the run's slot. */
+  readonly goneConfirmed?: boolean;
 }
 
 export interface RuntimeRun {
@@ -54,7 +56,7 @@ export interface AgentRuntime {
   /** Resume a stored start that demonstrably has not been sent. Otherwise leave reconciliation to lookup. */
   recoverPendingStart?(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle | undefined>;
   /** Retrying an outbox dedupe key delivers at most one message to this run. */
-  send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void>;
+  send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]): Promise<void>;
   /** False means the runtime can rule out acceptance, including a still-pending send. */
   wasSent(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
   status(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeObservation>;

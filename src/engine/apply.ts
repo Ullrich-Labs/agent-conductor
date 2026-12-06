@@ -293,7 +293,7 @@ class Draft {
 
   // Entries ---------------------------------------------------------------------------------------------------------
 
-  openNeed(kind: NeedKind, reason: string, scope: NeedScope = {}, at = this.now): boolean {
+  openNeed(kind: NeedKind, reason: string, scope: NeedScope = {}, at = this.now, choices = NEED_OPTIONS[kind]): boolean {
     if (this.card === null) return false;
     const exists = kind === "report_application_failed"
       ? this.needs.some((n) => n.kind === kind && n.run_id === scope.run_id)
@@ -302,7 +302,7 @@ class Draft {
     // Nothing to merge without a pull request number: `finish` asks for one (awaiting_pr) instead.
     if (kind === "ready_to_merge" && this.card.pr_number === null) return false;
     const ref = this.newRef();
-    const options = [...NEED_OPTIONS[kind]];
+    const options = [...choices];
     this.needs.push({ id: ref, card_id: this.card.id, batch_id: null, kind, options, opened_at: at, resolved_at: null, resolution: null, ...scope });
     this.changes.push({ type: "need_open", ref, card_id: this.card.id, batch_id: null, kind, reason, options, ...scope, at });
     return true;
@@ -658,6 +658,11 @@ function handle(d: Draft, fact: Fact): Outcome {
         d.openNeed("label_delivery_unclear",
           `Confirm whether the label ${operation} for "${label.name}" on ${target} took effect. Wait until the request can no longer land.`,
           { outbox_id: fact.outbox_id });
+      } else if (fact.kind === "nudge" && fact.refused_run_id !== undefined) {
+        const run = openRunOf(d.runs);
+        if (run?.id !== fact.refused_run_id || run.state !== "running" || run.cancel_requested_at !== null) return "wrong_state";
+        d.openNeed("run_overdue", "The runtime refused the reminder to submit a report.", runScope(run), d.now,
+          ["cancel_retry", "cancel_hold"]);
       } else {
         d.openNeed("delivery_unclear", `Could not confirm delivery of ${fact.kind} (outbox item ${fact.outbox_id})`);
       }
@@ -933,7 +938,6 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
       d.acceptPublication(run);
     }
     else if (newHead) d.waitForPublication(run.id);
-    else if (inFix) d.markAddressed(run, result);
   } else {
     return "invalid";
   }
@@ -978,7 +982,8 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
   }
   if (d.stage === "fix" && card.publication_run_id != null) {
     const run = d.runs.find((candidate) => candidate.id === card.publication_run_id);
-    if (run !== undefined && validFix(run.result) && run.result.head_sha === fact.head_sha) {
+    if (run !== undefined && validFix(run.result) && run.result.head_sha !== run.base_sha && fact.head_sha !== run.base_sha &&
+      (run.result.head_sha === fact.head_sha || run.result.head_sha === fact.contains_sha)) {
       d.markAddressed(run, run.result);
       d.acceptPublication(run);
     }

@@ -5,6 +5,9 @@ export interface TaskCursor {
   validators: Readonly<Record<string, string>>;
   /** Attached pull requests that returned missing on the last committed poll. */
   missingPullRequests?: readonly number[];
+  pullRequestMissesAt?: number;
+  issuePage?: { first: string; next: string; latest: number | null; malformed: boolean; startedAt: number; visited: string[] };
+  nextIssue?: number;
   /** Retry times for failed ancestry comparisons of this repository. */
   compareRetryAt?: Readonly<Record<string, number>>;
 }
@@ -66,11 +69,17 @@ export interface TaskTargets {
 }
 
 export interface TaskSource {
+  readonly separatePolls?: true;
   readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal,
-    remainingMs?: () => number): Promise<TaskSourceBatch>;
+    remainingMs?: () => number, poll?: TaskPoll): Promise<TaskSourceBatch>;
   /** A marker identifies one outbox action. Use the same marker for lookup and every delivery attempt. */
   findComment(repo: string, issue: number, marker: string, signal?: AbortSignal): Promise<number | null>;
   postComment(repo: string, issue: number, body: string, marker: string, signal?: AbortSignal): Promise<void>;
   setLabel(repo: string, issue: number, label: string, present: boolean, signal?: AbortSignal): Promise<void>;
   setState(repo: string, issue: number, state: TaskState, signal?: AbortSignal): Promise<void>;
+}
+
+export interface TaskPoll {
+  lane: "pulls" | "issues";
+  missExpiryMs: number;
 }

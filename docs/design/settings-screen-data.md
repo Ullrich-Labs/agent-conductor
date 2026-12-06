@@ -137,7 +137,7 @@ interface SettingsServer {
   name: string;
   enabled: boolean;
   state: "ok" | "unreachable" | "disabled";    // as on the Now screen
-  checkedAt: Ms | null;          // the latest reachability observation
+  checkedAt: Ms | null;          // timestamp of the displayed reachability observation
   slots: Record<SlotRole, { total: number; busy: number }>;   // total: not retired; busy: open leases
   line: string;                  // "2 runs open · reachable over SSH", written by the server
   test: TestView | null;         // the latest reachability test started from this screen

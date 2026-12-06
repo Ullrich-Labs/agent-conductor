@@ -487,6 +487,7 @@ test("section 5: fix targets worker agent with open findings; new head moves to 
   const sameHead = apply(vFix, reportFact(fixRun, { head_sha: SHA1, addressed: [30] }), T0, POLICY);
   assert.ok(sameHead.changes.some((c) => c.type === "run_state" && c.to === "succeeded"));
   assert.ok(!sameHead.changes.some((c) => c.type === "card_stage"));
+  assert.ok(!sameHead.changes.some((c) => c.type === "finding_fixed"));
 
   const pending = apply(vFix, reportFact(fixRun, { head_sha: SHA2, addressed: [30] }), T0, POLICY);
   assert.ok(pending.changes.some((c) => c.type === "card_publication" && c.run_id === fixRun.id));

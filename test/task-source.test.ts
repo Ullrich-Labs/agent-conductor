@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import {
-  addDependency, findCardBySource, getCard, getProject, insertCard, insertProject, listCardHistory,
+  addDependency, addFinding, findCardBySource, getCard, getProject, insertCard, insertProject, listCardHistory, listFindings,
   listProjectCards, openDatabase, reserveRun, setCardExternalLink, setCardPullRequest, setCardStage, setPublication, transitionRun, type Db,
 } from "../src/db/index.ts";
 import {
@@ -138,6 +138,32 @@ test("rejects malformed list envelopes, failed later pages, and pagination off t
   }));
   await assert.rejects(offOrigin.source.readChanges(repo, null, noTargets), /invalid pagination link/);
   assert.equal(offOrigin.requests.length, 1);
+});
+
+test("an issue lane checkpoints the next page without advancing its watermark past unread issues", async (t) => {
+  const { db, project } = setup(t);
+  const pages: number[] = [];
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname !== issuesPath) return Response.json(issue(Number(url.pathname.split("/").at(-1))));
+    const page = Number(url.searchParams.get("page") ?? 1);
+    pages.push(page);
+    const headers: Record<string, string> = page < 8 ? { link: `<?page=${page + 1}>; rel="next"` } : {};
+    return Response.json([issue(page)], { headers });
+  });
+  const sync = () => syncProjectTasks(db, project, {
+    readChanges: (repo, cursor, targets) => source.readChanges(repo, cursor, targets, undefined, () => 1_000,
+      { lane: "issues", missExpiryMs: 900_000 }),
+  }, { at: start });
+  await sync();
+  assert.deepEqual(pages, [1, 2, 3, 4, 5]);
+  assert.equal(listProjectCards(db, project).length, 5);
+  assert.equal(JSON.parse(getProject(db, project)!.task_cursor!).since, null);
+  await sync();
+  assert.deepEqual(pages, [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(listProjectCards(db, project).length, 8);
+  const cursor = JSON.parse(getProject(db, project)!.task_cursor!);
+  assert.equal(cursor.since, start);
+  assert.equal(cursor.issuePage, undefined);
 });
 
 test("posts comments, changes one label at a time, and writes issue state", async () => {
@@ -660,25 +686,29 @@ test("E30: a hanging compare fits inside the poll budget and commits healthy obs
     return new Promise<Response>(() => {});
   };
   const pollTimeout = 750;
-  const sync = (source: GitHubTaskSource) => syncProjectTasks(db, project, {
+  const sync = (source: GitHubTaskSource, rollback = false) => syncProjectTasks(db, project, {
     readChanges(repo, cursor, targets) {
       const deadline = systemClock.now() + pollTimeout;
       return callPort(systemClock, pollTimeout, new AbortController().signal, (signal) =>
         source.readChanges(repo, cursor, targets, signal, () => deadline - systemClock.now()));
     },
-  }, { at: time, applyFact: (fact) => applyTaskFact(db, fact, time, policy) });
+  }, { at: time, applyFact: (fact) => {
+    if (rollback) throw new Error("test observation rollback");
+    return applyTaskFact(db, fact, time, policy);
+  } });
 
-  await sync(fakeGitHub(route, () => time).source);
+  await assert.rejects(sync(fakeGitHub(route, () => time).source, true), /test observation rollback/);
   assert.equal(comparisons, 1);
   assert.ok(requestSignal?.aborted, "the compare's own timer aborts the request");
-  assert.equal(getCard(db, healthy)?.head_sha, healthyHead);
-  assert.equal(getCard(db, healthy)?.title, `Changed at ${time}`);
+  assert.equal(getCard(db, healthy)?.head_sha, reported);
+  assert.equal(getCard(db, healthy)?.title, "Old title");
   assert.equal(getCard(db, waiting)?.pr_number, null);
 
   time += 300_000;
   // A fresh source has no process-local state, so only the committed cursor can suppress the compare.
   await sync(fakeGitHub(route, () => time).source);
   assert.equal(comparisons, 1);
+  assert.equal(getCard(db, healthy)?.head_sha, healthyHead);
   assert.equal(getCard(db, healthy)?.title, `Changed at ${time}`);
 });
 
@@ -702,6 +732,50 @@ test("E30: backoff is armed before a compare can lose its poll", async () => {
   assert.equal(next.reportedPullRequests?.[0]?.containsCommit, false);
 });
 
+test("only a new published PR head containing a reported fix closes its findings", async (t) => {
+  const { db, project } = setup(t);
+  const policy = defaultPolicy("test");
+  const base = "1".repeat(40);
+  const fix = "2".repeat(40);
+  const head = "3".repeat(40);
+  const card = insertCard(db, { project_id: project, source_key: "1", title: "Report a fix", url: `https://github.com/${repo}/issues/1` }, start, "test");
+  setCardStage(db, card, { stage: "fix", waiting_on: "merge", at: start, actor: "test" });
+  setCardPullRequest(db, card, { pr_number: 7, head_sha: base });
+  const review = reserveRun(db, { card_id: card, kind: "review", deadline_at: start }, start);
+  transitionRun(db, review.id, "starting", start, "test");
+  transitionRun(db, review.id, "succeeded", start, "test");
+  const finding = addFinding(db, { run_id: review.id, severity: "major", title: "Fix the input" }, start);
+  const run = reserveRun(db, { card_id: card, kind: "fix", base_sha: base, deadline_at: start }, start);
+  transitionRun(db, run.id, "starting", start, "test");
+  transitionRun(db, run.id, "running", start, "test");
+  const { launch_key } = run;
+  assert.equal(applyFact(db, { type: "RunReported", card_id: card, launch_key,
+    result: { head_sha: fix, addressed: [finding] } }, start, policy, "agent").reason, "applied");
+  let contains = false;
+  let malformed = true;
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === issuesPath) return Response.json([issue(1)]);
+    if (url.pathname.endsWith("/pulls/7")) {
+      return Response.json({ number: 7, state: "open", head: malformed ? {} : { sha: head } });
+    }
+    assert.ok(url.pathname.endsWith(`/compare/${fix}...${head}`));
+    return Response.json({ status: contains ? "ahead" : "diverged", merge_base_commit: { sha: fix } });
+  });
+  const sync = () => syncProjectTasks(db, project, source, { at: start, applyFact: (fact) => applyTaskFact(db, fact, start, policy) });
+  await sync();
+  await sync();
+  assert.equal(getCard(db, card)?.task_pull_request, null, "malformed responses are not explicit misses");
+  malformed = false;
+  await sync();
+  assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, null);
+  assert.equal(getCard(db, card)?.stage, "fix");
+  contains = true;
+  await sync();
+  assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, run.id);
+  assert.equal(getCard(db, card)?.stage, "review");
+  assert.equal(getCard(db, card)?.head_sha, head);
+});
+
 test("E29: a single PR miss preserves the active approval path and only consecutive misses invalidate", async (t) => {
   const { db, project } = setup(t);
   const policy = defaultPolicy("test");
@@ -715,17 +789,22 @@ test("E29: a single PR miss preserves the active approval path and only consecut
 
   let status = 200;
   let time = start;
-  const { source } = fakeGitHub((url) => {
+  const route: Route = (url) => {
     if (url.pathname === issuesPath) return Response.json([issue(1)]);
     assert.ok(url.pathname.endsWith("/pulls/7"), url.pathname);
     return status === 404 ? new Response(null, { status }) : Response.json({ number: 7, state: "open", head: { sha } });
-  });
+  };
+  let source = fakeGitHub(route, () => time).source;
   const sync = () => syncProjectTasks(db, project, source, {
     at: ++time, applyFact: (fact) => applyTaskFact(db, fact, time, policy),
   });
   await sync();
   status = 404;
   assert.ok(!(await sync()).some(({ fact }) => fact.kind === "PullRequestObserved"));
+  assert.equal(getCard(db, card)?.task_pull_request, JSON.stringify([7, "open", sha]));
+  time += 15 * 60_000 + 1;
+  source = fakeGitHub(route, () => time).source;
+  assert.ok(!(await sync()).some(({ fact }) => fact.kind === "PullRequestObserved"), "a miss expires across a restart");
   assert.equal(getCard(db, card)?.task_pull_request, JSON.stringify([7, "open", sha]));
   const { launch_key } = run;
   assert.equal(applyFact(db, {

@@ -2,6 +2,12 @@
 
 Tasks 9, 11 and 13 (slice 1). Built to [settings-screen-data.md](settings-screen-data.md).
 
+## Server reachability
+
+Settings displays the result and timestamp from the same stored reachability observation. Automatic probes
+and manual tests update them together when they establish reachability. The manual test row retains its
+own result and completion time, including credential errors and timeouts.
+
 ## Run it
 
 Start the app and sign in using the [startup steps](now-screen-notes.md#run-it). Open `/settings` or

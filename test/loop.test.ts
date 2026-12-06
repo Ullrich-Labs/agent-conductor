@@ -1671,6 +1671,102 @@ test("a reminder with a lost reply is reconciled by its original dedupe key", as
   conn.close();
 });
 
+test("a permanent reminder refusal offers cancellation choices and keeps the worker slot", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  runtime.send = async () => { throw new RuntimeError("permanent", { reason: "resume-unavailable" }); };
+  const { loop } = setup(conn, clock, runtime);
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  loop.accept({ type: "RunObserved", run_id: run.id, observation_id: "idle", status: "idle" });
+  await drain();
+  assert.equal(db.getOutboxByKey(conn, `nudge:${run.launch_key}:1`)?.state, "failed");
+  const [need] = db.listOpenNeedsOwner(conn);
+  assert.equal(need?.kind, "run_overdue");
+  assert.equal(need.run_id, run.id);
+  assert.match(need.reason, /runtime refused the reminder/i);
+  assert.deepEqual(JSON.parse(need.options!), ["cancel_retry", "cancel_hold"]);
+  assert.ok(db.getOpenLease(conn, run.id));
+});
+
+test("a runtime's unconfirmed gone observation cannot release a worker slot", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let goneConfirmed = false;
+  runtime.status = async () => ({ status: "gone", id: `gone:${goneConfirmed}`, goneConfirmed });
+  const { loop } = setup(conn, clock, runtime, { safetyIntervalMs: 10 });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  clock.advance(10);
+  await drain();
+  assert.equal(db.getRun(conn, run.id)?.state, "running");
+  assert.ok(db.getOpenLease(conn, run.id));
+  assert.deepEqual(db.listRunObservations(conn, run.id), []);
+  goneConfirmed = true;
+  clock.advance(10);
+  await drain();
+  assert.equal(db.getRun(conn, run.id)?.error_class, "gone");
+  assert.equal(db.getOpenLease(conn, run.id), undefined);
+});
+
+test("pull request verification commits before a slow issue lane can exhaust its own budget", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { first } = fixture(conn, clock);
+  db.setCardStage(conn, first, { stage: "fix", waiting_on: "merge", at: clock.now(), actor: "test" });
+  db.setCardPullRequest(conn, first, { pr_number: 1, head_sha: SHA1 });
+  const calls: string[] = [];
+  let issueSignal: AbortSignal | undefined;
+  const taskSource: TaskSource = {
+    separatePolls: true,
+    async readChanges(_repo, cursor, _targets, signal, _remaining, poll) {
+      calls.push(poll?.lane ?? "shared");
+      if (poll?.lane !== "pulls") {
+        issueSignal = signal;
+        return new Promise(() => {});
+      }
+      return { ...emptyTasks(), cursor: cursor ?? emptyTasks().cursor,
+        pullRequests: [{ number: 1, state: "open", headSha: SHA2 }] };
+    },
+    findComment: async () => null, postComment: async () => {}, setLabel: async () => {}, setState: async () => {},
+  };
+  const { loop } = setup(conn, clock, new FakeRuntime(), { taskSource, portTimeoutMs: 20 });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.start();
+  await drain();
+  assert.deepEqual(calls, ["pulls", "issues"]);
+  assert.equal(db.getCard(conn, first)?.head_sha, SHA2);
+  assert.equal(issueSignal?.aborted, false);
+  clock.advance(20);
+  await drain();
+  assert.equal(issueSignal?.aborted, true);
+  assert.equal(db.getCard(conn, first)?.head_sha, SHA2);
+});
+
+test("Settings displays the automatic health state with its own observation time", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { worker } = fixture(conn, clock);
+  db.setHostRuntimeHealth(conn, worker, "offline", clock.now());
+  clock.advance(10);
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.start();
+  await drain();
+  const settings = readSettings(conn, readBoardRows(conn), "UTC", DEFAULT_CHOICES);
+  const server = settings.servers.find(({ id }) => id === worker);
+  assert.equal(server?.state, "ok");
+  assert.equal(server.checkedAt, clock.now());
+});
+
 test("the inbox records a late engine outcome without applying the report to a closed run", async (t) => {
   for (const receivedOpen of [true, false]) {
     await t.test(receivedOpen ? "closed after intake" : "closed before intake", async () => {

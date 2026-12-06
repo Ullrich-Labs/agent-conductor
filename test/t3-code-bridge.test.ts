@@ -84,6 +84,7 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   let validation: { reached(): void; wait: Promise<void> } | undefined;
   let sends = 0;
   let launches = 0;
+  let loseReply = false;
   t.mock.method(globalThis, "fetch", async (input: URL) => {
     if (input.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
     assert.equal(input.pathname, `/api/orchestration/threads/${encodeURIComponent(threadId)}`);
@@ -153,7 +154,7 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
           }
           commandIds.push(payload.commandId);
           addRun(payload.messageId, payload.text, commandIds.length === 1 ? "queued" : "running");
-          if (commandIds.length === 1) {
+          if (commandIds.length === 1 || loseReply) {
             this.dispatchEvent(new Event("close"));
             return;
           }
@@ -319,8 +320,33 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
     { threadId, runId: runs[1]!.id },
   ]);
   await assert.rejects(submit(fixPath!), { code: "ENOENT" });
-  projectionStatus = 404;
-  assert.equal((await next.status(secondFix.handle)).status, "gone");
+  await t.test("a lone 404 does not close a run, and restart retains only provisional evidence", async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    projectionStatus = 404;
+    await assert.rejects(next.status(secondFix.handle), unclear);
+    const terminal = () => store.prepare("SELECT terminal_run FROM t3_bridge_launch WHERE launch_key = 'fix-two'").get()?.terminal_run;
+    assert.equal(terminal(), null);
+
+    const restartedStore = new DatabaseSync(database);
+    const restartedBridge = new T3CodeBridge({ ...options, store: restartedStore });
+    t.after(() => { restartedBridge.close(); restartedStore.close(); });
+    const afterRestart = new T3CodeRuntime(restartedBridge, () => undefined);
+    now += 1_000;
+    projectionStatus = 200;
+    assert.equal((await afterRestart.status(secondFix.handle)).status, "running");
+    assert.equal(terminal(), null);
+
+    projectionStatus = 404;
+    await assert.rejects(next.status(secondFix.handle), unclear);
+    await assert.rejects(afterRestart.status(secondFix.handle), unclear, "a second 404 too soon proves nothing");
+    now += 1_000;
+    assert.deepEqual(await afterRestart.status(secondFix.handle), {
+      status: "gone", goneConfirmed: true, id: (await next.status(secondFix.handle)).id,
+    });
+    assert.ok(terminal());
+    projectionStatus = 200;
+  });
   assert.deepEqual(await next.cancel(secondFix.handle), { workerProcess: "unchecked", backgroundProcesses: "unchecked" });
   assert.equal((await next.list(fix.launchKey))[0]?.observation.status, "gone");
   assert.deepEqual(await next.start(fix), recovered.handle);
@@ -376,6 +402,40 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
       }
     });
   }
+
+  await t.test("a report reminder recovers a lost reply once and tracks its own turn and socket", async (t) => {
+    const beforeSend = sends;
+    const reporting = { url: reportUrl, token: workerToken };
+    projectionStatus = 200;
+    visibleRuns = runs.length;
+    loseReply = true;
+    await assert.rejects(next.send(parent, "Send the missing report.", "reminder-1", undefined, reporting), unclear);
+    loseReply = false;
+    await assert.rejects(next.wasSent(parent, "reminder-1"), unclear, "an invisible turn has an unknown outcome");
+    await assert.rejects(next.send(parent, "Send the missing report.", "reminder-1", undefined, reporting), unclear);
+    assert.equal(sends, beforeSend + 1);
+    visibleRuns++;
+    assert.equal(await next.wasSent(parent, "reminder-1"), true);
+    await next.send(parent, "Send the missing report.", "reminder-1", undefined, reporting);
+    assert.equal(sends, beforeSend + 1);
+    assert.equal((await next.status(parent)).status, "running");
+    const nudgePath = paths.at(-1)!;
+    assert.notEqual(nudgePath, workPath);
+    assert.equal(await submit(nudgePath), 204);
+    assert.equal(received.at(-1), `Bearer ${workerToken}`);
+
+    restarted.close();
+    const afterRestart = new T3CodeBridge({ ...options, store });
+    t.after(() => afterRestart.close());
+    assert.deepEqual(await afterRestart.restoreReportRelays((key) => key === parent.launchKey ? reporting : undefined), []);
+    assert.equal(await submit(nudgePath), 204);
+    assert.equal(received.at(-1), `Bearer ${workerToken}`);
+    await assert.rejects(submit(workPath!), { code: "ENOENT" });
+
+    archivedAt = "earlier";
+    await assert.rejects(next.send(parent, "Send the missing report.", "reminder-2", undefined, reporting), permanent);
+    assert.equal(sends, beforeSend + 1);
+  });
 });
 
 test("relay verification uses a bounded parallel pool and abandons unverified relays at its deadline", async (t) => {

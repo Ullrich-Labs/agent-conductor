@@ -43,7 +43,7 @@ export class StaleTaskSyncError extends Error {
   }
 }
 
-/** Fetches outside SQLite, then writes observations, facts and cursor in one synchronous transaction. */
+/** Fetches outside SQLite. Compare backoff survives a rollback of the observations and their cursor. */
 export async function syncProjectTasks(
   db: Db,
   projectId: number,
@@ -56,13 +56,15 @@ export async function syncProjectTasks(
 
   const cards = listProjectCards(db, projectId);
   const pending = cards.flatMap((card) => {
-    if (card.stage !== "working" || card.publication_run_id === null) return [];
+    if ((card.stage !== "working" && card.stage !== "fix") || card.publication_run_id === null) return [];
     const run = getRun(db, card.publication_run_id);
     const result = JSON.parse(run?.result ?? "null") as { pr_number?: number; head_sha?: string } | null;
-    return Number.isSafeInteger(result?.pr_number) && result!.pr_number! > 0 && typeof result?.head_sha === "string"
-      ? [{ cardId: card.id, runId: card.publication_run_id, number: result!.pr_number!, commit: result.head_sha }] : [];
+    const number = card.stage === "fix" ? card.pr_number : result?.pr_number;
+    return typeof number === "number" && Number.isSafeInteger(number) && number > 0 && typeof result?.head_sha === "string"
+      ? [{ cardId: card.id, runId: card.publication_run_id, stage: card.stage, number, commit: result.head_sha }] : [];
   });
-  const cursor = full || project.task_cursor === null ? null : JSON.parse(project.task_cursor) as TaskCursor;
+  const storedCursor = project.task_cursor === null ? null : JSON.parse(project.task_cursor) as TaskCursor;
+  const cursor = full ? { since: null, validators: {}, compareRetryAt: storedCursor?.compareRetryAt } : storedCursor;
   const batch = await source.readChanges(project.repo, cursor, {
     issues: cards.flatMap((card) => {
       const number = Number(card.source_key);
@@ -75,12 +77,25 @@ export async function syncProjectTasks(
     headCommits: cards.flatMap((card) => awaitsPullRequest(card) ? [card.head_sha!] : []),
   });
 
-  return transaction(db, () => {
+  let expectedRevision = project.task_sync_revision;
+  const verifyRevision = () => {
     beforeWrite?.();
     const current = getProject(db, projectId);
-    if (!current?.enabled || current.repo !== project.repo || current.task_sync_revision !== project.task_sync_revision) {
+    if (!current?.enabled || current.repo !== project.repo || current.task_sync_revision !== expectedRevision) {
       throw new StaleTaskSyncError();
     }
+  };
+  if (Object.entries(batch.cursor.compareRetryAt ?? {}).some(([key, retryAt]) => retryAt > (storedCursor?.compareRetryAt?.[key] ?? 0))) {
+    transaction(db, () => {
+      verifyRevision();
+      updateProjectTaskCursor(db, projectId, { since: null, validators: {}, ...storedCursor,
+        compareRetryAt: { ...storedCursor?.compareRetryAt, ...batch.cursor.compareRetryAt } });
+    });
+    expectedRevision++;
+  }
+
+  return transaction(db, () => {
+    verifyRevision();
 
     const facts: RecordedTaskFact[] = [];
     const report = (fact: TaskFact) => {
@@ -122,11 +137,11 @@ export async function syncProjectTasks(
     }
     for (const target of pending) {
       const card = getCard(db, target.cardId);
-      if (card?.publication_run_id !== target.runId || card.stage !== "working") continue;
+      if (card?.publication_run_id !== target.runId || card.stage !== target.stage) continue;
       const observed = batch.reportedPullRequests?.find(({ number, commit }) => number === target.number && commit === target.commit);
       if (observed === undefined) continue;
       if (observed.pull === null) {
-        observeMissing(card, target.number);
+        if (target.stage === "working") observeMissing(card, target.number);
         continue;
       }
       const { pull } = observed;
