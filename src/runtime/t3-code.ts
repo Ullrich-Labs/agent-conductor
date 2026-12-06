@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import {
-  RuntimeError, type AgentRuntime, type ReportReader, type RuntimeHandle, type RuntimeObservation,
+  RuntimeError, type AgentRuntime, type ReportReader, type RuntimeCancellation, type RuntimeHandle, type RuntimeObservation,
   type RuntimeRun, type RuntimeStart, type RuntimeStatus,
 } from "./runtime.ts";
 
@@ -17,6 +17,11 @@ export interface T3CodeRun {
   readonly phase: keyof typeof STATUSES;
   /** Durable identity of the current run occurrence, including a tombstone for an ended run. */
   readonly revision: string;
+}
+
+export interface T3CodeStop {
+  readonly run: T3CodeRun;
+  readonly workerProcess: RuntimeCancellation["workerProcess"];
 }
 
 export type T3CodeFailure = "not-accepted" | "outcome-unknown" | "unsupported";
@@ -38,7 +43,7 @@ export abstract class T3CodeTransport {
   abstract wasSentToRun(reference: string, dedupeKey: string): Promise<boolean>;
   abstract readRun(reference: string): Promise<T3CodeRun>;
   abstract findRun(launchKey: string): Promise<T3CodeRun | undefined>;
-  abstract stopRun(reference: string): Promise<T3CodeRun>;
+  abstract stopRun(reference: string): Promise<T3CodeStop>;
   abstract checkHealth(): Promise<boolean>;
 }
 
@@ -130,12 +135,14 @@ export class T3CodeRuntime implements AgentRuntime {
     return call(() => this.#readReport(handle.launchKey));
   }
 
-  cancel(handle: RuntimeHandle): Promise<void> {
+  cancel(handle: RuntimeHandle): Promise<RuntimeCancellation> {
     return call(async () => {
-      const run = await this.#transport.stopRun(handle.reference);
-      if (run?.reference !== handle.reference || observation(run).status === "running") {
+      const { run, workerProcess } = await this.#transport.stopRun(handle.reference);
+      if (run?.reference !== handle.reference || observation(run).status === "running" ||
+        (workerProcess !== "stopped" && workerProcess !== "unchecked")) {
         throw new RuntimeError("unclear");
       }
+      return { workerProcess, backgroundProcesses: "unchecked" };
     });
   }
 

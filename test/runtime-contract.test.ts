@@ -184,8 +184,8 @@ test("T3 Code adapter rejects a status response for a different run", async () =
 
 test("T3 Code adapter requires the target run's terminal observation to confirm a stop", async () => {
   class UnconfirmedStopTransport extends FakeT3CodeTransport {
-    override stopRun(reference: string) {
-      return this.readRun(reference);
+    override async stopRun(reference: string) {
+      return { run: await this.readRun(reference), workerProcess: "unchecked" as const };
     }
   }
   const runtime = new T3CodeRuntime(new UnconfirmedStopTransport(), () => undefined);

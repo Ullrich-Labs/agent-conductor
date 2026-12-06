@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { isBridgeReportCredential } from "./reports.ts";
 import type { RuntimeStart } from "./runtime.ts";
-import { openReportRelay } from "./t3-code-report.ts";
-import { T3CodeTransport, T3CodeTransportError, type T3CodeRun } from "./t3-code.ts";
+import { cleanStaleReportRelays, openReportRelay } from "./t3-code-report.ts";
+import { T3CodeTransport, T3CodeTransportError, type T3CodeRun, type T3CodeStop } from "./t3-code.ts";
 
 const PHASE = {
   preparing: "executing", queued: "executing", starting: "executing", running: "executing", waiting: "executing",
@@ -31,9 +32,13 @@ interface BridgeOptions {
   readonly bearer: string;
   /** Dedicated, durable database for this T3 Code environment. */
   readonly store: DatabaseSync;
+  /** Use the stable ID from the app database. */
+  readonly installationId: string;
   /** Private, host-local directory shared with the report command. */
   readonly reportDirectory: string;
   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+  /** Trusted run-specific process evidence, when available. Undefined means no evidence source for this run. */
+  readonly workerHasStopped?: (target: { threadId: string; runId: string }) => Promise<boolean | undefined>;
 }
 
 function ids(reference: string) {
@@ -51,11 +56,13 @@ export class T3CodeBridge extends T3CodeTransport {
 
   constructor(options: BridgeOptions) {
     super();
+    if (!options.installationId) throw new Error("T3 Code bridge requires an installation ID.");
     this.#options = options;
     options.store.exec(`CREATE TABLE IF NOT EXISTS t3_bridge_launch (
       launch_key TEXT PRIMARY KEY, reference TEXT UNIQUE NOT NULL, project TEXT NOT NULL,
       terminal_run TEXT, terminal_phase TEXT
     ) STRICT`);
+    cleanStaleReportRelays(options.reportDirectory);
   }
 
   #intent(column: "launch_key" | "reference", value: string) {
@@ -112,21 +119,22 @@ export class T3CodeBridge extends T3CodeTransport {
 
   async ensureRun(request: RuntimeStart): Promise<string> {
     const existing = this.#intent("launch_key", request.launchKey);
-    if (existing) return (await this.#read(existing)).reference;
+    if (existing) return this.#recover(existing, request.project);
     if (request.resume || !request.model) throw new T3CodeTransportError("unsupported");
-    if (request.reporting && (!request.reporting.token || request.prompt.includes(request.reporting.token))) {
+    if (request.reporting && (!isBridgeReportCredential(request.reporting.token) || request.prompt.includes(request.reporting.token))) {
       throw new T3CodeTransportError("not-accepted");
     }
 
-    const reference = createHash("sha256").update(request.launchKey).digest("hex");
+    const reference = createHash("sha256").update(JSON.stringify([this.#options.installationId, request.launchKey])).digest("hex");
     const { changes } = this.#options.store.prepare(`INSERT OR IGNORE INTO t3_bridge_launch
       (launch_key, reference, project) VALUES (?, ?, ?)`).run(request.launchKey, reference, request.project);
-    if (!changes) return (await this.readRun(reference)).reference;
+    if (!changes) return this.#recover(this.#byReference(reference), request.project);
 
     let prompt = request.prompt;
     try {
       if (request.reporting) {
-        const relay = await openReportRelay(this.#options.reportDirectory, request.reporting);
+        const relay = await openReportRelay(this.#options.reportDirectory, request.reporting,
+          () => this.#intent("reference", reference)?.terminal_run === null);
         this.#reportRelays.set(reference, relay.close);
         prompt += `\n\n${relay.instruction}`;
       }
@@ -147,6 +155,11 @@ export class T3CodeBridge extends T3CodeTransport {
       initialMessage: { messageId, text: prompt, attachments: [] },
     });
     return reference;
+  }
+
+  async #recover(intent: Intent, project: string): Promise<string> {
+    if (intent.project !== project) throw new T3CodeTransportError("unsupported");
+    return (await this.#read(intent)).reference;
   }
 
   async #nativeRun(intent: Intent): Promise<NativeRun> {
@@ -199,11 +212,18 @@ export class T3CodeBridge extends T3CodeTransport {
     return this.#read(this.#byReference(reference));
   }
 
-  async stopRun(reference: string): Promise<T3CodeRun> {
+  async #confirmStop(run: T3CodeRun): Promise<T3CodeStop> {
+    const { threadId } = ids(run.reference);
+    const stopped = await this.#options.workerHasStopped?.({ threadId, runId: run.revision });
+    if (stopped === false) return unknownOutcome();
+    return { run, workerProcess: stopped === true ? "stopped" : "unchecked" };
+  }
+
+  async stopRun(reference: string): Promise<T3CodeStop> {
     const intent = this.#byReference(reference);
-    if (intent.terminal_run) return this.#read(intent);
+    if (intent.terminal_run) return this.#confirmStop(await this.#read(intent));
     const run = await this.#nativeRun(intent);
-    if (PHASE[run.status] !== "executing") return this.#observe(intent, run);
+    if (PHASE[run.status] !== "executing") return this.#confirmStop(this.#observe(intent, run));
 
     await this.#rpc("orchestration.dispatchCommand", {
       type: run.status === "queued" ? "queued-run.cancel" : "run.interrupt",
@@ -213,7 +233,7 @@ export class T3CodeBridge extends T3CodeTransport {
     while (Date.now() < deadline) {
       const current = await this.#nativeRun(intent);
       if (current.id !== run.id) return unknownOutcome();
-      if (PHASE[current.status] !== "executing") return this.#observe(intent, current);
+      if (PHASE[current.status] !== "executing") return this.#confirmStop(this.#observe(intent, current));
       await delay(100);
     }
     return unknownOutcome();

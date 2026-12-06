@@ -35,6 +35,11 @@ export interface RuntimeRun {
   readonly observation: RuntimeObservation;
 }
 
+export interface RuntimeCancellation {
+  readonly workerProcess: "stopped" | "unchecked";
+  readonly backgroundProcesses: "unchecked";
+}
+
 export type ReportReader = (launchKey: string) => AgentReport | undefined;
 
 export interface AgentRuntime {
@@ -47,8 +52,8 @@ export interface AgentRuntime {
   status(handle: RuntimeHandle): Promise<RuntimeObservation>;
   /** The explicit agent report, if accepted by the app. */
   result(handle: RuntimeHandle): Promise<AgentReport | undefined>;
-  /** Success confirms the run cannot keep executing. */
-  cancel(handle: RuntimeHandle): Promise<void>;
+  /** Confirms termination of the runtime run and describes which processes were checked. */
+  cancel(handle: RuntimeHandle): Promise<RuntimeCancellation>;
   /** An empty result is definitive. An unresolved or failed lookup throws. Includes retained ended runs. */
   list(launchKey: string): Promise<readonly RuntimeRun[]>;
   health(): Promise<{ readonly available: boolean }>;

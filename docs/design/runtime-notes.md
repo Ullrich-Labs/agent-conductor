@@ -22,7 +22,9 @@ Use a new temporary T3 Code base directory, a loopback server, and one empty Git
 only that project and issue an expiring T3 Code bearer with orchestration read and operate scopes.
 Use the normal subscription for the provider. Give `T3CodeBridge` a fresh SQLite file, a private
 local directory for report sockets, and the isolated server endpoint and bearer. Use a throwaway
-app database and a freshly generated signing key to issue a report credential for one test run.
+app database and pass its stable `getInstallationId(db)` to the bridge. Use a freshly generated
+signing key and `createAgentReports(...).bridgeCredential(runId)` to issue a report credential
+for one test run.
 
 1. Prepare a valid test report and a script that appends to a temporary text file until
    interrupted, with a short time limit. Start once through `T3CodeRuntime` with an explicit
@@ -44,14 +46,28 @@ app database and a freshly generated signing key to issue a report credential fo
 | Private report delivery | FAIL, incomplete live evidence. The writer ran after the relay returned 204. The saved prompt, command arguments, both transcripts, state files, and logs had zero matches for the run's bearer format. A model-options assertion exited before saving the live `ps` result. The regression test separately verified the exact synthetic bearer was absent from the reporter's live arguments during an authenticated submission. |
 | Confirmed cancellation | PASS. T3 Code recorded the exact run and its provider turn as interrupted and cleared the active run. The writer PID was gone and the file stopped changing. |
 
-The bridge reserves the launch key before dispatch and correlates the projected run by its exact
-message ID. It retains terminal evidence in SQLite. A reservation with no matching run stays
-unclear and requires manual reconciliation, including when the bridge stops before dispatch.
+The bridge reserves the launch key before dispatch and uses the stable installation ID to derive
+thread and message IDs. It checks the project when reading the projected run and retains terminal
+evidence in SQLite. A reservation with no matching run stays unclear and requires manual
+reconciliation, including when the bridge stops before dispatch.
+
 The reporter subprocess gets `APP_REPORT_URL` and `APP_REPORT_TOKEN` in its environment. The
-agent sees a local report socket and receives an HTTP status. The socket assumes a trusted OS
-user and a running bridge process. The bridge supports new threads. Sends, thread reuse, and
-report relay recovery across a bridge restart remain integration work. A clean live capture of
-the reporter's process arguments remains manual and requires a separately authorized trial.
+agent submits JSON through an owner-only local socket and receives an HTTP status. A hostile
+agent running as the same OS user could read the reporter's environment during submission. The
+credential is scoped to one run and one stored report. It becomes unusable once the app closes
+the run. Each relay submission also checks SQLite for a terminal runtime run, including when a
+different bridge instance recorded it. Running the reporter as a separate OS user is a later
+hardening option. Startup removes app-owned relay directories whose recorded PID no longer exists.
+
+Cancellation confirms the exact T3 run has a terminal state and completion timestamp. When a
+trusted worker PID or heartbeat check is configured and available for that run, cancellation
+also requires evidence that its worker stopped. The result records whether this check ran.
+The T3 projection alone gives no worker PID or heartbeat. Processes started in the background
+by the agent are unchecked. The original live trial verified its writer separately.
+
+The bridge supports new threads. Sends, thread reuse, and report relay recovery across a bridge
+restart remain integration work. A clean live capture of the reporter's process arguments
+remains manual and requires a separately authorized trial.
 
 ## Transport contract
 
@@ -75,8 +91,8 @@ in-memory transport exercises the adapter. A live transport needs to provide the
   by run and key across retries and after the run ends. Return false only when the bridge
   can rule out an accepted or still-pending send. Scope sends to the intended turn when
   threads are reused.
-- Confirm cancellation when the targeted run can no longer execute. Keep the run reference
-  and confirmation scoped to its own turn when a later run reuses the thread.
+- Confirm runtime termination for the targeted turn. Confirm the worker stopped whenever there
+  is run-specific process evidence and report the scope of the confirmation.
 - Check availability and classify failures. A definite refusal guarantees that the operation
   took no effect and may be transient. A permanent failure also guarantees no effect and needs a
   changed target or configuration. Timeouts, lost connections, and unclassified failures stay
@@ -101,8 +117,8 @@ engine's late-event rule. The outcome is `late` with no card or run state change
 late audit if intake did not already record it, then mark the report consumed. An engine
 transaction that rolls back leaves the report pending.
 
-Intake on an already closed run stores the payload as `late_report_result` and audits the
-late delivery. For a report received while the run is open, intake stores review findings
+The original report credential allows intake on an already closed run. The app stores the
+payload as `late_report_result` and audits the late delivery. For a report received while the run is open, intake stores review findings
 with the receipt. The converter tells the engine those findings are already present. A
 blocked report for an open run uses the engine's run-failure handling. Findings from stale
 reviews stay in history. Fix runs receive only findings from reviews that counted.
