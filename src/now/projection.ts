@@ -1,4 +1,4 @@
-// Project stored facts onto the Now contract. Shared by the database and sample adapters.
+// Project stored facts onto the Now contract. Shared by the database and test fixtures.
 
 import { compareBatches } from "./apply.ts";
 import {

@@ -14,8 +14,9 @@
   accounts and changes roles through authenticated requests. Disabling or demoting the last enabled
   admin is refused. There is no account deletion endpoint.
 - **HTTP boundary.** Install `createAuthenticatedHandler` as the request listener for the production
-  Node server, including static files, reads and both streams. The only public route is
-  `POST /api/auth/session`. The same path supports authenticated GET and DELETE for looking up
+  Node server, including static files, reads and both streams. The public sign-in page at
+  `/sign-in` and its script and stylesheet can load without a session. The page submits JSON
+  to `POST /api/auth/session`, the only public write. The same API path supports authenticated GET and DELETE for looking up
   the current viewer and signing out. Admin writes use `POST /api/auth/users` with name, password
   and role, and `PUT /api/auth/users/{id}/role` with role. Admins list accounts with
   `GET /api/auth/users`, reset a password with `PUT /api/auth/users/{id}/password` and `password`,

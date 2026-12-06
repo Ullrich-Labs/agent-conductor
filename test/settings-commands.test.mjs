@@ -5,10 +5,10 @@ import { spawn } from "node:child_process";
 import { request } from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { guardHandler } from "../src/now/sample/guard.ts";
-import { normalWorld, SETTINGS_LIVE_LOOP } from "../src/settings/sample/scenarios.ts";
-import { settingsSample } from "../src/settings/sample/routes.ts";
-import { commandIdOf, connectionState, runCommand, ScriptedSettingsServer } from "../src/settings/sample/world.ts";
+import { guardHandler } from "./fixtures/now/guard.ts";
+import { normalWorld, SETTINGS_LIVE_LOOP } from "./fixtures/settings/scenarios.ts";
+import { settingsSample } from "./fixtures/settings/routes.ts";
+import { commandIdOf, connectionState, runCommand, ScriptedSettingsServer } from "./fixtures/settings/world.ts";
 import { PostTracker } from "../src/web/posts.ts";
 
 /** Timers the test releases by hand, so two commands can be in flight at once. */
@@ -79,7 +79,7 @@ test("a handler that throws, at once or later, answers 500 and does not end the 
 });
 
 test("the sample server answers malformed command bodies with 400 and keeps running (HIGH 2)", async (ctx) => {
-  const serve = fileURLToPath(new URL("../src/now/sample/serve.ts", import.meta.url));
+  const serve = fileURLToPath(new URL("./fixtures/now/serve.ts", import.meta.url));
   const child = spawn(process.execPath, [serve], { env: { ...process.env, PORT: "0" }, stdio: ["ignore", "pipe", "pipe"] });
   ctx.after(() => child.kill());
   const port = await new Promise((resolve, reject) => {

@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type KeyProbe, type MasterKeys } from "../auth/index.ts";
-import { RequestError } from "../auth/http.ts";
+import { RequestError, sendAsset } from "../auth/http.ts";
 import { all, getSettingValue, type Db } from "../db/index.ts";
 import type { Choices } from "../settings/contract.ts";
 import { CommandRefusal } from "./command-error.ts";
@@ -21,7 +21,6 @@ export interface AppOptions extends HttpOptions {
   timezone?: string;
   masterKeys?: MasterKeys;
   choices?: Choices;
-  asset?: (url: string) => { type: string; body: string | Buffer } | undefined;
   agentLink?: AgentLink;
   settingsChecks?: SettingsChecks;
 }
@@ -77,11 +76,7 @@ export function createApp(db: Db, options: AppOptions) {
     if (get || context.method === "HEAD") {
       if (path === "/favicon.ico") return end(res, 204);
       const asset = options.asset?.(path);
-      if (asset) {
-        res.writeHead(200, { "Content-Type": asset.type, "Content-Length": Buffer.byteLength(asset.body) });
-        res.end(context.method === "HEAD" ? undefined : asset.body);
-        return;
-      }
+      if (asset) return sendAsset(res, context.method, asset);
     }
     end(res, 404);
   });

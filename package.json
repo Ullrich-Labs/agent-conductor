@@ -8,13 +8,12 @@
     "node": "^22.18.0 || >=24"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\" && tsc",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit && tsc --noEmit -p test/tsconfig.json",
     "lint": "eslint . --max-warnings 0",
     "test": "node --test \"test/**/*.test.mjs\" \"test/**/*.test.ts\"",
-    "check": "npm run typecheck && npm run lint && npm test && node scripts/dev/brand.mjs --check && node scripts/dev/privacy.mjs && node scripts/dev/check-logs.mjs",
-    "dev:sample": "tsc && node dist/now/sample/serve.js"
+    "check": "npm run typecheck && npm run lint && npm test && node scripts/dev/brand.mjs --check && node scripts/dev/privacy.mjs && node scripts/dev/check-logs.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

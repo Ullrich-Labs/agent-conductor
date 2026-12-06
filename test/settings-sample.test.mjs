@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { applySettingsOps } from "../src/settings/apply.ts";
 import { AUDIT_LIMIT, ROLE_COMMANDS, ROLE_DENIED, SLOT_ROLES } from "../src/settings/contract.ts";
-import { edgesWorld, normalWorld, SETTINGS_LIVE_LOOP, SETTINGS_SCENARIOS } from "../src/settings/sample/scenarios.ts";
-import { assemble, assembleNeutral, connectionState, runCommand, ScriptedSettingsServer } from "../src/settings/sample/world.ts";
+import { edgesWorld, normalWorld, SETTINGS_LIVE_LOOP, SETTINGS_SCENARIOS } from "./fixtures/settings/scenarios.ts";
+import { assemble, assembleNeutral, connectionState, runCommand, ScriptedSettingsServer } from "./fixtures/settings/world.ts";
 import { LiveClient } from "../src/web/client.ts";
 
 const snapshots = Object.fromEntries(Object.entries(SETTINGS_SCENARIOS).map(([name, make]) => [name, assemble(make())]));

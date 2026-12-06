@@ -27,6 +27,13 @@ export interface BearerPrincipal {
   readonly scope: string;
 }
 
+interface BrowserAsset {
+  type: string;
+  body: string | Buffer;
+}
+
+const SIGN_IN_ASSETS = new Set(["/app/web/sign-in.js", "/static/styles.css"]);
+
 export interface BearerPost {
   readonly path: string;
   /** Resolves the authenticated principal for this operation. */
@@ -43,6 +50,7 @@ export interface HttpOptions {
   appWriteRole?: (pathname: string) => Role;
   /** A service credential can reach this exact POST path only. */
   bearerPost?: BearerPost;
+  asset?: (path: string) => BrowserAsset | undefined;
 }
 
 export class RequestError extends Error {
@@ -124,6 +132,15 @@ function noBody(res: ServerResponse, status: number): void {
   res.writeHead(status).end();
 }
 
+export function sendAsset(res: ServerResponse, method: string, asset: BrowserAsset): void {
+  res.writeHead(200, { "Content-Type": asset.type, "Content-Length": Buffer.byteLength(asset.body) });
+  res.end(method === "HEAD" ? undefined : asset.body);
+}
+
+function redirect(res: ServerResponse, location: string): void {
+  res.writeHead(302, { Location: location }).end();
+}
+
 function accountResponse(res: ServerResponse, result: keyof typeof ACCOUNT_STATUS): void {
   if (result === "busy") res.setHeader("Retry-After", 1);
   noBody(res, ACCOUNT_STATUS[result]);
@@ -152,8 +169,9 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
     if (!/^\/(?!\/)[^\\\u0000-\u0020\u007f]*$/u.test(target)) return noBody(res, 400);
     const url = new URL(target, origin);
     const method = req.method ?? "";
+    const path = url.pathname;
     const requestOrigins = req.headersDistinct.origin;
-    if (bearerPost && url.pathname === bearerPost.path && method === "POST") {
+    if (bearerPost && path === bearerPost.path && method === "POST") {
       if (requestOrigins && (requestOrigins.length !== 1 || requestOrigins[0] !== origin.origin)) {
         return noBody(res, 403);
       }
@@ -164,9 +182,22 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
       return bearerPost.handle(req, res, principal);
     }
     const safe = method === "GET" || method === "HEAD";
-    const signIn = method === "POST" && url.pathname === SESSION_PATH;
+    const signIn = method === "POST" && path === SESSION_PATH;
     const session = sessions.authenticate(sessionToken);
-    if (!signIn && !session) return noBody(res, 401);
+    if (safe && (path === "/sign-in" || SIGN_IN_ASSETS.has(path))) {
+      const asset = options.asset?.(path);
+      if (asset) {
+        if (path === "/sign-in" && session) return redirect(res, "/");
+        return sendAsset(res, method, asset);
+      }
+    }
+    if (!signIn && !session) {
+      if (safe && (path === "/" || path === "/settings") && options.asset?.("/sign-in") &&
+        req.headers.accept?.split(",").some((value) => value.split(";")[0].trim() === "text/html")) {
+        return redirect(res, path === "/settings" ? "/sign-in?next=/settings" : "/sign-in");
+      }
+      return noBody(res, 401);
+    }
     if (!safe && (requestOrigins?.length !== 1 || requestOrigins[0] !== origin.origin)) return noBody(res, 403);
     if (!safe && !["POST", "PUT", "PATCH", "DELETE"].includes(method)) return noBody(res, 405);
 

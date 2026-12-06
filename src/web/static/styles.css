@@ -54,9 +54,6 @@ a { color: var(--accent); }
 .top { display: flex; align-items: center; gap: 14px 16px; flex-wrap: wrap; padding: 4px 0 12px; border-bottom: 1px solid var(--line); }
 .brand { font-weight: 650; font-size: 15px; display: flex; align-items: center; gap: 8px; }
 .brand i { width: 18px; height: 18px; border-radius: 6px; background: var(--accent); display: inline-block; }
-.tag { font-size: 10.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); border: 1px solid var(--line); border-radius: 999px; padding: 1px 4px 1px 9px; display: inline-flex; gap: 6px; align-items: center; }
-.tag.sample { color: #1a1300; background: #e2a323; border-color: #e2a323; }
-.tag select { background: rgba(0,0,0,.18); border: 0; border-radius: 999px; padding: 1px 6px; font-size: 11px; color: inherit; text-transform: none; letter-spacing: 0; }
 .nav { display: flex; gap: 2px; background: var(--muted); padding: 3px; border-radius: 9px; }
 .nav a, .nav .off { padding: 5px 14px; border-radius: 7px; color: var(--dim); font-weight: 550; text-decoration: none; }
 .nav a[aria-current="page"] { background: var(--card); color: var(--fg); box-shadow: 0 0 0 1px var(--line); }
@@ -243,8 +240,10 @@ a { color: var(--accent); }
 }
 
 /* ---------- sign-in ---------- */
-.signin { max-width: 420px; margin: 80px auto; padding: 22px; display: grid; gap: 10px; }
+.signin { width: min(420px, calc(100% - 24px)); margin: 80px auto; padding: 22px; display: grid; gap: 10px; }
 .signin h1 { font-size: 18px; }
+.signin form { display: grid; gap: 10px; }
+.signin button { justify-self: start; }
 
 /* ---------- widths ---------- */
 @media (min-width: 1100px) {
