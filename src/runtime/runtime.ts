@@ -1,0 +1,73 @@
+import type { AgentReport } from "./report-schema.ts";
+
+export interface RuntimeHandle {
+  /** One logical run, even when a later run reuses its thread. Safe to persist. */
+  readonly reference: string;
+  readonly launchKey: string;
+}
+
+export interface RuntimeStart {
+  readonly launchKey: string;
+  readonly project: string;
+  readonly prompt: string;
+  readonly model?: {
+    readonly provider: string;
+    readonly name: string;
+    readonly options?: Readonly<Record<string, string | boolean>>;
+  };
+  readonly worktree?: { readonly base: string; readonly branch?: string };
+  /** Start a new logical run in an existing thread, for example for a fix round. */
+  readonly resume?: RuntimeHandle;
+  /** Give these to the run's report tool through a private channel. */
+  readonly reporting?: { readonly url: string; readonly token: string };
+}
+
+export type RuntimeStatus = "running" | "idle" | "errored" | "gone";
+
+export interface RuntimeObservation {
+  /** Stable across reads of the same occurrence, distinct when a later occurrence returns to this status. */
+  readonly id: string;
+  readonly status: RuntimeStatus;
+}
+
+export interface RuntimeRun {
+  readonly handle: RuntimeHandle;
+  readonly observation: RuntimeObservation;
+}
+
+export type ReportReader = (launchKey: string) => AgentReport | undefined;
+
+export interface AgentRuntime {
+  /** The same launch key always identifies the same run, including after lost replies and cancellation. */
+  start(request: RuntimeStart): Promise<RuntimeHandle>;
+  /** Retrying an outbox dedupe key delivers at most one message to this run. */
+  send(handle: RuntimeHandle, message: string, dedupeKey: string): Promise<void>;
+  /** False means the runtime can rule out acceptance, including a still-pending send. */
+  wasSent(handle: RuntimeHandle, dedupeKey: string): Promise<boolean>;
+  status(handle: RuntimeHandle): Promise<RuntimeObservation>;
+  /** The explicit agent report, if accepted by the app. */
+  result(handle: RuntimeHandle): Promise<AgentReport | undefined>;
+  /** Success confirms the run cannot keep executing. */
+  cancel(handle: RuntimeHandle): Promise<void>;
+  /** An empty result is definitive. An unresolved or failed lookup throws. Includes retained ended runs. */
+  list(launchKey: string): Promise<readonly RuntimeRun[]>;
+  health(): Promise<{ readonly available: boolean }>;
+}
+
+const FAILURE_MESSAGES = {
+  refused: "The runtime refused the request before taking effect.",
+  unclear: "The runtime could not confirm the outcome.",
+  permanent: "The runtime cannot perform the request with its current configuration or target.",
+} as const;
+
+export type RuntimeFailure = keyof typeof FAILURE_MESSAGES;
+
+export class RuntimeError extends Error {
+  readonly kind: RuntimeFailure;
+
+  constructor(kind: RuntimeFailure) {
+    super(FAILURE_MESSAGES[kind]);
+    this.name = "RuntimeError";
+    this.kind = kind;
+  }
+}

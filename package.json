@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "start": "node dist/index.js",
     "typecheck": "tsc --noEmit && tsc --noEmit -p test/tsconfig.json",
     "lint": "eslint . --max-warnings 0",
     "test": "node --test \"test/**/*.test.mjs\" \"test/**/*.test.ts\"",

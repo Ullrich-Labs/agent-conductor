@@ -499,3 +499,25 @@ test("finds the replacement pull request of a card that has a head but no pull r
   setCardPullRequest(db, card, { pr_number: null, head_sha: headSha });
   await assert.rejects(syncProjectTasks(db, project, endless.source, { at: start }), /page limit/);
 });
+
+test("connection checks accept user and GitHub App installation credentials", async () => {
+  const user = fakeGitHub((url, options) => {
+    assert.equal(options.method, "GET");
+    assert.equal(url.pathname, "/user");
+    return Response.json({ login: "fixture" });
+  });
+  assert.equal(await user.source.checkAccess(), "passed");
+  assert.equal(user.requests.length, 1);
+
+  for (const status of [401, 403]) {
+    const installation = fakeGitHub((url, options) => {
+      assert.equal(options.method, "GET");
+      if (url.pathname === "/user") return Response.json({ message: "Unavailable to an installation" }, { status });
+      assert.equal(url.pathname, "/installation/repositories");
+      assert.equal(url.searchParams.get("per_page"), "1");
+      return Response.json({ total_count: 0, repositories: [] });
+    });
+    assert.equal(await installation.source.checkAccess(), "passed");
+    assert.deepEqual(installation.requests.map((request) => request.url.pathname), ["/user", "/installation/repositories"]);
+  }
+});

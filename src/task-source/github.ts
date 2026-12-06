@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import type {
   TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullRequest, TaskPullRequestForCommit, TaskSource, TaskSourceBatch, TaskState,
   TaskTargets,
@@ -33,6 +34,15 @@ export class GitHubRateLimitError extends GitHubRequestError {
   }
 }
 
+class GitHubTransportError extends Error {
+  readonly outcome: CheckOutcome;
+
+  constructor(error: unknown) {
+    super("GitHub transport failed");
+    this.outcome = checkTransportError(error);
+  }
+}
+
 export class GitHubTaskSource implements TaskSource {
   readonly #authorization: string;
   readonly #fetch: typeof fetch;
@@ -48,6 +58,27 @@ export class GitHubTaskSource implements TaskSource {
     this.#authorization = `Bearer ${bearer}`;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now ?? Date.now;
+  }
+
+  /** Verify user or installation authentication, or issue read access on one repository. */
+  async checkAccess(repo?: string): Promise<CheckOutcome> {
+    try {
+      if (repo !== undefined) return checkHttpStatus(await this.#probe(`${repositoryPath(repo)}/issues?per_page=1`));
+      const userStatus = await this.#probe("/user");
+      // Installation credentials do not identify an authenticated user. Check the installation's own endpoint.
+      if (userStatus === 401 || userStatus === 403) {
+        return checkHttpStatus(await this.#probe("/installation/repositories?per_page=1"));
+      }
+      return checkHttpStatus(userStatus);
+    } catch (error) {
+      return error instanceof GitHubTransportError ? error.outcome : "failed";
+    }
+  }
+
+  async #probe(path: string): Promise<number> {
+    const response = await this.#request(new URL(path, API), { timeoutMs: 10_000 });
+    await discardBody(response);
+    return response.status;
   }
 
   async readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal): Promise<TaskSourceBatch> {
@@ -254,10 +285,10 @@ export class GitHubTaskSource implements TaskSource {
     await discardBody(response);
   }
 
-  async #request(url: URL, options: { etag?: string; method?: string; body?: unknown; signal?: AbortSignal }): Promise<Response> {
+  async #request(url: URL, options: { etag?: string; method?: string; body?: unknown; signal?: AbortSignal; timeoutMs?: number }): Promise<Response> {
     options.signal?.throwIfAborted();
     if (this.#rateLimit !== null && this.#rateLimit.retryAt > this.#now()) throw this.#rateLimit;
-    const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const timeout = AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS);
     let response: Response;
     try {
       const headers = new Headers({
@@ -274,9 +305,9 @@ export class GitHubTaskSource implements TaskSource {
         redirect: "manual",
         signal: options.signal === undefined ? timeout : AbortSignal.any([timeout, options.signal]),
       });
-    } catch {
+    } catch (error) {
       // Transport errors can echo headers. Never attach the original cause.
-      throw new Error("GitHub transport failed");
+      throw new GitHubTransportError(error);
     }
     if (response.status === 403 || response.status === 429) {
       const retryAfter = response.headers.get("retry-after");

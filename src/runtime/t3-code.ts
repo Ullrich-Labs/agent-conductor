@@ -1,0 +1,148 @@
+import { createHash } from "node:crypto";
+import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
+import {
+  RuntimeError, type AgentRuntime, type ReportReader, type RuntimeHandle, type RuntimeObservation,
+  type RuntimeRun, type RuntimeStart, type RuntimeStatus,
+} from "./runtime.ts";
+
+const STATUSES = {
+  executing: "running",
+  waiting: "idle",
+  failed: "errored",
+  absent: "gone",
+} as const satisfies Record<string, RuntimeStatus>;
+
+export interface T3CodeRun {
+  readonly reference: string;
+  readonly phase: keyof typeof STATUSES;
+  /** Durable identity of the current run occurrence, including a tombstone for an ended run. */
+  readonly revision: string;
+}
+
+export type T3CodeFailure = "not-accepted" | "outcome-unknown" | "unsupported";
+
+export class T3CodeTransportError extends Error {
+  readonly kind: T3CodeFailure;
+
+  constructor(kind: T3CodeFailure) {
+    super("T3 Code transport request failed.");
+    this.name = "T3CodeTransportError";
+    this.kind = kind;
+  }
+}
+
+/** Boundary for a T3 Code HTTP/CLI bridge. The bridge owns durable launch and message deduplication. */
+export abstract class T3CodeTransport {
+  abstract ensureRun(request: RuntimeStart): Promise<string>;
+  abstract sendToRun(reference: string, message: string, dedupeKey: string): Promise<void>;
+  abstract wasSentToRun(reference: string, dedupeKey: string): Promise<boolean>;
+  abstract readRun(reference: string): Promise<T3CodeRun>;
+  abstract findRun(launchKey: string): Promise<T3CodeRun | undefined>;
+  abstract stopRun(reference: string): Promise<void>;
+  abstract checkHealth(): Promise<boolean>;
+}
+
+function observation(run: T3CodeRun): RuntimeObservation {
+  if (!run || typeof run.reference !== "string" || !run.reference ||
+    typeof run.revision !== "string" || !run.revision || !Object.hasOwn(STATUSES, run.phase)) {
+    throw new RuntimeError("unclear");
+  }
+  const status = STATUSES[run.phase];
+  const id = createHash("sha256").update(JSON.stringify([run.reference, run.revision, status])).digest("hex");
+  return { id, status };
+}
+
+async function call<T>(operation: () => T | Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    // Transport messages and their causes may contain a request, token or provider response.
+    if (error instanceof T3CodeTransportError) {
+      if (error.kind === "not-accepted") throw new RuntimeError("refused");
+      if (error.kind === "unsupported") throw new RuntimeError("permanent");
+    }
+    throw new RuntimeError("unclear");
+  }
+}
+
+/** Health checks need only the health operation of a T3 Code bridge. */
+export function checkT3CodeHealth(transport: Pick<T3CodeTransport, "checkHealth">): Promise<{ readonly available: boolean }> {
+  return call(async () => {
+    const available = await transport.checkHealth();
+    if (typeof available !== "boolean") throw new RuntimeError("unclear");
+    return { available };
+  });
+}
+
+/** Probe a transport bridge while retaining the distinction between health and request errors. */
+export async function probeT3CodeHealth(endpoint: URL, bearer: string, fetcher: typeof fetch): Promise<CheckOutcome> {
+  try {
+    const response = await fetcher(endpoint, {
+      redirect: "manual",
+      headers: { authorization: `Bearer ${bearer}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    void response.body?.cancel().catch(() => undefined);
+    return checkHttpStatus(response.status);
+  } catch (error) {
+    return checkTransportError(error);
+  }
+}
+
+export class T3CodeRuntime implements AgentRuntime {
+  readonly #transport: T3CodeTransport;
+  readonly #readReport: ReportReader;
+
+  constructor(transport: T3CodeTransport, readReport: ReportReader) {
+    this.#transport = transport;
+    this.#readReport = readReport;
+  }
+
+  async start(request: RuntimeStart): Promise<RuntimeHandle> {
+    return call(async () => {
+      const reference = await this.#transport.ensureRun(request);
+      if (typeof reference !== "string" || !reference) throw new RuntimeError("unclear");
+      return { reference, launchKey: request.launchKey };
+    });
+  }
+
+  send(handle: RuntimeHandle, message: string, dedupeKey: string): Promise<void> {
+    return call(() => this.#transport.sendToRun(handle.reference, message, dedupeKey));
+  }
+
+  wasSent(handle: RuntimeHandle, dedupeKey: string): Promise<boolean> {
+    return call(async () => {
+      const sent = await this.#transport.wasSentToRun(handle.reference, dedupeKey);
+      if (typeof sent !== "boolean") throw new RuntimeError("unclear");
+      return sent;
+    });
+  }
+
+  status(handle: RuntimeHandle): Promise<RuntimeObservation> {
+    return call(async () => {
+      const run = await this.#transport.readRun(handle.reference);
+      if (run?.reference !== handle.reference) throw new RuntimeError("unclear");
+      return observation(run);
+    });
+  }
+
+  result(handle: RuntimeHandle) {
+    return call(() => this.#readReport(handle.launchKey));
+  }
+
+  cancel(handle: RuntimeHandle): Promise<void> {
+    return call(() => this.#transport.stopRun(handle.reference));
+  }
+
+  list(launchKey: string): Promise<readonly RuntimeRun[]> {
+    return call(async () => {
+      const run = await this.#transport.findRun(launchKey);
+      if (run === undefined) return [];
+      return [{ handle: { launchKey, reference: run.reference }, observation: observation(run) }];
+    });
+  }
+
+  health(): Promise<{ readonly available: boolean }> {
+    return checkT3CodeHealth(this.#transport);
+  }
+}

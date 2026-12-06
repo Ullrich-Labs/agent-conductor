@@ -1,8 +1,6 @@
-// The audit record: the event log and the two history lists for display.
-// `event` and `run_transition` are append-only. No code path reads them to decide what to do next; the two
-// functions below are the only queries that read them, and they exist for display (acceptance check 4).
+// The audit record: append-only event and run transition history. Both tables are read only for display.
 
-import { all, insert, json, type Db } from "./connection.ts";
+import { all, insert, json, type Db, type Params } from "./connection.ts";
 import type { RunState } from "./enums.ts";
 
 export interface EventRow {
@@ -49,15 +47,25 @@ export function recordEvent(db: Db, event: NewEvent): number {
   );
 }
 
+function readEvents(db: Db, cardId: number | null, limit: number): EventRow[] {
+  const filter = cardId === null ? "card_id IS NOT NULL OR kind LIKE 'batch.%' OR kind LIKE 'host.%'" : "card_id = :id";
+  const order = cardId === null ? "DESC" : "ASC";
+  const params: Params = cardId === null ? { limit } : { id: cardId, limit };
+  return all<EventRow>(db, `SELECT id, at, kind, card_id, run_id, actor, data FROM event
+    WHERE ${filter} ORDER BY id ${order} LIMIT :limit`, params);
+}
+
 /** History for display: the events of a card, oldest first. */
 export function listCardHistory(db: Db, cardId: number, limit = 500): EventRow[] {
-  return all<EventRow>(db, "SELECT * FROM event WHERE card_id = :id ORDER BY id LIMIT :limit", {
-    id: cardId,
-    limit,
-  });
+  return readEvents(db, cardId, limit);
 }
 
 /** History for display: the state changes of a run, oldest first. */
 export function listRunHistory(db: Db, runId: number): RunTransitionRow[] {
   return all<RunTransitionRow>(db, "SELECT * FROM run_transition WHERE run_id = :id ORDER BY id", { id: runId });
+}
+
+/** The latest screen activity by event id, for display. */
+export function listActivity(db: Db, limit: number): EventRow[] {
+  return readEvents(db, null, limit);
 }

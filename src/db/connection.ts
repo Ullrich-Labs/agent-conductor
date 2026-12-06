@@ -75,6 +75,35 @@ export function exportDatabase(db: Db, target: string): void {
 /** A callback result that is not a promise: a transaction ends when its callback returns. */
 export type Synchronous<T> = T extends PromiseLike<unknown> ? never : T;
 
+type PrepareCommit = () => () => void;
+const commitObservers = new WeakMap<Db, PrepareCommit>();
+
+/** Build a publication inside the outer write transaction and deliver it only after COMMIT. */
+export function observeCommits(db: Db, prepare: PrepareCommit): () => void {
+  if (db.isTransaction || commitObservers.has(db)) throw new Error("A commit observer is already active.");
+  commitObservers.set(db, prepare);
+  return () => { commitObservers.delete(db); };
+}
+
+/** SQLite enforces read-only access, including writes attempted through an existing prepared statement. */
+export function readTransaction<T>(db: Db, fn: () => Synchronous<T>): Synchronous<T> {
+  const wasReadOnly = db.prepare("PRAGMA query_only").get()?.query_only === 1;
+  db.exec("PRAGMA query_only = ON");
+  try {
+    return inTransaction<T>(db, () => {
+      // Also refuse a write if an internal caller changed the pragma within the callback.
+      const before = one<{ count: number }>(db, "SELECT total_changes() AS count")!.count;
+      const result = fn();
+      if (before !== one<{ count: number }>(db, "SELECT total_changes() AS count")!.count) {
+        throw new Error("A read transaction attempted a write.");
+      }
+      return result;
+    }, false);
+  } finally {
+    db.exec(wasReadOnly ? "PRAGMA query_only = ON" : "PRAGMA query_only = OFF");
+  }
+}
+
 /**
  * Runs fn in one transaction and returns its result. Nested calls use savepoints, so a caller can group several
  * data-access calls into one transaction. Any error rolls back the innermost level and is re-thrown.
@@ -86,12 +115,17 @@ export type Synchronous<T> = T extends PromiseLike<unknown> ? never : T;
  * outside the transaction.
  */
 export function transaction<T>(db: Db, fn: () => Synchronous<T>): Synchronous<T> {
+  return inTransaction(db, fn, true);
+}
+
+function inTransaction<T>(db: Db, fn: () => Synchronous<T>, write: boolean): Synchronous<T> {
   const nested = db.isTransaction;
   const name = `sp_${++savepointCounter}`;
-  db.exec(nested ? `SAVEPOINT ${name}` : "BEGIN IMMEDIATE");
+  db.exec(nested ? `SAVEPOINT ${name}` : write ? "BEGIN IMMEDIATE" : "BEGIN");
+  let publish: (() => void) | undefined;
+  let result: Synchronous<T>;
   try {
     const scope: Scope = { ended: false };
-    let result: Synchronous<T>;
     try {
       result = scopes.run(scope, fn);
     } finally {
@@ -102,8 +136,8 @@ export function transaction<T>(db: Db, fn: () => Synchronous<T>): Synchronous<T>
       silenceNativeRejection(result);
       throw new TypeError("transaction callback returned a promise; it must be synchronous");
     }
+    if (!nested && write) publish = commitObservers.get(db)?.();
     db.exec(nested ? `RELEASE ${name}` : "COMMIT");
-    return result;
   } catch (error) {
     if (nested) {
       db.exec(`ROLLBACK TO ${name}`);
@@ -113,6 +147,8 @@ export function transaction<T>(db: Db, fn: () => Synchronous<T>): Synchronous<T>
     }
     throw error;
   }
+  publish?.();
+  return result;
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {

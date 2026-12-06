@@ -81,6 +81,10 @@ export class PostTracker {
     for (const key of [...this.pending.keys()]) if (this.isPending(key)) this.clear(key);
   }
 
+  reset(): void {
+    for (const key of this.pending.keys()) this.clear(key);
+  }
+
   clear(key: string): void {
     this.pending.delete(key);
     this.waiting.delete(key);

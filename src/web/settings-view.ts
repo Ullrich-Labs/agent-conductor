@@ -314,7 +314,7 @@ function renderProject(m: SettingsModel, s: SettingsSnapshot, p: SettingsProject
     ${clipped(p.line)}
     ${testLine(m, s.timezone, p.test)}
   </div>
-  <div class="acts">${button(m, cmd(p.commands, "test"), "Test", { act: "test", target: "project", id: p.id }, testKey, `Test ${p.name}`)}${button(m, cmd(p.commands, "project.edit"), "Edit", { act: "open", form: formKey(form) }, null, `Edit ${p.name}`)}</div>
+  <div class="acts">${button(m, cmd(p.commands, "test"), "Test", { act: "test", target: "project", id: p.id }, testKey, `Test issue read access for ${p.name}`)}${button(m, cmd(p.commands, "project.edit"), "Edit", { act: "open", form: formKey(form) }, null, `Edit ${p.name}`)}</div>
   ${failedText(m, testKey)}${reasons(s, p.commands)}
   ${isOpen(m, form) ? projectForm(m, s, p) : ""}
 </li>`;

@@ -2,7 +2,7 @@
 // Invented names only. One fixed clock; every time is relative to it.
 
 import { FIXED_CLOCK } from "../../now/sample/scenarios.ts";
-import type { Ms, Role, RulesDefaults, SlotCounts } from "../contract.ts";
+import { PROJECT_TEST_PASSED, type Ms, type Role, type RulesDefaults, type SlotCounts } from "../contract.ts";
 import { addAudit, type ConnectionFact, type ProjectFact, type ServerFact, type SettingsWorld, type Write } from "./world.ts";
 
 export { FIXED_CLOCK };
@@ -24,10 +24,10 @@ function connections(now: Ms, set: boolean): ConnectionFact[] {
     {
       id: "github", kind: "github", name: "GitHub",
       keys: [{ name: "token", label: "Token", set, updatedAt: set ? ago(60 * 24 * 9) : null, updatedBy: set ? "Alex" : null }],
-      test: set ? { state: "passed", startedAt: ago(2) - 1_500, finishedAt: ago(2), text: "The token can read and write issues and read pull requests." } : null,
-      okLine: "Can read and write issues, read pull requests",
+      test: set ? { state: "passed", startedAt: ago(2) - 1_500, finishedAt: ago(2), text: "The token can authenticate with GitHub." } : null,
+      okLine: "The token can authenticate with GitHub.",
       setupLine: "Add a token that can read and write issues and read pull requests.",
-      failText: null, passText: "The token can read and write issues and read pull requests.",
+      failText: null, passText: "The token can authenticate with GitHub.",
     },
     {
       id: "runtime.t3code", kind: "agent_runtime", name: "Agent runtime: T3 Code",
@@ -69,7 +69,7 @@ export function normalWorld(now = FIXED_CLOCK, boot = "sample-settings-normal-1"
   w.projects = [
     project(1, "example/shop-web", {
       openCards: 9, batchText: "Batch 7 running",
-      test: { state: "passed", startedAt: ago(40) - 1_200, finishedAt: ago(40), text: "The GitHub key can read and write issues in example/shop-web." },
+      test: { state: "passed", startedAt: ago(40) - 1_200, finishedAt: ago(40), text: PROJECT_TEST_PASSED },
     }),
   ];
   w.servers = [
@@ -107,7 +107,7 @@ export function edgesWorld(now = FIXED_CLOCK, boot = "sample-settings-edges-1", 
   w.projects = [
     project(1, "example/shop-web", {
       openCards: 14, batchText: "Batch 7 and 2 more running",
-      test: { state: "passed", startedAt: ago(30) - 900, finishedAt: ago(30), text: "The GitHub key can read and write issues in example/shop-web." },
+      test: { state: "passed", startedAt: ago(30) - 900, finishedAt: ago(30), text: PROJECT_TEST_PASSED },
     }),
     project(2, "example/billing-api", {
       openCards: 6, batchText: "Batch 3 running", defaultBranch: "release/2026-q1",

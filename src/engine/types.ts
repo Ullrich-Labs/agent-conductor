@@ -254,7 +254,15 @@ export interface LookupNotFound {
   /** A definitive refusal arrived after the start deadline. Preserve its retry classification. */
   refusal?: StartRefused["error_class"];
 }
-export interface RunReported { type: "RunReported"; card_id: Id; launch_key: string; result: unknown; external_ref?: string }
+export interface RunReported {
+  type: "RunReported";
+  card_id: Id;
+  launch_key: string;
+  result: unknown;
+  external_ref?: string;
+  /** Set by report intake after recording the review findings with the result. */
+  findings_recorded?: true;
+}
 export interface RunObserved { type: "RunObserved"; run_id: Id; observation_id: string; status: ObservedStatus; external_ref?: string }
 export interface OutboxLookupExhausted {
   type: "OutboxLookupExhausted";

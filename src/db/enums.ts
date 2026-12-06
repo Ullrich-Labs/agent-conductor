@@ -46,7 +46,7 @@ export type HostState = (typeof HOST_STATES)[number];
 export const SLOT_ROLES = ["worker", "reviewer", "gate"] as const;
 export type SlotRole = (typeof SLOT_ROLES)[number];
 
-export const OUTBOX_KINDS = ["launch", "send", "cancel", "alert", "comment", "label", "merge"] as const;
+export const OUTBOX_KINDS = ["launch", "send", "cancel", "alert", "comment", "label", "merge", "settings_test"] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 
 export const OUTBOX_STATES = ["pending", "sending", "sent", "unknown", "failed", "cancelled"] as const;
