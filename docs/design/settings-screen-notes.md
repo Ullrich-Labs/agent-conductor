@@ -1,0 +1,43 @@
+# Settings screens on sample data: notes
+
+Task 11 (slice 1). Built to [settings-screen-data.md](settings-screen-data.md). "The app" means this project.
+
+## Run it
+
+```sh
+npm ci
+npm run dev:sample          # builds, then serves the app on 127.0.0.1, port 4317
+```
+
+- Open `/settings`, or click **Settings** on the Now screen. Sections: `#connections`, `#projects`, `#servers`, `#audit`.
+- Scenarios in the yellow **Sample data** picker: `normal` (admin, a short live loop every 9 s), `edges` (admin,
+  every edge state), `operator`, `viewer`, `empty`. Or open `/settings?scenario=edges`.
+- Buttons post to the sample server. It answers at once and publishes the change about 0.6 s later; a test reports
+  its result about 2 s later. Replies are scripted, not task 9's code.
+- Keyboard: Tab through links and buttons, Enter submits a form, Esc closes it and returns focus to its button.
+- Narrow screens: under 1000 px the section links sit on top; under 700 px rows stack and the audit log becomes a list.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `src/settings/contract.ts`, `src/settings/apply.ts` | The contract types and applying changes (sections 2 to 5) |
+| `src/settings/sample/` | Sample world, commands and roles, scenarios, the sample routes |
+| `src/web/settings-view.ts`, `src/web/settings-main.ts` | Rendering and browser glue |
+| `src/web/client.ts`, `src/web/transport.ts`, `src/web/chrome.ts` | Now shared by both screens: stream logic, browser transport, header |
+| `test/settings-sample.test.mjs`, `test/settings-render.test.mjs` | Sample rules, commands, roles, keys, stream logic, rendering |
+
+## Unclear points and deviations
+
+1. The draft shows the last characters of a key (`••••a1b2`); the contract shows none, so a key gives nothing away.
+2. Added a fifth scenario `operator` (the `edges` data with that role), so `edges` can show admin forms.
+3. Phone alerts, the second runtime and the language-model key from the draft are later slices and are left out.
+4. The role note at the top is shown when "Add project" is not allowed; that command has no state-based reason, so
+   its reason is the role's.
+5. Not-allowed buttons use `aria-disabled` instead of `disabled`, so they stay focusable and their reason is read.
+6. On phones, test sentences and audit details wrap instead of clipping, since tooltips do not exist there.
+
+## Not checked
+
+- The browser glue has no automated test. It was checked by hand in a browser at desktop and phone width, light and
+  dark: forms keep their values, focus and caret across live changes; a sent key leaves no trace in the page.

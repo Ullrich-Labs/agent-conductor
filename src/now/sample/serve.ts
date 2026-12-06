@@ -12,6 +12,7 @@ import type { NowSnapshot, StreamMessage } from "../contract.ts";
 import { commandReply, decideReply, LIVE_SCRIPT, type Reply } from "./live.ts";
 import { FIXED_CLOCK, SCENARIOS, type ScenarioName } from "./scenarios.ts";
 import { personalizeMessage, ScriptedServer, type World } from "./world.ts";
+import { pickSettingsScenario, SETTINGS_SCENARIO_NAMES, settingsSample } from "../../settings/sample/routes.ts";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const staticDir = join(root, "src", "web", "static");
@@ -108,13 +109,18 @@ function serveFile(res: ServerResponse, base: string, relative: string, allowed:
   }
 }
 
-function page(): string {
+const settings = settingsSample(sampleNow);
+
+function page(screen: "Now" | "Settings"): string {
   const html = readFileSync(join(staticDir, "index.html"), "utf8");
   const esc = (v: string) => v.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+  const scenarios = screen === "Now" ? scenarioNames : SETTINGS_SCENARIO_NAMES;
   return html
     .replace("%APP_NAME%", esc(brand.name))
-    .replace("%APP_TITLE%", `${esc(brand.name)} · Now · sample data`)
-    .replace("%APP_META%", `<meta name="app-sample-scenarios" content="${scenarioNames.join(",")}">`);
+    .replace("%APP_TITLE%", `${esc(brand.name)} · ${screen} · sample data`)
+    .replace("%APP_SCRIPT%", screen === "Now" ? "/app/web/main.js" : "/app/web/settings-main.js")
+    .replace("%APP_SCREEN%", screen === "Now" ? "The Now screen" : "Settings")
+    .replace("%APP_META%", `<meta name="app-sample-scenarios" content="${scenarios.join(",")}">`);
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown> | null> {
@@ -133,9 +139,9 @@ const server = createServer(async (req, res) => {
   const path = url.pathname;
 
   if (req.method === "GET" && path === "/favicon.ico") { res.writeHead(204); return res.end(); }
-  if (req.method === "GET" && path === "/") return reply(res, 200, page(), TYPES[".html"]);
+  if (req.method === "GET" && path === "/") return reply(res, 200, page("Now"), TYPES[".html"]);
   if (req.method === "GET" && path.startsWith("/static/")) return serveFile(res, staticDir, path.slice(8), [".css"]);
-  if (req.method === "GET" && /^\/app\/(web|now)\//.test(path)) return serveFile(res, distDir, path.slice(5), [".js"]);
+  if (req.method === "GET" && /^\/app\/(web|now|settings)\//.test(path)) return serveFile(res, distDir, path.slice(5), [".js"]);
   if (req.method === "GET" && path === "/api/now") {
     return reply(res, 200, JSON.stringify(session(name).server.snapshot()), "application/json");
   }
@@ -180,20 +186,28 @@ const server = createServer(async (req, res) => {
     return reply(res, 200, `<!doctype html><meta charset="utf-8"><title>Agent thread</title><body style="font:14px system-ui;padding:24px">
 <p>Sample mode: this would open the agent thread of run ${Number(path.split("/").pop())} in the agent tool.</p></body>`, TYPES[".html"]);
   }
-  if (req.method === "GET" && path === "/settings") {
-    return reply(res, 200, `<!doctype html><meta charset="utf-8"><title>Settings</title><body style="font:14px system-ui;padding:24px">
-<p>Settings are not part of this sample. <a href="/">Back to Now</a></p></body>`, TYPES[".html"]);
+  const settingsName = pickSettingsScenario(url.searchParams.get("scenario"));
+  if (req.method === "GET" && path === "/settings") return reply(res, 200, page("Settings"), TYPES[".html"]);
+  if (req.method === "GET" && path === "/api/settings") return reply(res, 200, settings.snapshot(settingsName), "application/json");
+  if (req.method === "GET" && path === "/api/settings/stream") return settings.stream(settingsName, url, req, res);
+  if (req.method === "POST" && path === "/api/settings/command") {
+    const body = await readJson(req);
+    if (!body) return reply(res, 400, JSON.stringify({ error: "Expected a JSON body.", field: null }), "application/json");
+    const answer = settings.command(settingsName, body);
+    return reply(res, answer.status, answer.body, answer.status === 202 ? undefined : "application/json");
   }
   reply(res, 404, "Not found");
 });
 
 setInterval(() => {
+  settings.beat();
   for (const s of sessions.values()) {
     s.server.world.now = sampleNow();
     for (const res of s.streams.keys()) send(res, { type: "beat", boot: s.server.world.boot, seq: s.server.world.seq, serverTime: s.server.world.now });
   }
 }, BEAT_MS).unref();
 setInterval(scriptStep, STEP_MS).unref();
+setInterval(() => settings.step(), STEP_MS).unref();
 
 server.listen(port, host, () => {
   console.log(`Sample mode on ${host} port ${port}; open it in a browser (scenarios: ${scenarioNames.join(", ")}; PORT=… to change)`);

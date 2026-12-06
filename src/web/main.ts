@@ -2,90 +2,19 @@
 // renders with view.ts, and handles clicks, posts and the keyboard. State changes only through the
 // snapshot and the stream: a post only marks its button as pending (contract section 1).
 
-import type { Id, Op, StreamMessage } from "../now/contract.ts";
-import { NowClient, type StreamParams, type Transport } from "./client.ts";
+import type { Id, Op } from "../now/contract.ts";
+import { NowClient } from "./client.ts";
 import { span } from "./format.ts";
+import { browserTransport, sampleMode, urlBuilder } from "./transport.ts";
 import { actionKey, liveText, noteDraftKey, renderPage, type Pending, type Place, type ViewModel } from "./view.ts";
 
 const root = document.getElementById("app")!;
-const meta = (name: string) => document.querySelector(`meta[name="${name}"]`)?.getAttribute("content") ?? null;
-const brand = meta("app-name") ?? "";
-const scenarioList = meta("app-sample-scenarios");
-const query = new URLSearchParams(location.search);
-const sample = scenarioList
-  ? (() => {
-    const scenarios = scenarioList.split(",");
-    const asked = query.get("scenario");
-    return { scenario: asked && scenarios.includes(asked) ? asked : scenarios[0], scenarios };
-  })()
-  : null;
+const brand = document.querySelector(`meta[name="app-name"]`)?.getAttribute("content") ?? "";
+const sample = sampleMode();
+const apiUrl = urlBuilder(sample);
 
-function apiUrl(path: string, params: Record<string, string> = {}): string {
-  const url = new URL(path, location.origin);
-  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-  if (sample) url.searchParams.set("scenario", sample.scenario);
-  return url.pathname + url.search;
-}
-
-// ---- Transport -----------------------------------------------------------------------------------
-
-const streams = new Map<number, { source: EventSource | null; timer: ReturnType<typeof setTimeout> | null }>();
-let failures = 0;
-
-const transport: Transport = {
-  requestSnapshot() {
-    fetch(apiUrl("/api/now"), { credentials: "same-origin", headers: { accept: "application/json" } })
-      .then(async (response) => {
-        if (response.status === 401) return client.snapshotRefused();
-        if (!response.ok) return client.snapshotFailed();
-        client.snapshotArrived(await response.json());
-      })
-      .catch(() => client.snapshotFailed());
-  },
-  openStream(no: number, params: StreamParams) {
-    const entry: { source: EventSource | null; timer: ReturnType<typeof setTimeout> | null } = { source: null, timer: null };
-    streams.set(no, entry);
-    const connect = () => {
-      entry.timer = null;
-      const source = new EventSource(apiUrl("/api/now/stream", {
-        boot: params.boot, after: String(params.after), access: params.access,
-      }));
-      entry.source = source;
-      source.onopen = () => { failures = 0; client.streamOpened(no); };
-      source.onmessage = (event) => {
-        let message: StreamMessage;
-        try { message = JSON.parse(event.data as string) as StreamMessage; } catch { return; }
-        client.streamMessage(no, message);
-      };
-      source.onerror = () => {
-        // CLOSED: the request failed (refused or an error status). The reload that follows asks for the
-        // snapshot; a 401 there shows the sign-in page. CONNECTING: the connection dropped; reconnect
-        // ourselves from the last applied seq instead of letting EventSource reuse the old cursor.
-        const refused = source.readyState === EventSource.CLOSED;
-        source.close();
-        streams.delete(no);
-        if (refused) {
-          client.streamClosed(no, "server");
-        } else {
-          failures += 1;
-          client.streamClosed(no, "network");
-        }
-      };
-    };
-    // Back off on repeated network failures; the first connection is immediate.
-    const delay = failures === 0 ? 0 : Math.min(15_000, 500 * 2 ** failures);
-    if (delay === 0) connect(); else entry.timer = setTimeout(connect, delay);
-  },
-  closeStream(no: number) {
-    const entry = streams.get(no);
-    if (!entry) return;
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.source?.close();
-    streams.delete(no);
-  },
-};
-
-const client = new NowClient(transport, () => Date.now());
+const client: NowClient = new NowClient(
+  browserTransport(() => client, { snapshot: "/api/now", stream: "/api/now/stream", url: apiUrl }), () => Date.now());
 
 // ---- Screen-local state: the open drawer, posts in flight, the note being written ------------------
 

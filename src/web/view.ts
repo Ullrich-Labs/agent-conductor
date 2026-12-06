@@ -7,7 +7,8 @@ import type {
   SlotRole, Stage, WaitingOn,
 } from "../now/contract.ts";
 import type { Connection, View } from "./client.ts";
-import { clock, escapeHtml as h, plural, span } from "./format.ts";
+import { renderBrand, renderNav, renderSampleTag } from "./chrome.ts";
+import { clock, escapeHtml as h, plural, safeHref, span } from "./format.ts";
 
 export interface Pending { state: "pending" | "failed"; text: string | null }
 
@@ -36,17 +37,7 @@ export type Place = "board" | "drawer";
 
 export const noteDraftKey = (place: Place, actionId: string) => `${place}:${actionId}`;
 
-/**
- * Links come from the server; only http(s) URLs and same-origin paths are followed. Anything else
- * (javascript:, data:, protocol-relative //host) renders as a disabled control.
- */
-export function safeHref(href: string | null): string | null {
-  if (href === null) return null;
-  const value = href.trim();
-  if (/^https?:\/\/[^\s]+$/i.test(value)) return value;
-  if (/^\/(?![/\\])[^\s]*$/.test(value)) return value;
-  return null;
-}
+export { safeHref };
 
 export const actionKey = {
   decide: (needId: Id, optionId: string) => `need:${needId}:${optionId}`,
@@ -102,17 +93,10 @@ function renderSignIn(m: ViewModel): string {
 function renderTop(m: ViewModel): string {
   const s = m.state;
   const needs = s?.needs.length ?? 0;
-  const sample = m.sample ? `<label class="tag sample" title="This page shows invented sample data">Sample data
-    <select data-act="scenario" aria-label="Sample scenario">${m.sample.scenarios.map((name) =>
-      `<option value="${attr(name)}"${name === m.sample!.scenario ? " selected" : ""}>${h(name)}</option>`).join("")}</select></label>` : "";
   return `<header class="top">
-  <div class="brand"><i aria-hidden="true"></i><span>${h(m.brand)}</span></div>
-  ${sample}
-  <nav class="nav" aria-label="Screens">
-    <a href="#now" aria-current="page">Now${needs > 0 ? ` <span class="count">${needs}<span class="vh"> ${needs === 1 ? "entry needs" : "entries need"} you</span></span>` : ""}</a>
-    <span class="off" aria-disabled="true" title="Not in this slice">Insights</span>
-    <span class="off" aria-disabled="true" title="Not in this slice">Settings</span>
-  </nav>
+  ${renderBrand(m.brand)}
+  ${renderSampleTag(m.sample)}
+  ${renderNav("now", m.sample, needs)}
   ${s ? renderBatchSummary(s) : `<div class="batch"></div>`}
   ${renderLive(m)}
 </header>`;

@@ -32,3 +32,27 @@ export function escapeHtml(value: string): string {
 export function plural(count: number, one: string, many = `${one}s`): string {
   return `${count} ${count === 1 ? one : many}`;
 }
+
+/**
+ * Links come from the server; only http(s) URLs and same-origin paths are followed. Anything else
+ * (javascript:, data:, protocol-relative //host) renders as a disabled control.
+ */
+export function safeHref(href: string | null): string | null {
+  if (href === null) return null;
+  const value = href.trim();
+  if (/^https?:\/\/[^\s]+$/i.test(value)) return value;
+  if (/^\/(?![/\\])[^\s]*$/.test(value)) return value;
+  return null;
+}
+
+const dates = new Map<string, Intl.DateTimeFormat>();
+
+/** "10 Mar 14:06" in the given time zone. */
+export function dateTime(time: Ms, timezone: string): string {
+  let format = dates.get(timezone);
+  if (!format) {
+    format = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: timezone });
+    dates.set(timezone, format);
+  }
+  return format.format(time).replace(",", "");
+}

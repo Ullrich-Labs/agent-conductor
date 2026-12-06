@@ -1,4 +1,4 @@
-/* The Now screen and the card drawer. Look follows docs/design/ui-draft.html. */
+/* The Now screen, the card drawer and the Settings screens. Look follows docs/design/ui-draft.html. */
 :root {
   --bg: #0e1217;
   --fg: #e6e9ee;
@@ -176,6 +176,71 @@ a { color: var(--accent); }
 .sev { font-size: 10.5px; font-weight: 700; text-transform: uppercase; }
 .sev.blocker, .sev.major { color: var(--bad); } .sev.minor { color: var(--warn); } .sev.nit { color: var(--dim); }
 .deps { display: grid; gap: 3px; }
+
+/* ---------- settings ---------- */
+.set { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.snav { display: flex; gap: 4px; flex-wrap: wrap; align-content: start; }
+.snav a { padding: 6px 10px; border-radius: 7px; color: var(--dim); font-weight: 550; text-decoration: none; }
+.snav a:hover { color: var(--fg); }
+.snav a[aria-current="page"] { background: var(--muted); color: var(--fg); }
+.sbody { display: grid; gap: 12px; min-width: 0; align-content: start; }
+.note-bar { padding: 8px 12px; border-radius: var(--r); border: 1px solid var(--line); background: var(--muted); color: var(--dim); }
+.pad { padding: 0 12px 12px; }
+.ph .acts { flex: none; }
+.rows-list > li { border-top: 1px solid var(--line); }
+.conn { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; align-items: center; padding: 10px 12px; }
+.conn > .err, .conn > .dim, .conn > .sform { grid-column: 1 / -1; }
+.conn.off .main { opacity: .65; }
+.conn .main { min-width: 0; display: grid; gap: 2px; }
+.conn .n { font-weight: 650; display: flex; gap: 8px; align-items: center; min-width: 0; }
+.conn .n > a, .conn .n > .clip { min-width: 0; }
+.conn .d { color: var(--dim); font-size: 12px; }
+.conn .acts { justify-content: flex-end; }
+.clip { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.n .clip { display: inline-block; max-width: 100%; vertical-align: bottom; }
+.st { font-size: 11.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex: none; }
+.st.ok { color: var(--ok); } .st.warn { color: var(--warn); } .st.bad { color: var(--bad); } .st.off { color: var(--dim); }
+.dot.off { background: transparent; border: 1.5px solid var(--dim); }
+.test { font-size: 12px; display: flex; gap: 4px; align-items: baseline; min-width: 0; color: var(--dim); }
+.test b { flex: none; } .test.ok b { color: var(--ok); } .test.bad b { color: var(--bad); }
+.test.running .dot { align-self: center; margin-right: 2px; }
+.test .clip { flex: 1; }
+.check { display: grid; gap: 6px; padding: 2px 12px 12px; }
+.check li { display: flex; gap: 8px; align-items: center; }
+.tick { width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--dim); display: inline-grid; place-items: center; font-size: 10px; flex: none; }
+.tick.done { background: var(--ok); border-color: var(--ok); color: #fff; }
+.slots-line { display: flex; gap: 6px 14px; flex-wrap: wrap; font-size: 12px; color: var(--dim); }
+.slotset b { color: var(--fg); font-weight: 600; }
+.sform { display: grid; gap: 8px; padding: 10px 12px; margin-top: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--muted); }
+.sform .sh { margin: 0; }
+.fields { display: grid; gap: 8px 12px; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
+.field { display: grid; gap: 3px; font-size: 12px; }
+.field > span:first-child { color: var(--dim); font-weight: 550; }
+.field input, .field select { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; font: inherit; min-width: 0; width: 100%; }
+.field input[aria-invalid="true"] { border-color: var(--bad); }
+.check-field { display: flex; gap: 6px; align-items: center; font-size: 12px; align-self: end; padding-bottom: 6px; }
+.audit-wrap { overflow-x: auto; padding: 0 12px 10px; }
+.audit { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; min-width: 640px; }
+.audit th { text-align: left; color: var(--dim); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.audit td { padding: 6px 8px; border-top: 1px solid var(--line); vertical-align: top; }
+.audit th:nth-child(1) { width: 110px; } .audit th:nth-child(2) { width: 80px; } .audit th:nth-child(3) { width: 130px; }
+.audit .when { white-space: nowrap; color: var(--dim); }
+.btn[aria-busy="true"] { cursor: progress; }
+@media (min-width: 1000px) { .set { grid-template-columns: 200px minmax(0, 1fr); } .snav { flex-direction: column; flex-wrap: nowrap; } }
+@media (max-width: 700px) {
+  .conn { grid-template-columns: minmax(0, 1fr); }
+  .conn .acts { justify-content: flex-start; }
+  .test { flex-wrap: wrap; }
+  .test .clip { white-space: normal; flex-basis: 100%; }
+  .ph { flex-wrap: wrap; }
+  .audit { min-width: 0; table-layout: auto; }
+  .audit thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .audit tr { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+  .audit td { display: block; border: 0; padding: 0; min-width: 0; }
+  .audit td:nth-child(n+3) { grid-column: 1 / -1; }
+  .audit-wrap { overflow-x: visible; }
+  .audit .clip { white-space: normal; overflow-wrap: anywhere; }
+}
 
 /* ---------- sign-in ---------- */
 .signin { max-width: 420px; margin: 80px auto; padding: 22px; display: grid; gap: 10px; }

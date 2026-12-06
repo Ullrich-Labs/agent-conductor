@@ -5,7 +5,7 @@
 // snapshot the state came from.
 
 import { applyOps, UnknownOpError } from "../now/apply.ts";
-import type { Ms, NowSnapshot, Op, StreamMessage } from "../now/contract.ts";
+import type { Ms, NowSnapshot, Op } from "../now/contract.ts";
 
 export const SILENCE_MS = 45_000;
 /** How long a reconnect may take before the header says "offline". The only state the screen derives. */
@@ -27,14 +27,26 @@ export type Connection =
   | { kind: "reconnecting"; since: Ms }
   | { kind: "offline"; since: Ms };
 
-export class NowClient {
-  state: NowSnapshot | null = null;
+/** What the stream logic needs from a snapshot. The Settings snapshot has the same fields. */
+export interface LiveSnapshot { boot: string; seq: number; serverTime: Ms; viewer: { access: string } }
+
+export type LiveMessage<O> =
+  | { type: "change"; boot: string; seq: number; at: Ms; ops: O[] }
+  | { type: "beat"; boot: string; seq: number; serverTime: Ms }
+  | { type: "reload"; boot: string };
+
+/**
+ * The stream logic for any snapshot-and-stream screen. `apply` applies ops and throws UnknownOpError
+ * for an op it does not know.
+ */
+export class LiveClient<S extends LiveSnapshot, O> {
+  state: S | null = null;
   view: View = "loading";
   connection: Connection = { kind: "connecting" };
   /** serverTime minus the local clock, from the snapshot and each beat (section 5). */
   clockOffset = 0;
   /** Called after every change of state, view or connection; `ops` when a change message was applied. */
-  onUpdate: (ops: readonly Op[] | null) => void = () => {};
+  onUpdate: (ops: readonly O[] | null) => void = () => {};
 
   private streamNo = 0;
   private current: number | null = null;
@@ -43,10 +55,12 @@ export class NowClient {
   private snapshotRetryAt: Ms = 0;
   private readonly transport: Transport;
   private readonly now: () => Ms;
+  private readonly apply: (state: S, ops: readonly O[]) => S;
 
-  constructor(transport: Transport, now: () => Ms) {
+  constructor(transport: Transport, now: () => Ms, apply: (state: S, ops: readonly O[]) => S) {
     this.transport = transport;
     this.now = now;
+    this.apply = apply;
   }
 
   start(): void {
@@ -54,7 +68,7 @@ export class NowClient {
   }
 
   /** The snapshot request answered. Replaces the whole state and opens a new stream. */
-  snapshotArrived(snapshot: NowSnapshot): void {
+  snapshotArrived(snapshot: S): void {
     if (!this.snapshotPending) return;
     this.snapshotPending = false;
     this.state = snapshot;
@@ -86,7 +100,7 @@ export class NowClient {
     this.onUpdate(null);
   }
 
-  streamMessage(streamNo: number, message: StreamMessage): void {
+  streamMessage(streamNo: number, message: LiveMessage<O>): void {
     if (streamNo !== this.current || this.state === null) return;
     this.heard();
     const state = this.state;
@@ -96,7 +110,7 @@ export class NowClient {
         if (message.seq <= state.seq) return this.onUpdate(null);
         if (message.seq > state.seq + 1) return this.reload();
         try {
-          this.state = { ...applyOps(state, message.ops), seq: message.seq };
+          this.state = { ...this.apply(state, message.ops), seq: message.seq };
         } catch (error) {
           if (error instanceof UnknownOpError) return this.reload();
           throw error;
@@ -198,5 +212,12 @@ export class NowClient {
     this.closeCurrent();
     this.view = "sign_in";
     this.onUpdate(null);
+  }
+}
+
+/** The Now screen's stream logic (Now contract section 3.3). */
+export class NowClient extends LiveClient<NowSnapshot, Op> {
+  constructor(transport: Transport, now: () => Ms) {
+    super(transport, now, applyOps);
   }
 }
