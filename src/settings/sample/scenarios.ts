@@ -183,7 +183,8 @@ const setLimit = (from: number, to: number): Write => (w) => {
 };
 
 export const SETTINGS_LIVE_LOOP: Write[] = [
-  onServer("vm-1", (s) => { if (s.slots.worker.busy < s.slots.worker.total) s.slots.worker.busy += 1; }),
+  // A lease starts only on an enabled server: a disabled one takes no new work.
+  onServer("vm-1", (s) => { if (s.enabled && s.slots.worker.busy < s.slots.worker.total) s.slots.worker.busy += 1; }),
   (w) => { const s = w.servers.find((x) => x.name === "mac-1"); if (s) s.checkedAt = w.now; },
   setLimit(4, 5),
   onServer("vm-1", (s) => { if (s.slots.worker.busy > 0) s.slots.worker.busy -= 1; }),

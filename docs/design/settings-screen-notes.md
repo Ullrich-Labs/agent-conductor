@@ -12,8 +12,10 @@ npm run dev:sample          # builds, then serves the app on 127.0.0.1, port 431
 - Open `/settings`, or click **Settings** on the Now screen. Sections: `#connections`, `#projects`, `#servers`, `#audit`.
 - Scenarios in the yellow **Sample data** picker: `normal` (admin, a short live loop every 9 s), `edges` (admin,
   every edge state), `operator`, `viewer`, `empty`. Or open `/settings?scenario=edges`.
-- Buttons post to the sample server. It answers at once and publishes the change about 0.6 s later; a test reports
-  its result about 2 s later. Replies are scripted, not task 9's code.
+- Buttons post to the sample server. Malformed or not-allowed posts are answered at once. Otherwise it waits about
+  0.6 s, checks the post again against the state of that moment, publishes the change and answers in the same step
+  (so of two identical posts the second gets the conflict answer); a test reports its result about 2 s after the
+  post. Replies are scripted, not task 9's code.
 - Keyboard: Tab through links and buttons, Enter submits a form, Esc closes it and returns focus to its button.
 - Narrow screens: under 1000 px the section links sit on top; under 700 px rows stack and the audit log becomes a list.
 
@@ -39,5 +41,5 @@ npm run dev:sample          # builds, then serves the app on 127.0.0.1, port 431
 
 ## Not checked
 
-- The browser glue has no automated test. It was checked by hand in a browser at desktop and phone width, light and
+- The browser glue has no automated test; the post bookkeeping it uses (`src/web/posts.ts`) has. It was checked by hand in a browser at desktop and phone width, light and
   dark: forms keep their values, focus and caret across live changes; a sent key leaves no trace in the page.

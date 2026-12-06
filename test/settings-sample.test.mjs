@@ -84,8 +84,9 @@ test("connection state follows section 2.1", () => {
   assert.equal(connectionState(c), "untested");
   c.test = { ...c.test, state: "failed", finishedAt: c.keys[0].updatedAt + 1 };
   assert.equal(connectionState(c), "failing");
+  c.lastFinished = c.test;
   c.test = { ...c.test, state: "running", finishedAt: null };
-  assert.equal(connectionState(c), "untested", "a running test does not change the state");
+  assert.equal(connectionState(c), "failing", "a running test does not change the state");
   c.keys[0].set = false;
   assert.equal(connectionState(c), "not_set_up");
 });

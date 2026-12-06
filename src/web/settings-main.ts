@@ -8,8 +8,9 @@ import type { CommandError, SettingsCommand, SettingsOp, SettingsSnapshot, SlotR
 import { SLOT_ROLES } from "../settings/contract.ts";
 import { LiveClient } from "./client.ts";
 import { span } from "./format.ts";
+import { PostTracker } from "./posts.ts";
 import {
-  formKey, pendingKey, renderSettingsPage, SECTIONS, settingsLiveText, type Form, type Pending, type Section, type SettingsModel,
+  formKey, pendingKey, renderSettingsPage, SECTIONS, settingsLiveText, type Form, type Section, type SettingsModel,
 } from "./settings-view.ts";
 import { browserTransport, sampleMode, urlBuilder } from "./transport.ts";
 
@@ -28,10 +29,10 @@ let section: Section = sectionFromHash();
 let form: Form | null = null;
 /** The button that opened the form, to return focus to when it closes. */
 let opener: string | null = null;
-const pending = new Map<string, Pending>();
-const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
-/** What a pending post waits for: the op that settles it. */
-const settles = new Map<string, (op: SettingsOp, before: SettingsSnapshot | null) => boolean>();
+/** Command ids unique to this page load, so a change can be matched to the post that caused it. */
+const pagePrefix = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+const posts = new PostTracker(pagePrefix, () => render());
+const pending = posts.pending;
 let lastState: SettingsSnapshot | null = null;
 const announcer = document.getElementById("announce");
 let announced = "";
@@ -41,58 +42,38 @@ function sectionFromHash(): Section {
   return SECTIONS.some((s) => s.id === id) ? id as Section : "connections";
 }
 
-function clearPending(key: string): void {
-  pending.delete(key);
-  settles.delete(key);
-  clearTimeout(pendingTimers.get(key));
-  pendingTimers.delete(key);
-}
+const clearPending = (key: string) => posts.clear(key);
 
-/** A post's result arrives on the stream; settle what it waited for and close its form. */
-function settlePending(ops: readonly SettingsOp[], before: SettingsSnapshot | null): void {
-  for (const [key, settled] of [...settles]) {
-    if (pending.get(key)?.state !== "pending" || !ops.some((op) => settled(op, before))) continue;
-    clearPending(key);
-    if (form && formKey(form) === key) closeForm();
-  }
-}
-
-client.onUpdate = (ops) => {
-  if (ops) settlePending(ops, lastState);
-  else if (client.state !== lastState) {
-    // A new snapshot replaced the state: nothing in flight can be matched any more.
-    for (const key of [...pending.keys()]) if (pending.get(key)!.state === "pending") clearPending(key);
+client.onUpdate = (ops, commandId) => {
+  if (ops) {
+    // Only the change that carries out a post's own command settles it and closes its form (section 6).
+    for (const key of posts.arrived(commandId)) if (form && formKey(form) === key) closeForm();
+  } else if (client.state !== lastState) {
+    posts.dropPending();
   }
   lastState = client.state;
   render();
 };
 
-async function post(key: string, command: SettingsCommand, settled: (op: SettingsOp, before: SettingsSnapshot | null) => boolean): Promise<void> {
-  pending.set(key, { state: "pending", text: null });
-  settles.set(key, settled);
+async function post(key: string, command: SettingsCommand): Promise<void> {
+  const commandId = posts.begin(key);
   render();
   try {
     const response = await fetch(apiUrl("/api/settings/command"), {
       method: "POST", credentials: "same-origin",
-      headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify(command),
+      headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify({ ...command, commandId }),
     });
     if (response.status === 401) {
-      pending.set(key, { state: "failed", text: "You are signed out. Reload the page to sign in." });
+      posts.answered(key, commandId, { ok: false, text: "You are signed out. Reload the page to sign in." });
     } else if (!response.ok) {
       const answer = await response.json().catch(() => null) as CommandError | null;
-      pending.set(key, { state: "failed", text: answer?.error ?? `Not accepted (${response.status}).`, field: answer?.field ?? null });
-    } else if (pending.get(key)?.state === "pending") {
-      pendingTimers.set(key, setTimeout(() => {
-        if (pending.get(key)?.state === "pending") {
-          pending.set(key, { state: "failed", text: "Accepted, but no change has arrived yet." });
-          render();
-        }
-      }, 30_000));
+      posts.answered(key, commandId, { ok: false, text: answer?.error ?? `Not accepted (${response.status}).`, field: answer?.field ?? null });
+    } else {
+      posts.answered(key, commandId, { ok: true });
     }
   } catch {
-    pending.set(key, { state: "failed", text: "The request did not reach the server." });
+    posts.answered(key, commandId, { ok: false, text: "The request did not reach the server." });
   }
-  if (pending.get(key)?.state === "failed") settles.delete(key);
   render();
 }
 
@@ -190,7 +171,7 @@ const num = (data: FormData, name: string) => {
 };
 
 function submitForm(el: HTMLFormElement): void {
-  if (!form || el.dataset.form !== formKey(form) || pending.get(formKey(form))?.state === "pending") return;
+  if (!form || el.dataset.form !== formKey(form) || posts.isPending(formKey(form))) return;
   const s = client.state;
   if (!s) return;
   const formId = formKey(form);
@@ -207,14 +188,12 @@ function submitForm(el: HTMLFormElement): void {
       const value = input.value;
       // The key leaves the page with this post and is kept nowhere (section 6).
       input.value = "";
-      if (value === "") { pending.set(formId, { state: "failed", text: "Enter the new key.", field: "value" }); render(); return; }
-      void post(formId, { command: "key.replace", connectionId: f.connectionId, key: f.key, value },
-        (op) => op.op === "connection.put" && op.connection.id === f.connectionId);
+      if (value === "") { posts.failNow(formId, "Enter the new key.", "value"); render(); return; }
+      void post(formId, { command: "key.replace", connectionId: f.connectionId, key: f.key, value });
       return;
     }
     case "project.add":
-      void post(formId, { command: "project.add", repo: String(data.get("repo") ?? "").trim(), defaultBranch: String(data.get("defaultBranch") ?? "").trim(), rules: rules() },
-        (op, before) => op.op === "project.put" && !(before?.projects.some((p) => p.id === op.project.id) ?? false));
+      void post(formId, { command: "project.add", repo: String(data.get("repo") ?? "").trim(), defaultBranch: String(data.get("defaultBranch") ?? "").trim(), rules: rules() });
       return;
     case "project.edit": {
       const current = s.projects.find((p) => p.id === f.id);
@@ -223,18 +202,17 @@ function submitForm(el: HTMLFormElement): void {
         closeForm();
         return;
       }
-      void post(formId, { command: "project.edit", id: f.id, ...next }, (op) => op.op === "project.put" && op.project.id === f.id);
+      void post(formId, { command: "project.edit", id: f.id, ...next });
       return;
     }
     case "server.add":
-      void post(formId, { command: "server.add", name: String(data.get("name") ?? "").trim(), slots: slots() },
-        (op, before) => op.op === "server.put" && !(before?.servers.some((x) => x.id === op.server.id) ?? false));
+      void post(formId, { command: "server.add", name: String(data.get("name") ?? "").trim(), slots: slots() });
       return;
     case "server.edit": {
       const current = s.servers.find((x) => x.id === f.id);
       const next = slots();
       if (current && SLOT_ROLES.every((role) => current.slots[role].total === next[role])) { closeForm(); return; }
-      void post(formId, { command: "server.edit", id: f.id, slots: next }, (op) => op.op === "server.put" && op.server.id === f.id);
+      void post(formId, { command: "server.edit", id: f.id, slots: next });
       return;
     }
   }
@@ -260,16 +238,12 @@ root.addEventListener("click", (event) => {
       const kind = d.target as "connection" | "project" | "server";
       const id = kind === "connection" ? d.id! : Number(d.id);
       const testId = pendingKey.test(kind, id);
-      void post(testId, { command: "test", target: kind, id }, (op) =>
-        (kind === "connection" && op.op === "connection.put" && op.connection.id === id)
-        || (kind === "project" && op.op === "project.put" && op.project.id === id)
-        || (kind === "server" && op.op === "server.put" && op.server.id === id));
+      void post(testId, { command: "test", target: kind, id });
       return;
     }
     case "enable": {
       const id = Number(d.id);
-      void post(pendingKey.enable(id), { command: "server.set_enabled", id, enabled: d.enabled === "true" },
-        (op) => op.op === "server.put" && op.server.id === id);
+      void post(pendingKey.enable(id), { command: "server.set_enabled", id, enabled: d.enabled === "true" });
       return;
     }
   }

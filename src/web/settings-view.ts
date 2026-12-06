@@ -208,7 +208,7 @@ function field(m: SettingsModel, form: Form, f: FieldSpec): string {
 function keyForm(m: SettingsModel, c: ConnectionView, k: KeyView): string {
   const form: Form = { kind: "key", connectionId: c.id, key: k.name };
   return formShell(m, form, `${k.set ? "Replace" : "Add"} ${k.label.toLowerCase()} for ${c.name}`,
-    field(m, form, { name: "value", label: `New ${k.label.toLowerCase()}`, type: "password", value: "", autocomplete: "new-password" }),
+    field(m, form, { name: "value", label: `New ${k.label.toLowerCase()}`, type: "password", value: "", autocomplete: "off" }),
     "Save key", "The key is stored encrypted and cannot be shown again, not even to you.");
 }
 

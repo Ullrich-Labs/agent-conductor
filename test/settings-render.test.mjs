@@ -76,7 +76,7 @@ test("a key is never on the page: the field is a password input that starts empt
   const s = snapshots.normal;
   const form = { kind: "key", connectionId: "github", key: "token" };
   const html = page(s, { form });
-  assert.match(html, /<input type="password"[^>]*name="value"(?![^>]*value=)[^>]*autocomplete="new-password"/);
+  assert.match(html, /<input type="password"[^>]*name="value"(?![^>]*value=)[^>]*autocomplete="off"/);
   assert.ok(html.includes("cannot be shown again"));
   assert.equal(count(html, /<form /g), 1, "one form at a time");
 });

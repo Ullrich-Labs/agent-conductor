@@ -31,7 +31,7 @@ export type Connection =
 export interface LiveSnapshot { boot: string; seq: number; serverTime: Ms; viewer: { access: string } }
 
 export type LiveMessage<O> =
-  | { type: "change"; boot: string; seq: number; at: Ms; ops: O[] }
+  | { type: "change"; boot: string; seq: number; at: Ms; ops: O[]; commandId?: string }
   | { type: "beat"; boot: string; seq: number; serverTime: Ms }
   | { type: "reload"; boot: string };
 
@@ -45,8 +45,11 @@ export class LiveClient<S extends LiveSnapshot, O> {
   connection: Connection = { kind: "connecting" };
   /** serverTime minus the local clock, from the snapshot and each beat (section 5). */
   clockOffset = 0;
-  /** Called after every change of state, view or connection; `ops` when a change message was applied. */
-  onUpdate: (ops: readonly O[] | null) => void = () => {};
+  /**
+   * Called after every change of state, view or connection; `ops` when a change message was applied, with the
+   * message's `commandId` if it has one.
+   */
+  onUpdate: (ops: readonly O[] | null, commandId?: string | null) => void = () => {};
 
   private streamNo = 0;
   private current: number | null = null;
@@ -115,7 +118,7 @@ export class LiveClient<S extends LiveSnapshot, O> {
           if (error instanceof UnknownOpError) return this.reload();
           throw error;
         }
-        return this.onUpdate(message.ops);
+        return this.onUpdate(message.ops, typeof message.commandId === "string" ? message.commandId : null);
       }
       case "beat":
         this.clockOffset = message.serverTime - this.now();

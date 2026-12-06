@@ -180,6 +180,8 @@ type SettingsOp =
   with the state-based value only (section 5, "state" column); each stream fills in the role's restriction at send
   time, and so does the snapshot. A role change closes the stream as on the Now screen.
 - A test sends two changes: one when it starts (`test.state` `running`), one when it ends.
+- A change message that carries out a command has that command's `commandId` (section 4), if it was sent:
+  `{ type: "change", …, ops, commandId?: string }`. Other changes have none.
 
 ## 4. Commands
 
@@ -194,6 +196,10 @@ type SettingsCommand =
   | { command: "server.set_enabled"; id: Id; enabled: boolean };
 ```
 
+Every command may carry `commandId`: 1 to 64 of `A-Z a-z 0-9 _ -`, chosen by the screen, unique per page load. The
+changes the command causes carry it back (section 3), so the screen knows which change answers which post. A
+`commandId` of another type or shape gets `400`.
+
 ### 4.1 What the server checks
 
 | Command | Checks (the server's own; the screen only adds HTML limits from `choices` and `busy`) |
@@ -206,12 +212,15 @@ type SettingsCommand =
 | `server.edit` | Each role's slots are at least its `busy` count (data model rule 6) and at most `maxSlotsPerRole`. Lowering retires the highest free slots; raising adds slots |
 | `server.set_enabled` | None. Disabling stops new runs; open runs finish |
 
+The checks and the write are one atomic step: the server checks the state again when it writes, so of two commands
+that only one may pass (the same name twice, two test starts), the second gets `409` with its sentence.
+
 ### 4.2 Answers
 
 | Status | When | Body |
 |---|---|---|
 | `202` | Accepted; the change follows on the stream | none |
-| `400` | Not JSON, unknown command, missing field | `{ error: string, field: string \| null }` |
+| `400` | Not JSON, unknown command (or not a string), missing field, malformed `commandId` | `{ error: string, field: string \| null }` |
 | `401` | No valid session | none |
 | `403` | The role does not allow the command | `{ error: string, field: null }` |
 | `409` | The state does not allow it now (a test running, slots below busy, name taken) | `{ error, field }` |
@@ -240,8 +249,8 @@ The Now contract's section 5 applies. In addition:
   `#servers`, `#audit`), so it survives live updates and reloads.
 - **One form at a time.** "Replace key", "Edit", "Add project" and "Add server" open one form in place; focus moves
   into it; Esc or Cancel closes it and returns focus to the button that opened it. The form stays open, with its
-  typed values, focus and caret, across live updates. It closes when the change it sent arrives, and stays open
-  with the `error` on a failed post.
+  typed values, focus and caret, across live updates. It closes when the change carrying its own `commandId`
+  arrives, and stays open with the `error` on a failed post. Other changes to the same object do not close it.
 - **Key fields** are password inputs with autocomplete off. The value is cleared from the page as soon as it is
   sent, kept nowhere else, and never shown again.
 - A test result shows as text next to its button: "Passed · 14:06" or "Failed · 14:06", then the sentence.

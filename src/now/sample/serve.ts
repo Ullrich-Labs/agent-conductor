@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import type { NowSnapshot, StreamMessage } from "../contract.ts";
 import { commandReply, decideReply, LIVE_SCRIPT, type Reply } from "./live.ts";
 import { FIXED_CLOCK, SCENARIOS, type ScenarioName } from "./scenarios.ts";
+import { guardHandler } from "./guard.ts";
 import { personalizeMessage, ScriptedServer, type World } from "./world.ts";
 import { pickSettingsScenario, SETTINGS_SCENARIO_NAMES, settingsSample } from "../../settings/sample/routes.ts";
 
@@ -132,7 +133,7 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown> |
   try { return JSON.parse(body) as Record<string, unknown>; } catch { return null; }
 }
 
-const server = createServer(async (req, res) => {
+const server = createServer(guardHandler(async (req, res) => {
   const url = new URL(req.url ?? "/", "file:///");
   const asked = url.searchParams.get("scenario") ?? "normal";
   const name: ScenarioName = scenarioNames.includes(asked as ScenarioName) ? asked as ScenarioName : "normal";
@@ -193,11 +194,11 @@ const server = createServer(async (req, res) => {
   if (req.method === "POST" && path === "/api/settings/command") {
     const body = await readJson(req);
     if (!body) return reply(res, 400, JSON.stringify({ error: "Expected a JSON body.", field: null }), "application/json");
-    const answer = settings.command(settingsName, body);
+    const answer = await settings.command(settingsName, body);
     return reply(res, answer.status, answer.body, answer.status === 202 ? undefined : "application/json");
   }
   reply(res, 404, "Not found");
-});
+}));
 
 setInterval(() => {
   settings.beat();
@@ -210,5 +211,7 @@ setInterval(scriptStep, STEP_MS).unref();
 setInterval(() => settings.step(), STEP_MS).unref();
 
 server.listen(port, host, () => {
-  console.log(`Sample mode on ${host} port ${port}; open it in a browser (scenarios: ${scenarioNames.join(", ")}; PORT=… to change)`);
+  const address = server.address();
+  const actual = typeof address === "object" && address ? address.port : port;
+  console.log(`Sample mode on ${host} port ${actual}; open it in a browser (scenarios: ${scenarioNames.join(", ")}; PORT=… to change)`);
 });

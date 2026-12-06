@@ -123,20 +123,22 @@ export type SettingsOp =
   | { op: "audit.add"; entry: AuditEntry };
 
 export type SettingsMessage =
-  | { type: "change"; boot: string; seq: number; at: Ms; ops: SettingsOp[] }
+  /** `commandId`: the command this change carries out, as the screen sent it (section 4); absent otherwise. */
+  | { type: "change"; boot: string; seq: number; at: Ms; ops: SettingsOp[]; commandId?: string }
   | { type: "beat"; boot: string; seq: number; serverTime: Ms }
   | { type: "reload"; boot: string };
 
 export type TestTarget = "connection" | "project" | "server";
 
-export type SettingsCommand =
+/** `commandId`: optional, chosen by the screen (1 to 64 of A-Z a-z 0-9 _ -); the change it causes carries it back. */
+export type SettingsCommand = { commandId?: string } & (
   | { command: "test"; target: TestTarget; id: string | Id }
   | { command: "key.replace"; connectionId: string; key: string; value: string }
   | { command: "project.add"; repo: string; defaultBranch: string; rules: RulesDefaults }
   | { command: "project.edit"; id: Id; defaultBranch: string; enabled: boolean; rules: RulesDefaults }
   | { command: "server.add"; name: string; slots: Record<SlotRole, number> }
   | { command: "server.edit"; id: Id; slots: Record<SlotRole, number> }
-  | { command: "server.set_enabled"; id: Id; enabled: boolean };
+  | { command: "server.set_enabled"; id: Id; enabled: boolean });
 
 /** The body of a 400, 403, 409 or 422 answer (section 4.2). */
 export interface CommandError { error: string; field: string | null }

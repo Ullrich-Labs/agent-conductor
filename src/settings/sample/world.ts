@@ -19,6 +19,8 @@ export interface ConnectionFact {
   name: string;
   keys: KeyView[];
   test: TestView | null;
+  /** The last finished test while a new one runs: a running test does not change the state (section 2.1). */
+  lastFinished?: TestView | null;
   /** What it can do once connected, and what it needs while not set up (server-written lines). */
   okLine: string;
   setupLine: string;
@@ -92,7 +94,8 @@ function testCommand(test: TestView | null, extra: string | null = null): Comman
 export function connectionState(c: ConnectionFact): ConnectionView["state"] {
   if (c.keys.some((k) => !k.set)) return "not_set_up";
   const lastKey = Math.max(...c.keys.map((k) => k.updatedAt ?? 0));
-  const finished = c.test && c.test.state !== "running" && c.test.finishedAt !== null ? c.test : null;
+  const latest = c.test?.state === "running" ? c.lastFinished ?? null : c.test;
+  const finished = latest && latest.state !== "running" && latest.finishedAt !== null ? latest : null;
   if (!finished || finished.finishedAt! < lastKey) return "untested";
   return finished.state === "passed" ? "connected" : "failing";
 }
@@ -100,7 +103,7 @@ export function connectionState(c: ConnectionFact): ConnectionView["state"] {
 function connectionView(c: ConnectionFact): ConnectionView {
   const state = connectionState(c);
   const line = state === "not_set_up" ? c.setupLine
-    : state === "untested" ? (c.test ? "The key was replaced after the last test. Run a test." : "Not tested yet. Run a test.")
+    : state === "untested" ? ((c.test?.state === "running" ? c.lastFinished : c.test) ? "The key was replaced after the last test. Run a test." : "Not tested yet. Run a test.")
       : state === "failing" ? "The latest test failed. Fix the cause, then test again." : c.okLine;
   return {
     id: c.id, kind: c.kind, name: c.name, state, line, keys: c.keys.map((k) => ({ ...k })), test: c.test && { ...c.test },
@@ -287,6 +290,17 @@ function checkSlots(slots: unknown, floor: SlotCounts | null): CommandReply | Re
   return out;
 }
 
+const COMMAND_NAMES: ReadonlySet<CommandName> = new Set<CommandName>(
+  ["test", "key.replace", "project.add", "project.edit", "server.add", "server.edit", "server.set_enabled"]);
+const COMMAND_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The optional commandId of a command body (section 4): the id, null when absent, undefined when malformed. */
+export function commandIdOf(body: unknown): string | null | undefined {
+  const id = typeof body === "object" && body !== null ? (body as Record<string, unknown>).commandId : undefined;
+  if (id === undefined || id === null) return null;
+  return typeof id === "string" && COMMAND_ID.test(id) ? id : undefined;
+}
+
 const isReply = (x: unknown): x is CommandReply => typeof x === "object" && x !== null && "status" in x && "writes" in x;
 
 function rulesDiff(a: RulesDefaults, b: RulesDefaults): string[] {
@@ -301,12 +315,12 @@ function rulesDiff(a: RulesDefaults, b: RulesDefaults): string[] {
  * The caller publishes each write after its delay. `body` is untrusted JSON.
  */
 export function runCommand(w: SettingsWorld, body: unknown): CommandReply {
-  if (typeof body !== "object" || body === null) return refuse(400, "Expected a JSON object.");
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return refuse(400, "Expected a JSON object.");
   const cmd = body as SettingsCommand & Record<string, unknown>;
+  // Only a known string is used as a name: anything else (an object, "constructor") is refused here.
+  if (typeof cmd.command !== "string" || !COMMAND_NAMES.has(cmd.command as CommandName)) return refuse(400, "Unknown command.");
   const name = cmd.command as CommandName;
-  if (!(name in { test: 1, "key.replace": 1, "project.add": 1, "project.edit": 1, "server.add": 1, "server.edit": 1, "server.set_enabled": 1 })) {
-    return refuse(400, "Unknown command.");
-  }
+  if (commandIdOf(body) === undefined) return refuse(400, "The command id must be 1 to 64 letters, digits, dashes or underscores.", "commandId");
   if (!ROLE_COMMANDS[w.role].has(name)) return refuse(403, ROLE_DENIED[w.role as Exclude<Role, "admin">]);
   const user = w.user;
 
@@ -322,7 +336,11 @@ export function runCommand(w: SettingsWorld, body: unknown): CommandReply {
       const find = (x: SettingsWorld) => (target === "connection" ? x.connections.find((c) => c.id === cmd.id)
         : target === "project" ? x.projects.find((p) => p.id === cmd.id) : x.servers.find((s) => s.id === cmd.id))!;
       return accept(
-        { afterMs: TEST_START_MS, write: (x) => { find(x).test = { state: "running", startedAt: x.now, finishedAt: null, text: "Testing…" }; } },
+        { afterMs: TEST_START_MS, write: (x) => {
+          const f = find(x);
+          if (target === "connection") (f as ConnectionFact).lastFinished = f.test;
+          f.test = { state: "running", startedAt: x.now, finishedAt: null, text: "Testing…" };
+        } },
         { afterMs: TEST_RESULT_MS, write: (x) => finishTest(x, target, find(x)) },
       );
     }
@@ -445,6 +463,7 @@ function finishTest(w: SettingsWorld, target: TestTarget,
     const c = fact as ConnectionFact;
     failed = c.failText;
     passed = c.passText;
+    c.lastFinished = null;
   }
   fact.test = { state: failed ? "failed" : "passed", startedAt: started, finishedAt: w.now, text: failed ?? passed };
 }
@@ -471,8 +490,8 @@ export class ScriptedSettingsServer {
     return personalizeSnapshot(assembleNeutral(this.world), role);
   }
 
-  /** Apply one write; returns the neutral message, or null when nothing shown changed. */
-  change(write: Write): ChangeMessage | null {
+  /** Apply one write, tagged with the command it belongs to, if any; returns the neutral message, or null when nothing shown changed. */
+  change(write: Write, commandId: string | null = null): ChangeMessage | null {
     const before = assembleNeutral(this.world);
     const next = structuredClone(this.world);
     write(next);
@@ -480,7 +499,8 @@ export class ScriptedSettingsServer {
     this.world = next;
     if (ops.length === 0) return null;
     this.world.seq += 1;
-    const message: ChangeMessage = { type: "change", boot: this.world.boot, seq: this.world.seq, at: this.world.now, ops };
+    const message: ChangeMessage = { type: "change", boot: this.world.boot, seq: this.world.seq, at: this.world.now, ops,
+      ...(commandId === null ? {} : { commandId }) };
     this.ring.push(message);
     if (this.ring.length > ScriptedSettingsServer.RING_SIZE) this.ring.shift();
     return message;
