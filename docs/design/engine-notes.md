@@ -95,7 +95,8 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   the run may still exist.
 - **A run that fails while a cancel is asked for opens no `run_failed` entry**: the cancel already covers it.
 - **Accepted states:** `StartRefused` only in `starting`; `LookupNotFound` only in `unknown`; `StartConfirmed`,
-  `LookupFound` and observations in `starting` or `unknown`; a report in `starting`, `unknown` or `running`.
+  `LookupFound` and observations in `starting` or `unknown`; a report in `starting`, `unknown` or `running`. A start
+  confirmation or lookup can fill the handle of a run that already became `running` through an observation.
   Facts for a `reserved` run return `not_sent`.
 - **`StartSending` for a closed run returns `late`.** Task 5's sender must then cancel the outbox row, not send.
 - **`CannotPlace` is accepted although a grant in the same pass filled the batch.** The want is impossible

@@ -4,6 +4,7 @@ import { sql as authSchema } from "./0003-auth.ts";
 import { sql as accountEnabled } from "./0004-account-enabled.ts";
 import { sql as engineState } from "./0005-engine-state.ts";
 import { sql as blockedEntryDependencies } from "./0006-blocked-entry-dependencies.ts";
+import { sql as engineLoopOwner } from "./0007-engine-loop-owner.ts";
 
 export interface Migration {
   readonly version: number;
@@ -19,4 +20,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 4, name: "account-enabled", sql: accountEnabled },
   { version: 5, name: "engine-state", sql: engineState },
   { version: 6, name: "blocked-entry-dependencies", sql: blockedEntryDependencies },
+  { version: 7, name: "engine-loop-owner", sql: engineLoopOwner },
 ];

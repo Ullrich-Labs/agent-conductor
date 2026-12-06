@@ -50,7 +50,7 @@ export class GitHubTaskSource implements TaskSource {
     this.#now = options.now ?? Date.now;
   }
 
-  async readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets): Promise<TaskSourceBatch> {
+  async readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal): Promise<TaskSourceBatch> {
     const root = repositoryPath(repo);
     const listUrl = new URL(`${root}/issues`, API);
     listUrl.search = new URLSearchParams({
@@ -72,7 +72,7 @@ export class GitHubTaskSource implements TaskSource {
       if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
       visited.add(page.href);
       const etag = page === listUrl ? cursor?.validators[page.href] : undefined;
-      const response = await this.#request(page, { etag });
+      const response = await this.#request(page, { etag, signal });
       if (response.status === 304 && etag !== undefined) {
         validators[page.href] = etag;
         break;
@@ -105,7 +105,7 @@ export class GitHubTaskSource implements TaskSource {
       if (issues.has(number)) continue;
       const url = new URL(issuePath(repo, number), API);
       const etag = cursor?.validators[url.href];
-      const response = await this.#request(url, { etag });
+      const response = await this.#request(url, { etag, signal });
       if (response.status === 304 && etag !== undefined) {
         validators[url.href] = etag;
         continue;
@@ -128,7 +128,7 @@ export class GitHubTaskSource implements TaskSource {
     for (const number of new Set(targets.pullRequests)) {
       const url = new URL(`${root}/pulls/${positiveNumber(number)}`, API);
       const etag = cursor?.validators[url.href];
-      const response = await this.#request(url, { etag });
+      const response = await this.#request(url, { etag, signal });
       if (response.status === 304 && etag !== undefined) {
         validators[url.href] = etag;
         continue;
@@ -160,7 +160,7 @@ export class GitHubTaskSource implements TaskSource {
         if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
         if (visited.size >= MAX_COMMIT_PULL_PAGES) throw new Error("GitHub commit pull requests exceed the page limit");
         visited.add(page.href);
-        const response = await this.#request(page, {});
+        const response = await this.#request(page, { signal });
         if (page === first && (response.status === 404 || response.status === 422)) {
           await discardBody(response);
           break;
@@ -188,18 +188,18 @@ export class GitHubTaskSource implements TaskSource {
     };
   }
 
-  async findComment(repo: string, issue: number, marker: string): Promise<number | null> {
-    return this.#findComment(`${issuePath(repo, issue)}/comments`, issue, commentTag(marker));
+  async findComment(repo: string, issue: number, marker: string, signal?: AbortSignal): Promise<number | null> {
+    return this.#findComment(`${issuePath(repo, issue)}/comments`, issue, commentTag(marker), signal);
   }
 
-  async postComment(repo: string, issue: number, body: string, marker: string): Promise<void> {
+  async postComment(repo: string, issue: number, body: string, marker: string, signal?: AbortSignal): Promise<void> {
     const path = `${issuePath(repo, issue)}/comments`;
     const tag = commentTag(marker);
     const action = `${path.toLowerCase()} ${tag}`;
     const pending = this.#commentWrites.get(action);
     if (pending !== undefined) return pending;
 
-    const delivery = this.#deliverComment(path, issue, body, tag);
+    const delivery = this.#deliverComment(path, issue, body, tag, signal);
     this.#commentWrites.set(action, delivery);
     try {
       await delivery;
@@ -208,12 +208,12 @@ export class GitHubTaskSource implements TaskSource {
     }
   }
 
-  async #deliverComment(path: string, issue: number, body: string, tag: string): Promise<void> {
-    if (await this.#findComment(path, issue, tag) !== null) return;
-    await this.#write(path, "POST", { body: `${body}\n\n${tag}` });
+  async #deliverComment(path: string, issue: number, body: string, tag: string, signal?: AbortSignal): Promise<void> {
+    if (await this.#findComment(path, issue, tag, signal) !== null) return;
+    await this.#write(path, "POST", { body: `${body}\n\n${tag}` }, signal);
   }
 
-  async #findComment(path: string, issue: number, tag: string): Promise<number | null> {
+  async #findComment(path: string, issue: number, tag: string, signal?: AbortSignal): Promise<number | null> {
     const first = new URL(path, API);
     first.searchParams.set("per_page", String(PAGE_SIZE));
     const numericRepoPath = new RegExp(`^/repositories/\\d+/issues/${issue}/comments$`);
@@ -221,7 +221,7 @@ export class GitHubTaskSource implements TaskSource {
     for (let page: URL | null = first; page !== null;) {
       if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
       visited.add(page.href);
-      const response = await this.#request(page, {});
+      const response = await this.#request(page, { signal });
       requireSuccess(response);
       const rows = await readJson(response);
       if (!Array.isArray(rows)) throw new Error("Invalid GitHub comments response");
@@ -237,25 +237,27 @@ export class GitHubTaskSource implements TaskSource {
     return null;
   }
 
-  async setLabel(repo: string, issue: number, label: string, present: boolean): Promise<void> {
+  async setLabel(repo: string, issue: number, label: string, present: boolean, signal?: AbortSignal): Promise<void> {
     if (!label.trim() || label === "." || label === "..") throw new TypeError("Invalid GitHub label");
     const path = `${issuePath(repo, issue)}/labels`;
-    if (present) await this.#write(path, "POST", { labels: [label] });
-    else await this.#write(`${path}/${encodeURIComponent(label)}`, "DELETE");
+    if (present) await this.#write(path, "POST", { labels: [label] }, signal);
+    else await this.#write(`${path}/${encodeURIComponent(label)}`, "DELETE", undefined, signal);
   }
 
-  async setState(repo: string, issue: number, state: TaskState): Promise<void> {
-    await this.#write(issuePath(repo, issue), "PATCH", { state });
+  async setState(repo: string, issue: number, state: TaskState, signal?: AbortSignal): Promise<void> {
+    await this.#write(issuePath(repo, issue), "PATCH", { state }, signal);
   }
 
-  async #write(path: string, method: string, body?: unknown): Promise<void> {
-    const response = await this.#request(new URL(path, API), { method, body });
+  async #write(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<void> {
+    const response = await this.#request(new URL(path, API), { method, body, signal });
     requireSuccess(response);
     await discardBody(response);
   }
 
-  async #request(url: URL, options: { etag?: string; method?: string; body?: unknown }): Promise<Response> {
+  async #request(url: URL, options: { etag?: string; method?: string; body?: unknown; signal?: AbortSignal }): Promise<Response> {
+    options.signal?.throwIfAborted();
     if (this.#rateLimit !== null && this.#rateLimit.retryAt > this.#now()) throw this.#rateLimit;
+    const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     let response: Response;
     try {
       const headers = new Headers({
@@ -270,7 +272,7 @@ export class GitHubTaskSource implements TaskSource {
         headers,
         body: JSON.stringify(options.body),
         redirect: "manual",
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: options.signal === undefined ? timeout : AbortSignal.any([timeout, options.signal]),
       });
     } catch {
       // Transport errors can echo headers. Never attach the original cause.

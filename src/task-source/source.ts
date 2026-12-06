@@ -51,10 +51,10 @@ export interface TaskTargets {
 }
 
 export interface TaskSource {
-  readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets): Promise<TaskSourceBatch>;
+  readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal): Promise<TaskSourceBatch>;
   /** A marker identifies one outbox action. Use the same marker for lookup and every delivery attempt. */
-  findComment(repo: string, issue: number, marker: string): Promise<number | null>;
-  postComment(repo: string, issue: number, body: string, marker: string): Promise<void>;
-  setLabel(repo: string, issue: number, label: string, present: boolean): Promise<void>;
-  setState(repo: string, issue: number, state: TaskState): Promise<void>;
+  findComment(repo: string, issue: number, marker: string, signal?: AbortSignal): Promise<number | null>;
+  postComment(repo: string, issue: number, body: string, marker: string, signal?: AbortSignal): Promise<void>;
+  setLabel(repo: string, issue: number, label: string, present: boolean, signal?: AbortSignal): Promise<void>;
+  setState(repo: string, issue: number, state: TaskState, signal?: AbortSignal): Promise<void>;
 }

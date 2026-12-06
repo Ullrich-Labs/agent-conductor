@@ -306,6 +306,7 @@ export class World {
       case "PullRequestObserved":
       case "TaskChanged":
       case "TaskIssueAccessChanged":
+      case "OutboxLookupExhausted":
       case "Granted":
       case "CannotPlace":
         return this.cardView(fact.card_id);

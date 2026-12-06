@@ -2,7 +2,8 @@
 // later. A dedupe key records each action once (rule 15).
 
 import { all, json, one, run, type Db } from "./connection.ts";
-import type { OutboxKind, OutboxState } from "./enums.ts";
+import { isOpenRunState, type OutboxKind, type OutboxState } from "./enums.ts";
+import type { RunRow } from "./runs.ts";
 
 export interface OutboxRow {
   id: number;
@@ -11,6 +12,7 @@ export interface OutboxRow {
   payload: string;
   state: OutboxState;
   attempts: number;
+  lookup_attempts: number;
   next_attempt_at: number | null;
   run_id: number | null;
   card_id: number | null;
@@ -57,6 +59,7 @@ export function enqueueOutbox(db: Db, row: NewOutboxRow, at: number): number | n
 
 export interface OutboxPatch {
   attempts?: number;
+  lookup_attempts?: number;
   next_attempt_at?: number | null;
   sent_at?: number | null;
   last_error?: string | null;
@@ -79,6 +82,7 @@ export function moveOutbox(
       `UPDATE outbox SET
          state = :to,
          attempts = CASE WHEN :set_attempts THEN :attempts ELSE attempts END,
+         lookup_attempts = coalesce(:lookup_attempts, lookup_attempts),
          next_attempt_at = CASE WHEN :set_next THEN :next_attempt_at ELSE next_attempt_at END,
          sent_at = CASE WHEN :set_sent THEN :sent_at ELSE sent_at END,
          last_error = CASE WHEN :set_error THEN :last_error ELSE last_error END
@@ -89,6 +93,7 @@ export function moveOutbox(
         to,
         set_attempts: "attempts" in patch ? 1 : 0,
         attempts: patch.attempts ?? 0,
+        lookup_attempts: patch.lookup_attempts ?? null,
         set_next: "next_attempt_at" in patch ? 1 : 0,
         next_attempt_at: patch.next_attempt_at ?? null,
         set_sent: "sent_at" in patch ? 1 : 0,
@@ -98,6 +103,19 @@ export function moveOutbox(
       },
     ) > 0
   );
+}
+
+/** A closed run no longer needs start lookup. A persisted report proves delivery. */
+export function settleClosedStart(db: Db, row: RunRow, at: number): boolean {
+  if (isOpenRunState(row.state)) return false;
+  const reported = row.result !== null;
+  run(db, `UPDATE outbox SET state = :state, sent_at = :sentAt, next_attempt_at = NULL, last_error = :error
+    WHERE run_id = :id AND state IN ('sending', 'unknown')
+      AND dedupe_key IN (:launch, :fix)`, {
+    id: row.id, launch: `launch:${row.launch_key}`, fix: `send:${row.launch_key}`,
+    state: reported ? "sent" : "cancelled", sentAt: reported ? at : null, error: reported ? null : "run_closed",
+  });
+  return true;
 }
 
 export function getOutbox(db: Db, id: number): OutboxRow | undefined {
@@ -123,14 +141,31 @@ export function listOutboxInState(db: Db, state: OutboxState): OutboxRow[] {
   return all<OutboxRow>(db, "SELECT * FROM outbox WHERE state = :state ORDER BY id", { state });
 }
 
+/** Compare the GitHub issue and label in existing rows as well as newly enqueued ones. */
+export function hasNewerLabelIntent(db: Db, id: number, repo: string, issue: number, label: string): boolean {
+  return one(db, `SELECT 1 FROM outbox WHERE id > :id AND kind = 'label'
+    AND json_extract(payload, '$.repo') = :repo COLLATE NOCASE
+    AND json_extract(payload, '$.issue') = :issue
+    AND json_extract(payload, '$.label') = :label COLLATE NOCASE LIMIT 1`, { id, repo, issue, label }) !== undefined;
+}
+
+// Wait for older uncertain label writes on the same issue. Other targets can keep sending.
+const READY_OUTBOX = `item.state IN ('pending', 'unknown') AND (item.kind <> 'label' OR NOT EXISTS (
+  SELECT 1 FROM outbox AS earlier WHERE earlier.id < item.id AND earlier.kind = 'label'
+    AND earlier.state IN ('sending', 'unknown')
+    AND json_extract(earlier.payload, '$.repo') = json_extract(item.payload, '$.repo') COLLATE NOCASE
+    AND json_extract(earlier.payload, '$.issue') = json_extract(item.payload, '$.issue')
+    AND json_extract(earlier.payload, '$.label') = json_extract(item.payload, '$.label') COLLATE NOCASE
+))`;
+
 /** Earliest pending send or reconciliation that the sender can take. */
 export function nextOutboxTime(db: Db, at: number): number | null {
-  return one<{ next: number | null }>(db, `SELECT min(coalesce(next_attempt_at, :at)) AS next
-    FROM outbox WHERE state IN ('pending', 'unknown')`, { at })!.next;
+  return one<{ next: number | null }>(db, `SELECT min(coalesce(item.next_attempt_at, :at)) AS next
+    FROM outbox AS item WHERE ${READY_OUTBOX}`, { at })!.next;
 }
 
 /** Keep older actions ahead of newer ones when both are due, including actions that need reconciliation. */
 export function nextDueOutbox(db: Db, at: number): OutboxRow | undefined {
-  return one<OutboxRow>(db, `SELECT * FROM outbox WHERE state IN ('pending', 'unknown')
-    AND (next_attempt_at IS NULL OR next_attempt_at <= :at) ORDER BY id LIMIT 1`, { at });
+  return one<OutboxRow>(db, `SELECT item.* FROM outbox AS item WHERE ${READY_OUTBOX}
+    AND (item.next_attempt_at IS NULL OR item.next_attempt_at <= :at) ORDER BY item.id LIMIT 1`, { at });
 }

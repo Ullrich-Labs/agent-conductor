@@ -326,7 +326,8 @@ function toEngineFact(view: C.CardView, engineView: E.View, fact: C.Fact, policy
     }
     case "RunObserved":
       // The contract makes the observation id optional; without one, one id per status stands in.
-      return { type: "RunObserved", run_id: fact.runId, observation_id: fact.observationId ?? `auto:${fact.status}`, status: fact.status };
+      return { type: "RunObserved", run_id: fact.runId, observation_id: fact.observationId ?? `auto:${fact.status}`,
+        status: fact.status, external_ref: fact.externalRef };
     case "CancelConfirmed":
       return { type: "CancelConfirmed", run_id: fact.runId };
     case "DeadlinePassed":

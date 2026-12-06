@@ -5,8 +5,8 @@ export type { TaskSource } from "../task-source/source.ts";
 
 export interface Clock {
   now(): number;
-  /** Schedule an asynchronous wake at UTC milliseconds. Return a function that cancels it. */
-  at(time: number, wake: () => void): () => void;
+  /** Wake asynchronously at UTC milliseconds or after maxWaitMs, whichever comes first. Return a cancellation function. */
+  at(time: number, wake: () => void, maxWaitMs?: number): () => void;
 }
 
 export interface AgentTarget {
@@ -59,18 +59,18 @@ export type AgentAction = "start" | "send" | "cancel";
  * that run's launch key as its delivery key. For status with an action, check that exact delivery (e.g. a fix
  * message, not just existence of the worker's thread). "not_found" requires authoritative absence, including
  * absence of an in-flight request that can still land. Return "unclear" while absence cannot be established.
- * Adapter calls must settle within a bounded time. Thrown delivery errors are treated as unclear.
+ * Honor abort where possible. An aborted or thrown delivery is unclear until reconciled.
  */
 export interface AgentRuntime {
-  start(request: AgentStart, key: string): Promise<Delivery<string>>;
+  start(request: AgentStart, key: string, signal?: AbortSignal): Promise<Delivery<string>>;
   /** A sent fix returns the agent reference. A report reminder can return void. */
-  send(message: AgentSend, key: string): Promise<Delivery<string | void>>;
-  cancel(target: AgentTarget, key: string): Promise<Delivery>;
-  status(target: AgentTarget, action?: { kind: AgentAction; key: string }): Promise<AgentStatus>;
+  send(message: AgentSend, key: string, signal?: AbortSignal): Promise<Delivery<string | void>>;
+  cancel(target: AgentTarget, key: string, signal?: AbortSignal): Promise<Delivery>;
+  status(target: AgentTarget, action?: { kind: AgentAction; key: string }, signal?: AbortSignal): Promise<AgentStatus>;
   /** Return a report for this launch key, or null if no report is available. */
-  result(target: AgentTarget): Promise<unknown>;
-  list(hostId: number): Promise<readonly (AgentObservation & { launch_key: string })[]>;
-  health(hostId: number): Promise<HostState>;
+  result(target: AgentTarget, signal?: AbortSignal): Promise<unknown>;
+  list(hostId: number, signal?: AbortSignal): Promise<readonly (AgentObservation & { launch_key: string })[]>;
+  health(hostId: number, signal?: AbortSignal): Promise<HostState>;
 }
 
 export interface Alert {
@@ -82,7 +82,7 @@ export interface Alert {
 }
 
 export interface Notifier {
-  send(alert: Alert, key: string): Promise<Delivery>;
+  send(alert: Alert, key: string, signal?: AbortSignal): Promise<Delivery>;
   /** Look up this exact alert. Absence must mean the previous request cannot still deliver it. */
-  lookup(key: string): Promise<Lookup>;
+  lookup(key: string, signal?: AbortSignal): Promise<Lookup>;
 }

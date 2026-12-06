@@ -13,9 +13,13 @@ export function writeChanges(conn: db.Db, changes: readonly Change[], at: number
         db.acquireLease(conn, change.slot_id, row.id, change.at);
         break;
       }
-      case "run_state":
+      case "run_state": {
         db.transitionRun(conn, change.run_id, change.to, change.at, change.cause, change.patch);
+        if (!db.isOpenRunState(change.to) && (change.cause === "OwnerDecision" || change.cause === "RunReported")) {
+          db.settleClosedStart(conn, db.getRun(conn, change.run_id)!, at);
+        }
         break;
+      }
       case "run_set":
         db.updateRun(conn, change.run_id, change.patch, at);
         break;

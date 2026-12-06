@@ -338,6 +338,7 @@ export interface RunObservedFact {
   readonly runId: number;
   readonly status: ObservedRunStatus;
   readonly observationId?: string;
+  readonly externalRef?: string;
 }
 
 export interface CancelConfirmedFact {

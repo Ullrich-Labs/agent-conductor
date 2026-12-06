@@ -526,6 +526,19 @@ function handle(d: Draft, fact: Fact): Outcome {
       }
       return null;
     }
+    case "OutboxLookupExhausted": {
+      if (d.card === null) return "no_card";
+      if (fact.card_id !== d.card.id) return "wrong_card";
+      if (!isId(fact.outbox_id) || !["comment", "label", "nudge", "cancel"].includes(fact.kind)) return "invalid";
+      if (fact.kind === "cancel") {
+        const run = openRunOf(d.runs);
+        if (run === undefined || run.cancel_requested_at === null) return "no_cancel_requested";
+        d.openNeed("cancel_unclear", `${run.kind}: cancel not confirmed`, runScope(run));
+      } else {
+        d.openNeed("delivery_unclear", `Could not confirm delivery of ${fact.kind} (outbox item ${fact.outbox_id})`);
+      }
+      return null;
+    }
     case "OwnerDecision":
       return decision(d, fact);
     case "BatchCommand":
@@ -582,7 +595,7 @@ function runFact(d: Draft, fact: RunFact): Outcome {
     case "StartConfirmed":
       if (!isText(fact.external_ref)) return "invalid";
       if (run.state === "reserved") return "not_sent";
-      if (run.state === "running") return "duplicate";
+      if (run.state === "running") return rememberHandle(d, run, fact.external_ref);
       d.confirmRunning(run, fact.external_ref);
       return null;
     case "StartRefused":
@@ -600,7 +613,7 @@ function runFact(d: Draft, fact: RunFact): Outcome {
     case "LookupFound":
       if (!isText(fact.external_ref) || !OBSERVED.includes(fact.status)) return "invalid";
       if (run.state === "reserved") return "not_sent";
-      if (run.state === "running") return "duplicate";
+      if (run.state === "running") return rememberHandle(d, run, fact.external_ref);
       if (fact.status === "errored") d.failRun(run, "errored", true, { external_ref: fact.external_ref });
       else if (fact.status === "gone") d.goneRun(run, { external_ref: fact.external_ref });
       else d.confirmRunning(run, fact.external_ref);
@@ -618,15 +631,17 @@ function runFact(d: Draft, fact: RunFact): Outcome {
         return "duplicate";
       }
       if (run.state === "reserved") return "not_sent";
-      const obs = { last_observation_id: fact.observation_id };
+      const external_ref = run.external_ref ?? (isText(fact.external_ref) ? fact.external_ref : null);
+      const obs = { last_observation_id: fact.observation_id, external_ref };
       if (fact.status === "errored") d.failRun(run, "errored", true, obs);
       else if (fact.status === "gone") d.goneRun(run, obs);
       else if (run.state !== "running" && (fact.status === "active" || run.cancel_requested_at !== null)) {
-        d.confirmRunning(run, run.external_ref, obs);
+        d.confirmRunning(run, external_ref, obs);
       } else if (fact.status === "active" || run.cancel_requested_at !== null) d.runSet(run, obs);
       else if (run.nudges < policy.max_nudges) {
         // An idle agent of a run still starting or unclear is running too, and gets the same reminder.
-        if (run.state !== "running") d.confirmRunning(run, run.external_ref, obs);
+        if (run.state !== "running") d.confirmRunning(run, external_ref, obs);
+        else d.runSet(run, { external_ref });
         // Idle without a report: one reminder per idle observation, up to max_nudges.
         d.changes.push({ type: "run_nudge", run_id: run.id, observation_id: fact.observation_id });
         run.nudges += 1;
@@ -673,6 +688,13 @@ function runFact(d: Draft, fact: RunFact): Outcome {
   }
 }
 
+/** An observation may have advanced the run before the start reply supplied its handle. */
+function rememberHandle(d: Draft, run: DraftRun, external_ref: string): Outcome {
+  if (run.external_ref != null) return "duplicate";
+  d.runSet(run, { external_ref });
+  return null;
+}
+
 function validWork(r: unknown): r is WorkResult {
   const x = r as WorkResult;
   return typeof r === "object" && r !== null && isId(x.pr_number) && isSha(x.head_sha) && typeof x.summary === "string";
@@ -711,6 +733,7 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
   if (isClosed(run.state)) return "late";
   if (run.state === "reserved") return "not_sent";
   const result = fact.result;
+  const handle = run.external_ref == null && isText(fact.external_ref) ? { external_ref: fact.external_ref } : {};
   // A succeeded run whose report does not move the card gets an error class (NOT_COUNTED in want.ts): it is a try
   // of the current step, not its end, so it does not reset the count of tries (E14).
   if (run.kind === "work") {
@@ -718,10 +741,10 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
     const moves = d.stage === "working";
     if (moves && d.prTaken()) {
       // Another card already has this pull request: the database holds one card per number. The owner decides.
-      d.failRun(run, "pr_conflict", true, { result, head_sha: result.head_sha });
+      d.failRun(run, "pr_conflict", true, { ...handle, result, head_sha: result.head_sha });
       return null;
     }
-    d.runState(run, "succeeded", { result, head_sha: result.head_sha, ...(moves ? {} : { error_class: "stage_moved" }) });
+    d.runState(run, "succeeded", { ...handle, result, head_sha: result.head_sha, ...(moves ? {} : { error_class: "stage_moved" }) });
     if (moves) {
       d.setPr(result.pr_number, result.head_sha);
       d.stage = "review";
@@ -731,7 +754,7 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
     // A verdict counts only for the card's current head (E17).
     const counts = d.stage === "review" && result.reviewed_sha === card.head_sha;
     const notCounted = d.stage === "review" ? "stale_commit" : "stage_moved";
-    d.runState(run, "succeeded", { result, head_sha: result.reviewed_sha, ...(counts ? {} : { error_class: notCounted }) });
+    d.runState(run, "succeeded", { ...handle, result, head_sha: result.reviewed_sha, ...(counts ? {} : { error_class: notCounted }) });
     if (counts) {
       for (const f of result.findings) {
         d.changes.push({ type: "finding_add", run_id: run.id, severity: f.severity, title: f.title, location: f.location ?? null, at: d.now });
@@ -747,7 +770,7 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
     if (!validFix(result)) return "invalid";
     const inFix = d.stage === "fix";
     const moves = inFix && result.head_sha !== run.base_sha;
-    d.runState(run, "succeeded", { result, head_sha: result.head_sha, ...(moves ? {} : { error_class: inFix ? "same_head" : "stage_moved" }) });
+    d.runState(run, "succeeded", { ...handle, result, head_sha: result.head_sha, ...(moves ? {} : { error_class: inFix ? "same_head" : "stage_moved" }) });
     if (inFix) {
       const addressed = new Set(result.addressed);
       for (const f of d.findings) {

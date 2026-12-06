@@ -70,7 +70,8 @@ export type NeedKind =
   | "batch_stuck"
   | "awaiting_pr"
   | "task_closed"
-  | "task_issue_access";
+  | "task_issue_access"
+  | "delivery_unclear";
 
 // The card view ------------------------------------------------------------------------------------------------
 
@@ -253,8 +254,14 @@ export interface LookupNotFound {
   /** A definitive refusal arrived after the start deadline. Preserve its retry classification. */
   refusal?: StartRefused["error_class"];
 }
-export interface RunReported { type: "RunReported"; card_id: Id; launch_key: string; result: unknown }
-export interface RunObserved { type: "RunObserved"; run_id: Id; observation_id: string; status: ObservedStatus }
+export interface RunReported { type: "RunReported"; card_id: Id; launch_key: string; result: unknown; external_ref?: string }
+export interface RunObserved { type: "RunObserved"; run_id: Id; observation_id: string; status: ObservedStatus; external_ref?: string }
+export interface OutboxLookupExhausted {
+  type: "OutboxLookupExhausted";
+  card_id: Id;
+  outbox_id: Id;
+  kind: "comment" | "label" | "nudge" | "cancel";
+}
 export interface CancelConfirmed { type: "CancelConfirmed"; run_id: Id }
 export interface DeadlinePassed { type: "DeadlinePassed"; run_id: Id; deadline_at: Ms }
 export interface PullRequestObserved {
@@ -331,6 +338,7 @@ export type Fact =
   | RunReported
   | RunObserved
   | CancelConfirmed
+  | OutboxLookupExhausted
   | DeadlinePassed
   | PullRequestObserved
   | TaskChanged

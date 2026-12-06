@@ -29,6 +29,8 @@ export interface TaskSyncOptions {
   at: number;
   /** Start discovery without a watermark when doing a full reconciliation. */
   full?: boolean;
+  /** Check write ownership inside the transaction, after the provider read. */
+  beforeWrite?: () => void;
   /** The engine can apply each fact with its audit row in the same transaction. */
   applyFact?: (fact: TaskFact, eventId: number) => undefined;
 }
@@ -44,8 +46,8 @@ export class StaleTaskSyncError extends Error {
 export async function syncProjectTasks(
   db: Db,
   projectId: number,
-  source: TaskSource,
-  { at, full, applyFact }: TaskSyncOptions,
+  source: Pick<TaskSource, "readChanges">,
+  { at, full, beforeWrite, applyFact }: TaskSyncOptions,
 ): Promise<RecordedTaskFact[]> {
   const project = getProject(db, projectId);
   if (project === undefined) throw new Error("Task sync project does not exist");
@@ -65,6 +67,7 @@ export async function syncProjectTasks(
   });
 
   return transaction(db, () => {
+    beforeWrite?.();
     const current = getProject(db, projectId);
     if (!current?.enabled || current.repo !== project.repo || current.task_sync_revision !== project.task_sync_revision) {
       throw new StaleTaskSyncError();

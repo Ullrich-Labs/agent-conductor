@@ -17,7 +17,7 @@ function refuses(db: Db, sql: string, error: RegExp): void {
   assert.throws(() => db.exec(sql), error, sql);
 }
 
-/** rawFixture plus a second row in every table, so each table has rows with id 1 and 2. */
+/** rawFixture plus rows 1 and 2 in each table that can hold multiple rows. */
 function twoRowsEach(db: Db = rawFixture()): Db {
   db.exec(`
     INSERT INTO user (id, name, created_at) VALUES (2, 'second', 0);
@@ -73,10 +73,16 @@ test("INSERT OR REPLACE, REPLACE, UPDATE OR REPLACE and DELETE change no row of 
   for (const table of tables(db)) {
     const before = snapshot(db, table);
     refuses(db, `INSERT OR REPLACE INTO ${table} SELECT * FROM ${table} WHERE id = 1`, GUARD);
-    refuses(db, `REPLACE INTO ${table} SELECT * FROM ${table} WHERE id = 2`, GUARD);
-    // Log tables and released leases refuse any update first; every other table meets the delete guard.
-    refuses(db, `UPDATE OR REPLACE ${table} SET id = 1 WHERE id = 2`, /never deleted or replaced|append-only|released, once/);
-    refuses(db, `DELETE FROM ${table} WHERE id = 2`, GUARD);
+    const id = table === "engine_loop_owner" ? 1 : 2;
+    refuses(db, `REPLACE INTO ${table} SELECT * FROM ${table} WHERE id = ${id}`, GUARD);
+    if (id === 1) {
+      refuses(db, "UPDATE OR REPLACE engine_loop_owner SET id = 2 WHERE id = 1", /id = 1/);
+      refuses(db, "INSERT INTO engine_loop_owner (id, expires_at) VALUES (2, 0)", /id = 1/);
+    } else {
+      // Log tables and released leases refuse any update first; every other table meets the delete guard.
+      refuses(db, `UPDATE OR REPLACE ${table} SET id = 1 WHERE id = 2`, /never deleted or replaced|append-only|released, once/);
+    }
+    refuses(db, `DELETE FROM ${table} WHERE id = ${id}`, GUARD);
     assert.equal(snapshot(db, table), before, table);
   }
 });
