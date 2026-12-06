@@ -1,0 +1,6 @@
+{
+  "name": "agent-conductor",
+  "tagline": "A control room for coding agents on your own servers",
+  "org": "Ullrich-Labs",
+  "aliases": ["agent conductor", "agent_conductor", "conductor"]
+}

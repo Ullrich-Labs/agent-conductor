@@ -1,0 +1,573 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-conductor — UI draft</title>
+<!-- Rendered by scripts/dev/brand.mjs from the .tmpl file beside it. Edit the .tmpl file, not the rendered one. -->
+
+<style>
+  .ac, .ac * { box-sizing: border-box; }
+  .ac {
+    --dim: var(--muted-foreground, #8b95a3);
+    --line: var(--border, #262d38);
+    --ok: var(--success, #2fb463);
+    --warn: var(--warning, #e2a323);
+    --bad: var(--destructive, #e5534b);
+    --accent-c: var(--primary, #4c8dff);
+    --bar: var(--chart-1, #338ced);
+    --r: var(--radius, 10px);
+    font: 13px/1.45 var(--font-sans, Inter, system-ui, -apple-system, "Segoe UI", sans-serif);
+    color: var(--foreground, #e6e9ee);
+    font-variant-numeric: tabular-nums;
+  }
+  .ac button { font: inherit; color: inherit; cursor: pointer; }
+  .ac h2, .ac h3, .ac p { margin: 0; }
+
+  /* ---------- top bar ---------- */
+  .top { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 4px 0 12px; border-bottom: 1px solid var(--line); }
+  .brand { font-weight: 650; font-size: 15px; letter-spacing: -.01em; display: flex; align-items: center; gap: 8px; }
+  .brand i { width: 18px; height: 18px; border-radius: 6px; background: var(--accent-c); display: inline-block; }
+  .tag { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; }
+  .nav { display: flex; gap: 2px; background: var(--muted, #1b2129); padding: 3px; border-radius: 9px; }
+  .nav button { border: 0; background: transparent; padding: 5px 14px; border-radius: 7px; color: var(--dim); font-weight: 550; }
+  .nav button[aria-current="page"] { background: var(--card, #151a21); color: var(--foreground, #e6e9ee); box-shadow: 0 0 0 1px var(--line); }
+  .nav .count { margin-left: 6px; background: var(--bad); color: #fff; border-radius: 999px; font-size: 10.5px; padding: 0 6px; font-weight: 650; }
+  .batch { flex: 1; min-width: 220px; display: flex; align-items: center; gap: 10px; color: var(--dim); }
+  .batch b { color: var(--foreground, #e6e9ee); font-weight: 600; }
+  .meter { flex: 0 1 140px; height: 6px; border-radius: 3px; background: var(--muted, #1b2129); overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--bar); border-radius: 3px; }
+  .live { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); display: inline-block; flex: none; }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); } .dot.run { background: var(--bar); }
+
+  .screen { display: none; padding-top: 14px; }
+  .ac[data-screen="now"] #now, .ac[data-screen="insights"] #insights, .ac[data-screen="settings"] #settings { display: block; }
+
+  /* ---------- shared ---------- */
+  .panel { background: var(--card, #151a21); border: 1px solid var(--line); border-radius: var(--r); }
+  .ph { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 10px 12px 6px; }
+  .ph h3 { font-size: 12px; font-weight: 650; letter-spacing: .02em; }
+  .ph span { color: var(--dim); font-size: 11.5px; }
+  .btn { border: 1px solid var(--line); background: var(--card, #151a21); border-radius: 7px; padding: 5px 11px; font-weight: 550; white-space: nowrap; }
+  .btn.pri { background: var(--accent-c); border-color: var(--accent-c); color: var(--primary-foreground, #fff); }
+  .btn.sm { padding: 3px 9px; font-size: 12px; }
+  .ac .link { background: none; border: 0; padding: 0; color: var(--accent-c); font-weight: 550; }
+  .dim { color: var(--dim); }
+  .mono { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }
+
+  /* ---------- needs you ---------- */
+  .needs { display: grid; gap: 8px; margin-bottom: 12px; }
+  .need { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 9px 12px; border-radius: var(--r); border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line)); background: color-mix(in srgb, var(--bad) 9%, transparent); }
+  .need.soft { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); background: color-mix(in srgb, var(--warn) 9%, transparent); }
+  .need .what { flex: 1; min-width: 240px; }
+  .need .what b { font-weight: 650; }
+  .need .kind { font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--bad); }
+  .need.soft .kind { color: var(--warn); }
+  .need .acts { display: flex; gap: 6px; flex-wrap: wrap; }
+
+  /* ---------- now layout ---------- */
+  .grid { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+  .board { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+  .lane { background: var(--muted, #1b2129); border-radius: var(--r); padding: 8px; display: flex; flex-direction: column; min-width: 0; }
+  .lh { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; padding: 0 2px 2px; }
+  .lh h3 { font-size: 12px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lh b { color: var(--dim); font-weight: 600; font-size: 12px; }
+  .lsub { color: var(--dim); font-size: 11px; padding: 0 2px 7px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lane-body { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+  .card { text-align: left; display: block; width: 100%; background: var(--card, #151a21); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px 8px; }
+  .card:hover { border-color: var(--accent-c); }
+  .card.warn { border-color: color-mix(in srgb, var(--warn) 60%, var(--line)); }
+  .card.bad { border-color: var(--bad); box-shadow: inset 3px 0 0 var(--bad); }
+  .card .t { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .card .tk { color: var(--dim); font-size: 11.5px; margin-right: 6px; }
+  .card .ti { font-weight: 600; }
+  .card .m { display: flex; align-items: center; gap: 5px; color: var(--dim); font-size: 11.5px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .s { font-size: 11.5px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card.warn .s { color: var(--warn); } .card.bad .s { color: var(--bad); font-weight: 600; }
+  .prog { position: relative; height: 4px; border-radius: 2px; background: var(--muted, #1b2129); margin-top: 6px; }
+  .prog i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; background: var(--bar); }
+  .card.warn .prog i { background: var(--warn); }
+  .prog u { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--dim); border-radius: 1px; }
+  .slim { padding: 5px 9px 6px; }
+  .more { color: var(--dim); font-size: 11.5px; padding: 4px 2px 0; display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+
+  .rail { display: grid; gap: 12px; align-content: start; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+  .sug { padding: 0 12px 12px; display: grid; gap: 7px; }
+  .sug .head { font-size: 14px; font-weight: 650; }
+  .facts { display: grid; gap: 5px; }
+  .facts div { display: grid; grid-template-columns: 76px 1fr; gap: 8px; }
+  .facts dt, .facts .k { color: var(--dim); }
+  .srv { padding: 8px 12px; border-top: 1px solid var(--line); display: grid; gap: 4px; }
+  .srv .r1 { display: flex; align-items: center; gap: 8px; }
+  .srv .name { font-weight: 650; }
+  .roles { color: var(--dim); font-size: 11px; }
+  .slots { margin-left: auto; display: flex; gap: 10px; color: var(--dim); font-size: 11px; align-items: center; }
+  .pip { display: inline-flex; gap: 3px; vertical-align: middle; margin-left: 3px; }
+  .pip i { width: 9px; height: 9px; border-radius: 3px; border: 1.5px solid var(--dim); display: inline-block; }
+  .pip i.on { background: var(--bar); border-color: var(--bar); }
+  .gauges { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .g { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 6px; font-size: 11px; color: var(--dim); }
+  .g .tr { height: 4px; border-radius: 2px; background: var(--muted, #1b2129); overflow: hidden; }
+  .g .tr i { display: block; height: 100%; background: var(--dim); border-radius: 2px; }
+  .g.hot { color: var(--warn); } .g.hot .tr i { background: var(--warn); }
+  .srv .doing { font-size: 11.5px; color: var(--dim); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .ticker { margin-top: 12px; display: flex; gap: 14px; align-items: center; color: var(--dim); font-size: 12px; padding: 8px 12px; flex-wrap: wrap; }
+  .ticker span b { color: var(--foreground, #e6e9ee); font-weight: 550; }
+  .ticker .link { margin-left: auto; }
+
+  @media (min-width: 1000px) {
+    .grid { grid-template-columns: minmax(0, 1fr) 340px; }
+    .rail { grid-template-columns: minmax(0, 1fr); }
+    .card { padding: 9px 11px 10px; }
+    .slim { padding: 6px 11px 7px; }
+    .lane { padding: 10px; }
+  }
+  @media (max-width: 760px) {
+    .card .tk { display: none; }
+    .lane { padding: 6px; }
+    .card { padding: 6px 7px 7px; }
+  }
+
+  /* ---------- drawer ---------- */
+  .drawer { display: none; margin-top: 12px; padding: 14px 16px 16px; }
+  .ac[data-drawer="open"] .drawer { display: block; }
+  .drawer .dh { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+  .drawer h2 { font-size: 16px; font-weight: 650; }
+  .dgrid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); margin-top: 12px; }
+  .say { padding: 10px 12px; border-radius: 8px; background: var(--muted, #1b2129); }
+  .say h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin-bottom: 4px; }
+  .rows { display: grid; gap: 7px; }
+  .row { display: grid; grid-template-columns: 118px 1fr 132px; gap: 10px; align-items: center; font-size: 12px; }
+  .row .v { white-space: nowrap; }
+  .row .trk { position: relative; height: 10px; border-radius: 4px; background: var(--muted, #1b2129); }
+  .row .trk i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: var(--bar); }
+  .row .trk i.wait { background: repeating-linear-gradient(135deg, var(--dim) 0 3px, transparent 3px 6px); opacity: .7; }
+  .row .trk u { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--foreground, #e6e9ee); border-radius: 1px; }
+  .row .v { text-align: right; color: var(--dim); }
+  .legend { display: flex; gap: 14px; color: var(--dim); font-size: 11.5px; margin-top: 8px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 14px; height: 8px; border-radius: 3px; background: var(--bar); margin-right: 5px; vertical-align: middle; }
+  .legend i.wait { background: repeating-linear-gradient(135deg, var(--dim) 0 3px, transparent 3px 6px); }
+  .legend i.tick { width: 2px; height: 12px; background: var(--foreground, #e6e9ee); }
+
+  /* ---------- insights ---------- */
+  .filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 4px 11px; background: var(--card, #151a21); color: var(--dim); }
+  .chip.on { color: var(--foreground, #e6e9ee); border-color: var(--accent-c); }
+  .kpis { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin-bottom: 12px; }
+  .kpi { padding: 12px 14px; }
+  .kpi .l { color: var(--dim); font-size: 11.5px; }
+  .kpi .n { font-size: 26px; font-weight: 650; letter-spacing: -.02em; line-height: 1.2; margin-top: 2px; }
+  .kpi .n small { font-size: 13px; font-weight: 500; color: var(--dim); letter-spacing: 0; }
+  .kpi .d { font-size: 11.5px; color: var(--dim); margin-top: 2px; }
+  .kpi.flag { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
+  .kpi.flag .d { color: var(--warn); }
+  .two { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); margin-bottom: 12px; }
+  .pb { padding: 4px 14px 14px; }
+  .tip { margin-top: 10px; padding: 9px 11px; border-radius: 8px; background: color-mix(in srgb, var(--accent-c) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent-c) 35%, var(--line)); display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .tip p { flex: 1; min-width: 220px; }
+  table.t { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.t th { text-align: left; color: var(--dim); font-weight: 550; font-size: 11.5px; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  table.t td { padding: 7px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  table.t tr:last-child td { border-bottom: 0; }
+  table.t td.num, table.t th.num { text-align: right; }
+  table.t tr.few td { color: var(--dim); }
+  .cellbar { display: inline-block; width: 64px; height: 6px; border-radius: 3px; background: var(--muted, #1b2129); vertical-align: middle; margin-right: 7px; overflow: hidden; }
+  .cellbar i { display: block; height: 100%; background: var(--bar); border-radius: 3px; }
+  .best { font-size: 10.5px; font-weight: 650; color: var(--ok); border: 1px solid color-mix(in srgb, var(--ok) 50%, var(--line)); border-radius: 999px; padding: 0 6px; margin-left: 6px; }
+  .scroll-x { overflow-x: auto; }
+
+  /* ---------- settings ---------- */
+  .set { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+  .snav { display: flex; gap: 4px; flex-wrap: wrap; align-content: start; }
+  .snav button { border: 0; background: transparent; text-align: left; padding: 6px 10px; border-radius: 7px; color: var(--dim); font-weight: 550; }
+  .snav button.on { background: var(--muted, #1b2129); color: var(--foreground, #e6e9ee); }
+  @media (min-width: 1000px) { .set { grid-template-columns: 200px minmax(0, 1fr); } .snav { flex-direction: column; flex-wrap: nowrap; } }
+  .conn { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 11px 14px; border-top: 1px solid var(--line); }
+  .conn .n { font-weight: 650; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .conn .st { font-size: 11.5px; font-weight: 600; }
+  .st.ok { color: var(--ok); } .st.off { color: var(--dim); } .st.warn { color: var(--warn); }
+  .conn .d { color: var(--dim); font-size: 12px; margin-top: 2px; }
+  .conn .acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .secret { letter-spacing: .12em; }
+  .check { display: grid; gap: 6px; padding: 4px 14px 14px; }
+  .check div { display: flex; gap: 8px; align-items: center; }
+  .tick { width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--dim); display: inline-grid; place-items: center; font-size: 10px; flex: none; }
+  .tick.done { background: var(--ok); border-color: var(--ok); color: #fff; }
+  .note { color: var(--dim); font-size: 11.5px; margin-top: 14px; }
+</style>
+
+<style>
+  :root {
+    color-scheme: dark;
+    --background: #0d1117; --foreground: #e6e9ee; --card: #151a22; --muted: #1b222c;
+    --muted-foreground: #8b95a3; --border: #27303b; --primary: #4c8dff; --primary-foreground: #ffffff;
+    --success: #2fb463; --warning: #e2a323; --destructive: #e5534b; --info: #4c8dff;
+    --chart-1: #338ced; --chart-2: #e76624; --chart-3: #00a888; --radius: 10px;
+    --font-sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      color-scheme: light;
+      --background: #f4f5f7; --foreground: #161a20; --card: #ffffff; --muted: #eceef2;
+      --muted-foreground: #5d6673; --border: #dde1e7; --primary: #2563eb; --primary-foreground: #ffffff;
+      --success: #168a45; --warning: #b97a00; --destructive: #cf3b34; --info: #2563eb;
+      --chart-1: #257de0; --chart-2: #f47230; --chart-3: #00b894;
+    }
+  }
+  html, body { margin: 0; background: var(--background); color: var(--foreground); }
+  body { padding: 14px 22px 20px; }
+</style>
+<style>
+  .note { display: none; }
+  @media (min-width: 1000px) {
+    .ac[data-screen="now"] { display: flex; flex-direction: column; height: calc(100vh - 34px); }
+    .ac[data-screen="now"] #now { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+    .ac[data-screen="now"] .grid { flex: 1; min-height: 0; }
+    .ac[data-screen="now"] .grid > div:first-child { min-height: 0; display: flex; flex-direction: column; }
+    .ac[data-screen="now"] .board { flex: 1; min-height: 0; }
+    .lane-body { overflow: auto; flex: 1; }
+    .rail { overflow: auto; min-height: 0; }
+    .ac[data-drawer="open"] .drawer {
+      position: fixed; top: 0; right: 0; bottom: 0; width: min(620px, 92vw); margin: 0;
+      border-radius: 0; overflow: auto; box-shadow: -24px 0 70px rgba(0, 0, 0, .45); z-index: 10;
+    }
+    .ac[data-drawer="open"] .drawer .dgrid { grid-template-columns: 1fr; }
+  }
+</style>
+<style>.nobrand .brand-name { display: none; }</style>
+</head>
+<body>
+<div class="ac" data-screen="now" data-drawer="closed">
+
+  <header class="top">
+    <div class="brand"><i></i><span class="brand-name">agent-conductor</span> <span class="tag">draft · sample data</span></div>
+    <nav class="nav" aria-label="Screens">
+      <button data-go="now" aria-current="page">Now<span class="count">2</span></button>
+      <button data-go="insights">Insights</button>
+      <button data-go="settings">Settings</button>
+    </nav>
+    <div class="batch">
+      <span><b>Batch 7</b> · 3 of 9 merged</span>
+      <span class="meter" title="3 of 9 cards merged"><i style="width:33%"></i></span>
+      <span>likely done <b>15:40</b> · 80% sure by 16:25</span>
+    </div>
+    <div class="live"><span class="dot ok"></span>Live · all 4 servers reachable</div>
+  </header>
+
+  <!-- ====================== NOW ====================== -->
+  <section class="screen" id="now">
+
+    <div class="needs" aria-label="Needs you">
+      <div class="need">
+        <div class="what"><div class="kind">Needs you · 6 min</div><b>#427 Checkout rounding</b> failed the gate twice on the same 2 tests, so a flaky test is unlikely.</div>
+        <div class="acts"><button class="btn pri">Send back to the worker</button><button class="btn">See failing tests</button><button class="btn">Run gate again</button></div>
+      </div>
+      <div class="need soft">
+        <div class="what"><div class="kind">Housekeeping</div><b>linux-2</b> disk is 86% full. 31 GB can be freed: 14 worktrees of merged cards, 9 stopped containers, old build cache.</div>
+        <div class="acts"><button class="btn">Review cleanup</button><button class="btn">Later</button></div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div>
+        <div class="board">
+          <div class="lane">
+            <div class="lh"><h3>Up next</h3><b>6</b></div>
+            <div class="lsub">ready, not started yet</div>
+            <div class="lane-body">
+              <button class="card slim"><div class="t"><span class="tk">#433</span><span class="ti">VAT number on invoice PDF</span></div><div class="m">S · low risk · first</div></button>
+              <button class="card slim"><div class="t"><span class="tk">#434</span><span class="ti">Staffing table to Excel</span></div><div class="m">S · low risk</div></button>
+              <button class="card slim"><div class="t"><span class="tk">#436</span><span class="ti">Timezone in weekly report</span></div><div class="m">S · low risk</div></button>
+              <button class="card slim"><div class="t"><span class="tk">#429</span><span class="ti">Price rules migration</span></div><div class="m">L · high risk</div></button>
+              <button class="card slim"><div class="t"><span class="tk">#437</span><span class="ti">Search result paging</span></div><div class="m">M · low risk</div></button>
+            </div>
+            <div class="more"><span>+1 ready · 11 in backlog</span><button class="link">Plan</button></div>
+          </div>
+
+          <div class="lane">
+            <div class="lh"><h3>Working</h3><b>2</b></div>
+            <div class="lsub">agents writing code</div>
+            <div class="lane-body">
+              <div class="card"><div class="t"><span class="tk">#431</span><span class="ti">Export invoices as CSV</span></div><div class="m"><span class="dot run"></span>linux-2 · Model A high</div><div class="prog" title="18 of a typical 25 minutes"><i style="width:55%"></i><u style="left:76%"></u></div><div class="s dim">18 min · typical 25</div></div>
+              <button class="card warn" data-open><div class="t"><span class="tk">#432</span><span class="ti">Customer search by phone</span></div><div class="m"><span class="dot warn"></span>mac-1 · Model B medium</div><div class="prog" title="41 of a typical 25 minutes"><i style="width:100%"></i><u style="left:61%"></u></div><div class="s">41 min · 16 over typical</div></button>
+            </div>
+          </div>
+
+          <div class="lane">
+            <div class="lh"><h3>Review &amp; fix</h3><b>2</b></div>
+            <div class="lsub">checked by a second agent</div>
+            <div class="lane-body">
+              <div class="card"><div class="t"><span class="tk">#430</span><span class="ti">Cart badge count</span></div><div class="m"><span class="dot run"></span>vm-1 · Model C medium</div><div class="prog" title="4 of a typical 6 minutes"><i style="width:50%"></i><u style="left:75%"></u></div><div class="s dim">Review 1 · 4 min</div></div>
+              <div class="card"><div class="t"><span class="tk">#428</span><span class="ti">Refund reason codes</span></div><div class="m"><span class="dot run"></span>linux-1 · Model A high</div><div class="prog" title="7 of a typical 9 minutes"><i style="width:58%"></i><u style="left:75%"></u></div><div class="s dim">Fix 2 of 5 · 2 major</div></div>
+            </div>
+          </div>
+
+          <div class="lane">
+            <div class="lh"><h3>Gate &amp; merge</h3><b>2</b></div>
+            <div class="lsub">full tests, then main</div>
+            <div class="lane-body">
+              <div class="card bad"><div class="t"><span class="tk">#427</span><span class="ti">Checkout rounding</span></div><div class="m"><span class="dot bad"></span>vm-1 · gate</div><div class="s">Gate failed twice · needs you</div></div>
+              <div class="card"><div class="t"><span class="tk">#426</span><span class="ti">Order history paging</span></div><div class="m"><span class="dot ok"></span>gate passed · 10 min</div><div class="s dim">Merging · 1st in line</div></div>
+            </div>
+          </div>
+
+          <div class="lane">
+            <div class="lh"><h3>Done today</h3><b>5</b></div>
+            <div class="lsub">median 19 min start to merge</div>
+            <div class="lane-body">
+              <button class="card slim"><div class="t"><span class="tk">#425</span><span class="ti">Dark mode toggle</span></div><div class="m"><span class="dot ok"></span>13:52 · 19 min · clean</div></button>
+              <button class="card slim"><div class="t"><span class="tk">#424</span><span class="ti">Invoice footer text</span></div><div class="m"><span class="dot ok"></span>13:31 · 12 min · clean</div></button>
+              <button class="card slim"><div class="t"><span class="tk">#423</span><span class="ti">Stock sync retry</span></div><div class="m"><span class="dot ok"></span>13:05 · 34 min · 1 fix</div></button>
+              <button class="card slim"><div class="t"><span class="tk">#419</span><span class="ti">Login rate limit</span></div><div class="m"><span class="dot ok"></span>deployed 03:12</div></button>
+            </div>
+            <div class="more"><span>+1 deployed</span><button class="link">History</button></div>
+          </div>
+        </div>
+
+        <div class="panel drawer" id="drawer" aria-label="Card detail">
+          <div class="dh">
+            <div><h2>#432 Customer search by phone</h2><div class="dim">shop-web · PR #457 · batch 7 · started 13:27 on mac-1 with Model B medium</div></div>
+            <div class="acts" style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn sm">Open agent thread</button><button class="btn sm">Open PR</button><button class="btn sm" data-close>Close</button></div>
+          </div>
+          <div class="dgrid">
+            <div class="say"><h3>What is happening</h3><p>Still writing code after 41 min, 16 min longer than typical for this kind of card. The agent is active (last output 40 s ago), so nothing is stuck.</p></div>
+            <div class="say"><h3>What happens next</h3><p>Review (about 6 min), gate on vm-1 (about 11 min), merge. Likely merged by <b>15:05</b>. You get an alert at 58 min if it is still working.</p></div>
+            <div class="say"><h3>You can</h3><p style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><button class="btn sm">Nudge the agent</button><button class="btn sm">Move to another server</button><button class="btn sm">Stop and requeue</button></p></div>
+          </div>
+          <div class="dgrid">
+            <div>
+              <div class="ph" style="padding-left:0"><h3>Time so far</h3><span>against the typical time for similar cards</span></div>
+              <div class="rows">
+                <div class="row"><span>Waiting for a slot</span><span class="trk" title="2 min, typical 3"><i class="wait" style="width:4%"></i><u style="left:6%"></u></span><span class="v">2 min · typical 3</span></div>
+                <div class="row"><span>Working</span><span class="trk" title="41 min, typical 25"><i style="width:82%"></i><u style="left:50%"></u></span><span class="v">41 min · typical 25</span></div>
+                <div class="row dim"><span>Review</span><span class="trk"><u style="left:12%"></u></span><span class="v">typical 6</span></div>
+                <div class="row dim"><span>Gate</span><span class="trk"><u style="left:22%"></u></span><span class="v">typical 11</span></div>
+              </div>
+              <div class="legend"><span><i></i>active work</span><span><i class="wait"></i>waiting</span><span><i class="tick"></i>typical (median of 38 similar cards)</span></div>
+            </div>
+            <div>
+              <div class="ph" style="padding-left:0"><h3>What similar cards tell us</h3><span>backend · size M · last 30 days</span></div>
+              <div class="scroll-x"><table class="t">
+                <tr><th>Model</th><th class="num">Cards</th><th class="num">Median work</th><th class="num">Clean first review</th></tr>
+                <tr><td>Model A high</td><td class="num">21</td><td class="num">22 min</td><td class="num">81%</td></tr>
+                <tr><td>Model B medium</td><td class="num">17</td><td class="num">31 min</td><td class="num">76%</td></tr>
+              </table></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="rail">
+        <div class="panel">
+          <div class="ph"><h3>Next batch</h3><span>suggested</span></div>
+          <div class="sug">
+            <div class="head">Start 5 of the 6 ready cards now</div>
+            <div class="facts">
+              <div><span class="k">Capacity</span><span>5 of 8 worker slots are free</span></div>
+              <div><span class="k">Finish</span><span>likely 16:10 · 80% sure by 16:45</span></div>
+              <div><span class="k">Order</span><span>#433 first, two others build on it</span></div>
+              <div><span class="k">Risk</span><span>#429 is high risk: Model B review, alone on vm-1</span></div>
+              <div><span class="k">Held back</span><span>#438 touches the same files as #427</span></div>
+              <div><span class="k">Models</span><span>4 × Model A high, 1 × Model B medium (from 30-day results)</span></div>
+            </div>
+            <div style="display:flex;gap:6px;margin-top:4px"><button class="btn pri">Review and start</button><button class="btn">Adjust</button></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="ph"><h3>Servers</h3><span>3 of 8 worker slots busy</span></div>
+          <div class="srv">
+            <div class="r1"><span class="dot ok"></span><span class="name">linux-1</span><span class="roles">work · review</span><span class="slots"><span>W<span class="pip"><i class="on"></i><i></i></span></span><span>R<span class="pip"><i></i></span></span></span></div>
+            <div class="gauges"><div class="g"><span>CPU</span><span class="tr"><i style="width:34%"></i></span><span>34%</span></div><div class="g"><span>RAM</span><span class="tr"><i style="width:52%"></i></span><span>52%</span></div><div class="g"><span>Disk</span><span class="tr"><i style="width:61%"></i></span><span>61%</span></div></div>
+            <div class="doing"><span>#428 fix round</span><span>1 slot free</span></div>
+          </div>
+          <div class="srv">
+            <div class="r1"><span class="dot warn"></span><span class="name">linux-2</span><span class="roles">work</span><span class="slots"><span>W<span class="pip"><i class="on"></i><i></i></span></span></span></div>
+            <div class="gauges"><div class="g"><span>CPU</span><span class="tr"><i style="width:41%"></i></span><span>41%</span></div><div class="g"><span>RAM</span><span class="tr"><i style="width:47%"></i></span><span>47%</span></div><div class="g hot"><span>Disk</span><span class="tr"><i style="width:86%"></i></span><span>86%</span></div></div>
+            <div class="doing"><span>#431 working</span><button class="link">Free 31 GB</button></div>
+          </div>
+          <div class="srv">
+            <div class="r1"><span class="dot ok"></span><span class="name">vm-1</span><span class="roles">work · review · gate</span><span class="slots"><span>W<span class="pip"><i></i><i></i></span></span><span>R<span class="pip"><i class="on"></i></span></span><span>G<span class="pip"><i></i></span></span></span></div>
+            <div class="gauges"><div class="g"><span>CPU</span><span class="tr"><i style="width:22%"></i></span><span>22%</span></div><div class="g"><span>RAM</span><span class="tr"><i style="width:38%"></i></span><span>38%</span></div><div class="g"><span>Disk</span><span class="tr"><i style="width:44%"></i></span><span>44%</span></div></div>
+            <div class="doing"><span>#430 review</span><span>gate free · 2 slots free</span></div>
+          </div>
+          <div class="srv">
+            <div class="r1"><span class="dot ok"></span><span class="name">mac-1</span><span class="roles">work · gate</span><span class="slots"><span>W<span class="pip"><i class="on"></i><i></i></span></span><span>G<span class="pip"><i></i></span></span></span></div>
+            <div class="gauges"><div class="g"><span>CPU</span><span class="tr"><i style="width:63%"></i></span><span>63%</span></div><div class="g"><span>RAM</span><span class="tr"><i style="width:71%"></i></span><span>71%</span></div><div class="g"><span>Disk</span><span class="tr"><i style="width:58%"></i></span><span>58%</span></div></div>
+            <div class="doing"><span>#432 working</span><span>1 slot free</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel ticker">
+      <span><b>14:06</b> #426 passed the gate on vm-1 in 10 min</span>
+      <span><b>14:02</b> #428 review found 2 major issues, fix round 2 started</span>
+      <span><b>13:52</b> #425 merged</span>
+      <button class="link">Activity log</button>
+    </div>
+  </section>
+
+  <!-- ====================== INSIGHTS ====================== -->
+  <section class="screen" id="insights">
+    <div class="filters">
+      <span class="chip on">Last 30 days</span><span class="chip">This week</span><span class="chip">All projects</span><span class="chip">All task types</span>
+      <span class="dim" style="margin-left:auto">Every figure shows its sample size. Rows with fewer than 10 cards are greyed out.</span>
+    </div>
+
+    <div class="kpis">
+      <div class="panel kpi"><div class="l">Cards merged</div><div class="n">97</div><div class="d">23 per week, up from 17</div></div>
+      <div class="panel kpi"><div class="l">Start to merge</div><div class="n">19 <small>min median</small></div><div class="d">80% of cards within 44 min</div></div>
+      <div class="panel kpi"><div class="l">Clean on first review</div><div class="n">78%</div><div class="d">0.4 fix rounds per card</div></div>
+      <div class="panel kpi"><div class="l">Your time per card</div><div class="n">1.8 <small>min</small></div><div class="d">11 interventions in 97 cards</div></div>
+      <div class="panel kpi"><div class="l">Batch forecast error</div><div class="n">9 <small>min median</small></div><div class="d">over the last 12 batches</div></div>
+      <div class="panel kpi flag"><div class="l">Started through this app</div><div class="n">22%</div><div class="d">78% of work is not measured</div></div>
+    </div>
+
+    <div class="two">
+      <div class="panel">
+        <div class="ph"><h3>Where a card spends its time</h3><span>share of start-to-merge · 97 cards</span></div>
+        <div class="pb">
+          <div class="rows">
+            <div class="row"><span>Working</span><span class="trk" title="Working: 44%"><i style="width:88%"></i></span><span class="v">44% · 8.4 min</span></div>
+            <div class="row"><span>Wait for reviewer</span><span class="trk" title="Waiting for a reviewer slot: 8%"><i class="wait" style="width:16%"></i></span><span class="v">8% · 1.5 min</span></div>
+            <div class="row"><span>Review</span><span class="trk" title="Review: 13%"><i style="width:26%"></i></span><span class="v">13% · 2.5 min</span></div>
+            <div class="row"><span>Fixing</span><span class="trk" title="Fixing: 11%"><i style="width:22%"></i></span><span class="v">11% · 2.1 min</span></div>
+            <div class="row"><span>Wait for gate</span><span class="trk" title="Waiting for the gate: 9%"><i class="wait" style="width:18%"></i></span><span class="v">9% · 1.7 min</span></div>
+            <div class="row"><span>Gate</span><span class="trk" title="Gate: 11%"><i style="width:22%"></i></span><span class="v">11% · 2.1 min</span></div>
+            <div class="row"><span>Wait to merge</span><span class="trk" title="Waiting in the merge queue: 2%"><i class="wait" style="width:4%"></i></span><span class="v">2% · 0.4 min</span></div>
+            <div class="row"><span>Waiting for you</span><span class="trk" title="Waiting for the owner: 2%"><i class="wait" style="width:4%"></i></span><span class="v">2% · 0.4 min</span></div>
+          </div>
+          <div class="legend"><span><i></i>active work</span><span><i class="wait"></i>waiting</span></div>
+          <div class="tip"><p><b>21% of the time is waiting,</b> most of it for the reviewer and the gate on vm-1. A second reviewer slot there would save about 2 min per card.</p><button class="btn sm">Add reviewer slot</button></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="ph"><h3>Model and thinking level</h3><span>implementation runs</span></div>
+        <div class="pb">
+          <div class="scroll-x"><table class="t">
+            <tr><th>Model · level</th><th class="num">Cards</th><th>Clean first review</th><th class="num">Median time</th><th class="num">Fix rounds</th><th class="num">Tokens / card</th></tr>
+            <tr><td>Model A · high <span class="best">best value</span></td><td class="num">41</td><td><span class="cellbar"><i style="width:83%"></i></span>83%</td><td class="num">16 min</td><td class="num">0.3</td><td class="num">1.9 M</td></tr>
+            <tr><td>Model B · medium</td><td class="num">38</td><td><span class="cellbar"><i style="width:76%"></i></span>76%</td><td class="num">24 min</td><td class="num">0.4</td><td class="num">2.6 M</td></tr>
+            <tr><td>Model C · medium</td><td class="num">12</td><td><span class="cellbar"><i style="width:67%"></i></span>67%</td><td class="num">21 min</td><td class="num">0.6</td><td class="num">1.4 M</td></tr>
+            <tr class="few"><td>Model D · medium</td><td class="num">6</td><td>too few cards</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+          </table></div>
+          <div class="tip"><p><b>Suggestion:</b> use Model A high for small, low-risk cards. Clean first reviews were 83% against 76% for Model B medium in this sample, and it was 8 min faster per card (41 against 38 cards).</p><button class="btn sm">Apply to routing</button><button class="btn sm">Test on 20 cards first</button></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="two">
+      <div class="panel">
+        <div class="ph"><h3>Servers</h3><span>last 30 days</span></div>
+        <div class="pb"><div class="scroll-x"><table class="t">
+          <tr><th>Server</th><th>Slots in use</th><th class="num">Wait for a slot</th><th class="num">Gate median</th><th class="num">Failed runs</th></tr>
+          <tr><td>vm-1 <span class="best" style="color:var(--warn);border-color:var(--warn)">bottleneck</span></td><td><span class="cellbar"><i style="width:71%"></i></span>71%</td><td class="num">4.1 min</td><td class="num">11 min</td><td class="num">1</td></tr>
+          <tr><td>linux-1</td><td><span class="cellbar"><i style="width:48%"></i></span>48%</td><td class="num">0.6 min</td><td class="num">19 min</td><td class="num">2</td></tr>
+          <tr><td>mac-1</td><td><span class="cellbar"><i style="width:39%"></i></span>39%</td><td class="num">0.2 min</td><td class="num">13 min</td><td class="num">0</td></tr>
+          <tr><td>linux-2</td><td><span class="cellbar"><i style="width:27%"></i></span>27%</td><td class="num">0 min</td><td class="num">no gates</td><td class="num">3</td></tr>
+        </table></div></div>
+      </div>
+      <div class="panel">
+        <div class="ph"><h3>This week's report</h3><span>written every Monday</span></div>
+        <div class="pb">
+          <div class="rows" style="gap:9px">
+            <p><b>1. Biggest waste:</b> 31 cards waited 4 min each for the gate on vm-1.</p>
+            <p><b>2. Most rework:</b> database migrations need 1.3 fix rounds on average. Route them to Model B high.</p>
+            <p><b>3. Your time:</b> 7 of 11 interventions were unclear agent launches. They now retry on their own.</p>
+          </div>
+          <div style="display:flex;gap:6px;margin-top:10px"><button class="btn sm">Open full report</button><button class="btn sm">Past batches</button></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ====================== SETTINGS ====================== -->
+  <section class="screen" id="settings">
+    <div class="set">
+      <div class="snav">
+        <button class="on">Connections</button><button>Projects</button><button>Servers</button><button>Routing and rules</button><button>Alerts</button><button>Access and tokens</button><button>Cleanup</button><button>Activity log</button>
+      </div>
+      <div style="display:grid;gap:12px">
+        <div class="panel">
+          <div class="ph"><h3>Setup checklist</h3><span>4 of 5 done</span></div>
+          <div class="check">
+            <div><span class="tick done">✓</span>GitHub connected and tested</div>
+            <div><span class="tick done">✓</span>Agent runtime connected: 4 servers found</div>
+            <div><span class="tick done">✓</span>Phone alerts tested</div>
+            <div><span class="tick done">✓</span>2 projects added</div>
+            <div><span class="tick"></span>Server inventory: allow the app to read disk and containers on mac-1 <button class="link" style="margin-left:6px">Show how</button></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="ph"><h3>Connections</h3><span>Keys are stored encrypted and never shown again</span></div>
+          <div class="conn">
+            <div><div class="n">GitHub <span class="st ok">● Connected</span></div><div class="d">Token <span class="mono secret">••••••••a1b2</span> · can read and write issues, read pull requests · tested 2 min ago</div></div>
+            <div class="acts"><button class="btn sm">Test</button><button class="btn sm">Replace token</button></div>
+          </div>
+          <div class="conn">
+            <div><div class="n">Agent runtime: T3 Code <span class="st ok">● Connected</span></div><div class="d">4 servers linked · sign-in renews in 23 days · all 8 required tools available</div></div>
+            <div class="acts"><button class="btn sm">Test</button><button class="btn sm">Sign in again</button></div>
+          </div>
+          <div class="conn">
+            <div><div class="n">Agent runtime: command line over SSH <span class="st off">○ Not set up</span></div><div class="d">Runs Claude Code or Codex directly on a server. For teams without T3 Code.</div></div>
+            <div class="acts"><button class="btn sm">Set up</button></div>
+          </div>
+          <div class="conn">
+            <div><div class="n">Phone alerts: ntfy <span class="st ok">● Connected</span></div><div class="d">Topic <span class="mono secret">••••••ops</span> · last alert delivered 14:06</div></div>
+            <div class="acts"><button class="btn sm">Send test alert</button><button class="btn sm">Edit</button></div>
+          </div>
+          <div class="conn">
+            <div><div class="n">Anthropic API <span class="st off">○ Optional</span></div><div class="d">Only used to sort gate failures into flaky, real or server problem. Monthly limit $20.</div></div>
+            <div class="acts"><button class="btn sm">Add key</button></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="ph"><h3>Cleanup</h3><span>Nothing is deleted without your approval</span></div>
+          <div class="pb"><div class="scroll-x"><table class="t">
+            <tr><th>Server</th><th class="num">Finished worktrees</th><th class="num">Merged branches</th><th class="num">Stopped containers</th><th class="num">Build cache</th><th class="num">Can free</th><th></th></tr>
+            <tr><td>linux-2</td><td class="num">14</td><td class="num">37</td><td class="num">9</td><td class="num">12 GB</td><td class="num"><b>31 GB</b></td><td class="num"><button class="btn sm">Review</button></td></tr>
+            <tr><td>linux-1</td><td class="num">6</td><td class="num">21</td><td class="num">2</td><td class="num">8 GB</td><td class="num"><b>14 GB</b></td><td class="num"><button class="btn sm">Review</button></td></tr>
+            <tr><td>vm-1</td><td class="num">3</td><td class="num">9</td><td class="num">0</td><td class="num">5 GB</td><td class="num"><b>7 GB</b></td><td class="num"><button class="btn sm">Review</button></td></tr>
+            <tr class="few"><td>mac-1</td><td colspan="5">Inventory not allowed yet</td><td class="num"><button class="btn sm">Show how</button></td></tr>
+          </table></div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <p class="note">Draft with invented sample data. Click card #432 to open the sample card detail. Raw logs, IDs and connection details live under Settings, not on the main screen.</p>
+</div>
+
+<script>
+  (function () {
+    var root = document.querySelector(".ac");
+    function go(screen) {
+      root.setAttribute("data-screen", screen);
+      root.querySelectorAll(".nav button").forEach(function (b) {
+        if (b.getAttribute("data-go") === screen) b.setAttribute("aria-current", "page");
+        else b.removeAttribute("aria-current");
+      });
+    }
+    root.querySelectorAll("[data-go]").forEach(function (b) {
+      b.addEventListener("click", function () { go(b.getAttribute("data-go")); });
+    });
+    root.querySelectorAll("[data-open]").forEach(function (b) {
+      b.addEventListener("click", function () { root.setAttribute("data-drawer", "open"); });
+    });
+    root.querySelectorAll("[data-close]").forEach(function (b) {
+      b.addEventListener("click", function () { root.setAttribute("data-drawer", "closed"); });
+    });
+    if (/[?&]nobrand=1/.test(location.search)) root.classList.add("nobrand");
+    var h = (location.hash || "").replace("#", "");
+    if (h === "insights" || h === "settings") go(h);
+    if (h === "card") root.setAttribute("data-drawer", "open");
+  })();
+</script>
+</body>
+</html>

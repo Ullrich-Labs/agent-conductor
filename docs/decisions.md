@@ -1,0 +1,14 @@
+# Decision register
+
+One row per durable decision. Newest at the bottom. Check that a number is free on the main branch when merging.
+
+| No. | Date | Decision | Why |
+|---|---|---|---|
+| D-001 | 2026-12-06 | Build a production version from a clean design. The private prototype is retired, not repaired. | Most of its extra code works around two early design choices. |
+| D-002 | 2026-12-06 | The product name is a working title and lives in one file, `config/brand.json`. | A rename must be one edit. |
+| D-003 | 2026-12-06 | Licence: Apache-2.0. | Free to use and change, with patent protection for users. |
+| D-004 | 2026-12-06 | The core merges through GitHub, only after the full test gate passed on that exact commit, one card at a time. | No merge on an agent's word; one agent run less per card. |
+| D-005 | 2026-12-06 | Slice 1 supports T3 Code only, behind the agent runtime interface. A second runtime follows in slice 3. | Fastest way to a working version. |
+| D-006 | 2026-12-06 | Tasks stay in GitHub Issues. No built-in task tracker and no third-party tracker. One link field per card points to other systems. | A tracker would be a second product to maintain and a second store to keep in sync. |
+| D-007 | 2026-12-06 | No permanent chat thread with a language model. Judgement is asked for on demand, in a fresh context. | The permanent thread only restated events, and its context kept growing. |
+| D-008 | 2026-12-06 | UI direction: three screens (Now, Insights, Settings) and one card drawer. | Least navigation in normal use; decisions first. |
