@@ -42,13 +42,15 @@
   the account's other sessions. Admin password resets, disabling an account and signing it out
   everywhere end all of its sessions and immediately close their streams. Re-enabling permits
   a fresh sign-in. Account changes and session revocations commit together with their audit record.
-- **Sign-in limits.** At most two scrypt jobs run at once. When both slots are busy, sign-in
-  returns the same short retry for every login without looking up the account. An admitted failure
-  responds with an empty 401 after a delay. Delays start at 125 ms and double up to four seconds
-  independently for each socket address and each login. A failure waits for the longer delay.
-  Known and unknown names use the same rules. Success skips the delay, so failures from other
-  clients behind the same TLS proxy cannot lock out a correct login. Forwarded headers are ignored.
-  Delay history resets every five minutes and on process restart.
+- **Sign-in limits.** At most two scrypt jobs run at once. Sign-ins wait for a hash slot in
+  arrival order, with space for 64 waiting requests and a 30-second wait per request. A full
+  queue or an expired wait returns the same short 429 retry before looking up the account or
+  checking the password. This is the only throttling exception for correct credentials.
+  A failed sign-in releases its slot before waiting to send an empty 401. Delays start at
+  125 ms and double up to four seconds independently for each socket address and each login.
+  A failure waits for the longer delay. Known and unknown names use the same rules. Success
+  skips the delay. Clients behind the same TLS proxy share its socket address. Forwarded
+  headers are ignored. Delay history resets every five minutes and on process restart.
 - **Keys.** Inject a versioned ring through `APP_SECRET_KEYS` (JSON from integer version to
   base64-encoded 32-byte key) and `APP_SECRET_KEY_VERSION` (current version). Keep it outside
   the repository and separate from database backups. AES-256-GCM uses a new 96-bit nonce per write
@@ -61,8 +63,8 @@
   Re-encryption and its audit rows commit together and preserve replacement metadata. Keep old
   master keys separately for backups that still require them. Account, role, settings, project,
   server and key mutations write audit rows in the same transaction. Session creation and explicit
-  revocation are also audited. Every setting audit records its name and a changed marker. Ordinary
-  strings, numbers and booleans also record their value. Objects and arrays contribute only their
-  top-level field names, omitting names that match credential markers. Secret-bearing settings
-  contribute only the name and marker. Audit rows are append-only. No release shipped the earlier
-  format, so a historical scrub is unnecessary. Expiry cleanup and key tests are transient operations.
+  revocation are also audited. Every setting audit records its name and a changed marker.
+  The audit value allowlist permits nonnegative safe integers for `policy.max_attempts` and
+  `policy.max_nudges`. All other settings and value shapes contribute only the name and marker.
+  Audit rows are append-only. No release shipped the earlier format, so a historical scrub is
+  unnecessary. Expiry cleanup and key tests are transient operations.

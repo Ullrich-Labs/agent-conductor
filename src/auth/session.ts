@@ -10,6 +10,8 @@ const FAILURE_WINDOW_MS = 5 * 60 * 1000;
 const FIRST_FAILURE_DELAY_MS = 125;
 const MAX_FAILURE_DELAY_MS = 4_000;
 const MAX_HASHES = 2;
+const MAX_QUEUED_HASHES = 64;
+const HASH_QUEUE_WAIT_MS = 30_000;
 
 export interface Identity {
   userId: number;
@@ -43,6 +45,7 @@ export function createSessions(db: Db, now: () => number, wait: (ms: number) => 
   const loginDelays = new Map<string, number>();
   let windowStarted = now();
   let activeHashes = 0;
+  const waitingHashes: (() => void)[] = [];
 
   function authenticate(token: string | undefined): Session | undefined {
     if (token === undefined || !/^[\w-]{43}$/.test(token)) return;
@@ -60,13 +63,34 @@ export function createSessions(db: Db, now: () => number, wait: (ms: number) => 
     for (const listener of listeners) if (listener.userId === userId) listener.check();
   }
 
-  async function usingHashSlot<T>(work: () => Promise<T>): Promise<T | undefined> {
-    if (activeHashes >= MAX_HASHES) return;
-    activeHashes++;
+  function waitForHashSlot(): Promise<boolean> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const index = waitingHashes.indexOf(admit);
+        if (index === -1) return;
+        waitingHashes.splice(index, 1);
+        resolve(false);
+      }, HASH_QUEUE_WAIT_MS);
+      function admit() {
+        clearTimeout(timer);
+        resolve(true);
+      }
+      waitingHashes.push(admit);
+    });
+  }
+
+  async function usingHashSlot<T>(work: () => Promise<T>, enqueue = false): Promise<T | undefined> {
+    if (activeHashes < MAX_HASHES) {
+      activeHashes++;
+    } else {
+      if (!enqueue || waitingHashes.length >= MAX_QUEUED_HASHES || !await waitForHashSlot()) return;
+    }
     try {
       return await work();
     } finally {
-      activeHashes--;
+      const next = waitingHashes.shift();
+      if (next) next(); // Transfer the reserved slot before new work can take it.
+      else activeHashes--;
     }
   }
 
@@ -94,7 +118,7 @@ export function createSessions(db: Db, now: () => number, wait: (ms: number) => 
       const stored = password !== undefined && candidate?.enabled === 1 ? candidate.password_hash : undefined;
       const verified = await verifyPassword(password ?? "", stored);
       return verified && candidate ? candidate : null;
-    });
+    }, true);
     if (account === undefined) return { status: 429, retry: 1 } as const;
     if (account === null) {
       await delayFailure(address, name);

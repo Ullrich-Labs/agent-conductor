@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHook } from "node:async_hooks";
+import { AsyncLocalStorage, createHook } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { createServer, request, type IncomingMessage } from "node:http";
@@ -669,36 +669,71 @@ test("known and unknown logins get the same failed response, delay and scrypt wo
   assert.equal(f.signInDelays.length, 33);
 });
 
-test("failure delay follows the login across addresses and leaves hash slots available", { timeout: 10_000 }, async (t) => {
+test("queued sign-ins hash in arrival order while failed replies wait", { timeout: 10_000 }, async (t) => {
   const f = await fixture(t);
   await bootstrapAdmin(f.db, "primary", f.expected);
   const gate = new EventEmitter();
-  const failuresWaiting = once(gate, "waiting");
   const releaseFailure = once(gate, "release");
   const delays: number[] = [];
-  const sessions = createSessions(f.db, () => 10_000, async (ms) => {
+  let clock = 10_000;
+  const sessions = createSessions(f.db, () => clock, async (ms) => {
     delays.push(ms);
-    if (delays.length === 2) gate.emit("waiting");
     await releaseFailure;
+    clock += ms;
   });
-  const attempt = (name: string, password: string, address: string) => sessions.signIn(name, password, address, undefined);
+  const labels = new AsyncLocalStorage<string>();
+  const starts: (string | undefined)[] = [];
+  const hook = createHook({ init(_id, type) { if (type === "SCRYPTREQUEST") starts.push(labels.getStore()); } });
+  t.after(() => { hook.disable(); });
+  hook.enable();
+  const attempt = (label: string, name: string, password: string, address: string) =>
+    labels.run(label, () => sessions.signIn(name, password, address, undefined));
   const first = "192.0.2.1";
   const second = "192.0.2.2";
   const wrong = randomValue();
-  const failing = attempt("primary", wrong, first);
-  const secondHash = attempt("absent", wrong, first);
-  assert.deepEqual(await attempt("primary", f.expected, second), { status: 429, retry: 1 });
-  assert.deepEqual(await attempt("absent", wrong, second), { status: 429, retry: 1 });
-  await failuresWaiting;
+  const failing = attempt("wrong known", "primary", wrong, first);
+  const unknown = attempt("wrong unknown", "absent", wrong, first);
+  const correct = attempt("correct", "primary", f.expected, second);
+  const queued = attempt("queued wrong", "another", wrong, second);
+  assert.deepEqual(starts, ["wrong known", "wrong unknown"]);
   let completed = false;
   void failing.then(() => { completed = true; });
-  assert.equal((await attempt("primary", f.expected, second)).status, 204);
+  assert.equal((await correct).status, 204);
+  assert.deepEqual(starts, ["wrong known", "wrong unknown", "correct", "queued wrong"]);
   assert.equal(completed, false);
+  assert.ok(delays.length >= 1);
   gate.emit("release");
-  assert.equal((await failing).status, 401);
-  assert.equal((await secondHash).status, 401);
-  assert.equal((await attempt("primary", wrong, second)).status, 401);
-  assert.deepEqual(delays, [125, 250, 250]);
+  const results = await Promise.all([failing, unknown, queued]);
+  assert.ok(results.every(({ status }) => status === 401));
+  assert.deepEqual(delays.sort((a, b) => a - b), [125, 125, 250]);
+  assert.equal((await attempt("same login", "primary", wrong, "192.0.2.3")).status, 401);
+  assert.equal(delays.at(-1), 250);
+});
+
+test("hash queue capacity and wait expiry return one generic retry and free waiting space", { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t);
+  await bootstrapAdmin(f.db, "primary", f.expected);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sessions = createSessions(f.db, () => 10_000, () => Promise.resolve());
+  const attempt = (name: string, password: string) => sessions.signIn(name, password, LOOPBACK, undefined);
+  const wrong = randomValue();
+  const active = [attempt("primary", wrong), attempt("absent", wrong)];
+  let completed = 0;
+  const waiting = Array.from({ length: 64 }, () => attempt("primary", f.expected).then((result) => {
+    completed++;
+    return result;
+  }));
+  const retry = { status: 429, retry: 1 };
+  assert.deepEqual(await attempt("primary", f.expected), retry);
+  assert.deepEqual(await attempt("absent", wrong), retry);
+  t.mock.timers.tick(29_999);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(completed, 0);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await Promise.all(waiting), Array.from({ length: 64 }, () => retry));
+  const admitted = attempt("primary", f.expected);
+  await Promise.all(active);
+  assert.equal((await admitted).status, 204);
 });
 
 test("new passwords require twelve Unicode code points, including emoji and combining marks", () => {
@@ -756,35 +791,30 @@ test("settings, projects, and servers record the actor for each change and roll 
   assert.equal(db.prepare("SELECT enabled FROM project WHERE id = ?").get(project)?.enabled, 0);
 });
 
-test("settings audit stores safe scalars and field names without any nested values", (t) => {
+test("settings audit includes values only for approved names and approved value shapes", (t) => {
   const db = openDatabase(":memory:");
   t.after(() => db.close());
   const actor = insertUser(db, "actor", 1);
   const sensitive = randomValue();
-  const names = ["PaSSword", "privateKey", "authorization", "TOKEN", "credentials", "Secret"];
-  const markedFields = Object.fromEntries(names.map((name) => [name, sensitive]));
-  setSetting(db, "provider.connection", { endpoint: sensitive, nested: { ...markedFields }, ...markedFields }, 2, actor);
-  setSetting(db, "provider.alternates", [{ label: sensitive }, [sensitive]], 3, actor);
-  setSetting(db, "provider.signature", { kind: "write-only", value: sensitive }, 4, actor);
-  setSetting(db, "provider.apiKey", sensitive, 5, actor);
-  setSetting(db, "provider.authorization", sensitive, 6, actor);
-  setSetting(db, "ui.theme", "light", 7, actor);
-  setSetting(db, "ui.scale", 2, 8, actor);
-  setSetting(db, "ui.compact", true, 9, actor);
-  setSetting(db, "ui.selection", null, 10, actor);
+  const records: [string, unknown, number?][] = [
+    ["provider.connection", JSON.stringify({ supplied: sensitive })],
+    ["provider.connection", { nested: { [sensitive]: true } }],
+    ["provider.connection", { [sensitive]: { ordinary: true } }],
+    ["provider.alternates", [{ [sensitive]: 15 }, [sensitive]]],
+    ["ui.theme", sensitive],
+    ["ui.scale", 2],
+    ["ui.compact", true],
+    ["constructor", sensitive],
+    ["policy.max_attempts", JSON.stringify({ supplied: sensitive })],
+    ["policy.max_attempts", { [sensitive]: true }],
+    ["policy.max_attempts", [2]],
+    ["policy.max_attempts", 1.5],
+    ["policy.max_attempts", 2, 2],
+    ["policy.max_nudges", 0, 0],
+  ];
+  for (const [key, value] of records) setSetting(db, key, value, 2, actor);
   const entries = listAudit(db).reverse();
   assert.ok(entries.every(({ detail }) => !detail?.includes(sensitive)), "audit detail must exclude the sensitive value");
-  const expected: [string, { keys?: string[]; value?: string | number | boolean }][] = [
-    ["provider.connection", { keys: ["endpoint", "nested"] }],
-    ["provider.alternates", { keys: ["0", "1"] }],
-    ["provider.signature", {}],
-    ["provider.apiKey", {}],
-    ["provider.authorization", {}],
-    ["ui.theme", { value: "light" }],
-    ["ui.scale", { value: 2 }],
-    ["ui.compact", { value: true }],
-    ["ui.selection", {}],
-  ];
   assert.deepEqual(entries.map(({ detail }) => JSON.parse(detail!)),
-    expected.map(([key, fields]) => ({ key, changed: true, ...fields })));
+    records.map(([key, , value]) => value === undefined ? { key, changed: true } : { key, changed: true, value }));
 });

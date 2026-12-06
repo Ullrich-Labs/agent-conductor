@@ -70,22 +70,19 @@ export function listSettings(db: Db): SettingRow[] {
   return all<SettingRow>(db, "SELECT * FROM setting ORDER BY key");
 }
 
-function marksSecret(label: string): boolean {
-  return /password|secret|token|key|credential|authorization|passphrase|write[^a-z0-9]*only/i.test(label);
+function auditCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
+
+const auditedSettingValues = new Map([
+  ["policy.max_attempts", auditCount],
+  ["policy.max_nudges", auditCount],
+]);
 
 function settingAuditDetail(key: string, value: unknown) {
   const detail = { key, changed: true };
-  if (marksSecret(key)) return detail;
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-    return { ...detail, value };
-  }
-  if (value !== null && typeof value === "object") {
-    const kind = "kind" in value ? value.kind : undefined;
-    if (typeof kind === "string" && marksSecret(kind)) return detail;
-    return { ...detail, keys: Object.keys(value).filter((field) => !marksSecret(field)) };
-  }
-  return detail;
+  const approved = auditedSettingValues.get(key)?.(value);
+  return approved === undefined ? detail : { ...detail, value: approved };
 }
 
 /** Creates or replaces a setting and writes an audit row, in one transaction. */
