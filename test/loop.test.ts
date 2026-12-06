@@ -3,14 +3,14 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import * as db from "../src/db/index.ts";
 import { defaultPolicy } from "../src/engine/index.ts";
 import {
   buildView, EngineLoop, systemClock, type AgentRuntime, type RuntimeRun, type RuntimeStart,
   type Clock, type Delivery, type LoopOptions, type Notifier, type TaskSource,
 } from "../src/loop/index.ts";
-import { FakeT3CodeTransport, RuntimeError, T3CodeRuntime, T3CodeTransportError } from "../src/runtime/index.ts";
+import { FakeT3CodeTransport, RuntimeError, T3CodeBridge, T3CodeRuntime, T3CodeTransportError } from "../src/runtime/index.ts";
 import type { Checkpoint } from "../src/loop/outbox.ts";
 import { GitHubRequestError, type TaskSourceBatch } from "../src/task-source/index.ts";
 
@@ -103,6 +103,7 @@ class FakeRuntime implements AgentRuntime {
     const reply = await this.onCancel?.();
     if (reply?.state === "unclear") throw new RuntimeError("unclear");
     if (reply?.state === "refused") throw new RuntimeError(reply.error_class === "permanent" ? "permanent" : "refused");
+    return { workerProcess: "stopped", backgroundProcesses: "unchecked" };
   };
 }
 
@@ -130,7 +131,7 @@ function fixture(conn: db.Db, clock: FakeClock, limit = 1) {
   return { batchId, first, card, worker };
 }
 
-function setup(conn: db.Db, clock: FakeClock, runtime: FakeRuntime, options: Partial<LoopOptions> = {}) {
+function setup(conn: db.Db, clock: FakeClock, runtime: AgentRuntime, options: Partial<LoopOptions> = {}) {
   const errors: unknown[] = [];
   const taskSource: TaskSource = {
     readChanges: async () => emptyTasks(),
@@ -1443,6 +1444,72 @@ test("a valid report stays pending after a transient write failure and retries a
   }
 });
 
+test("a valid stored report applies without rewriting its original JSON field order", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  const payload = { summary: "A valid report", head_sha: SHA1, pr_number: 4 };
+  persistReport(conn, run, payload);
+  assert.equal(db.getRun(conn, run.id)?.result, JSON.stringify(payload));
+
+  loop.wake();
+  await drain();
+  const applied = db.getRun(conn, run.id)!;
+  assert.equal(applied.state, "succeeded");
+  assert.equal(applied.result, JSON.stringify(payload));
+  assert.equal(applied.report_applied_at, clock.now());
+  assert.equal(db.getCard(conn, first)?.pr_number, 4);
+  assert.deepEqual(errors, []);
+});
+
+test("persistent report application failure is escalated once for its run, even across loop restarts", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const { loop, errors } = setup(conn, clock, runtime);
+  const restarted = setup(conn, clock, runtime);
+  t.after(async () => { await loop.stop(); await restarted.loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  const payload = { summary: "A valid report", head_sha: SHA1, pr_number: 4 };
+  conn.exec(`CREATE TEMP TRIGGER persistent_report_fault BEFORE INSERT ON event
+    WHEN NEW.kind = 'RunReported' AND NEW.actor = 'inbox' AND NEW.run_id = ${run.id}
+    BEGIN SELECT RAISE(ABORT, 'persistent report fixture'); END;`);
+  persistReport(conn, run, payload);
+  const reviews = () => db.listNeedsOwnerFor(conn, { card_id: first }).filter((need) => need.kind === "report_application_failed");
+  loop.wake();
+  await drain();
+  assert.equal(errors.length, 1);
+  assert.equal(reviews().length, 0);
+  for (let attempt = 2; attempt <= 4; attempt++) {
+    clock.advance(10);
+    await drain();
+    assert.equal(errors.length, attempt);
+  }
+  assert.equal(db.getRun(conn, run.id)?.report_applied_at, null);
+  assert.equal(db.getRun(conn, run.id)?.result, JSON.stringify(payload));
+  assert.equal(db.getRun(conn, run.id)?.state, "running");
+  assert.equal(reviews().length, 1);
+  assert.equal(reviews()[0]?.run_id, run.id);
+  assert.equal(loop.accept({ type: "OwnerDecision", need_id: reviews()[0]!.id, option: "acknowledge", user_id: null }).reason, "applied");
+  clock.advance(20);
+  await drain();
+  assert.equal(errors.length, 4);
+  await loop.stop();
+  restarted.loop.start();
+  clock.advance(20);
+  await drain();
+  assert.deepEqual(restarted.errors, []);
+  assert.equal(reviews().length, 1);
+});
+
 test("an unclear cancel of an idle run retries and asks the owner at the attempt cap", async (t) => {
   for (const confirms of [true, false]) {
     await t.test(confirms ? "cancel confirms on retry" : "cancel exhausts its cap", async () => {
@@ -1476,6 +1543,124 @@ test("an unclear cancel of an idle run retries and asks the owner at the attempt
       if (!confirms) assert.equal(db.listOpenNeedsOwnerFor(conn, { card_id: first }).filter((need) => need.kind === "cancel_unclear").length, 1);
       await loop.stop();
       conn.close();
+    });
+  }
+});
+
+function bridgeWithWorkerProbe(t: TestContext, conn: db.Db) {
+  const directory = mkdtempSync(join(tmpdir(), "cancel-bridge-"));
+  const store = db.openDatabase(":memory:");
+  let threadId: string;
+  let messageId: string;
+  let interrupted = false;
+  let terminalReads = 0;
+  let probes = 0;
+  let workerStopped = false;
+  t.mock.method(globalThis, "fetch", async (url: URL) => {
+    if (url.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
+    if (url.pathname.endsWith("/shell")) return Response.json({});
+    assert.equal(decodeURIComponent(url.pathname), `/api/orchestration/threads/${threadId}`);
+    if (interrupted) terminalReads++;
+    return Response.json({ projection: { thread: { id: threadId, projectId: "example/tasks" }, runs: [{
+      id: "native-run", threadId, userMessageId: messageId,
+      status: interrupted ? "interrupted" : "running", completedAt: interrupted ? "2026-12-06T12:00:00Z" : null,
+    }] } });
+  });
+  const webSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
+  class StubSocket extends EventTarget {
+    constructor() {
+      super();
+      queueMicrotask(() => this.dispatchEvent(new Event("open")));
+    }
+    send(body: string) {
+      const { tag, payload } = JSON.parse(body);
+      if (tag === "orchestration.launchThread") {
+        threadId = payload.threadId;
+        messageId = payload.initialMessage.messageId;
+      } else {
+        assert.equal(tag, "orchestration.dispatchCommand");
+        assert.equal(payload.type, "run.interrupt");
+        assert.equal(payload.runId, "native-run");
+        interrupted = true;
+      }
+      this.dispatchEvent(new MessageEvent("message", {
+        data: JSON.stringify({ _tag: "Exit", requestId: "1", exit: { _tag: "Success" } }),
+      }));
+    }
+    close() {}
+  }
+  Object.defineProperty(globalThis, "WebSocket", { ...webSocket, value: StubSocket });
+  const endpoint = new URL(["http:", "", "127.0.0.1:1"].join("/"));
+  const bridge = new T3CodeBridge({ endpoint, bearer: "test-session", store,
+    installationId: db.getInstallationId(conn), reportDirectory: directory,
+    async workerHasStopped(target) {
+      assert.deepEqual(target, { threadId, runId: "native-run" });
+      probes++;
+      return workerStopped;
+    },
+  });
+  t.after(() => {
+    bridge.close();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+    Object.defineProperty(globalThis, "WebSocket", webSocket);
+  });
+  return { runtime: new T3CodeRuntime(bridge, () => undefined),
+    get probes() { return probes; }, get terminalReads() { return terminalReads; },
+    stopWorker() { workerStopped = true; } };
+}
+
+test("the real bridge's cached gone status cannot confirm a cancel while its worker may still be running", async (t) => {
+  for (const confirms of [true, false]) {
+    await t.test(confirms ? "worker stop is confirmed on the third request" : "worker never stops", async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:");
+      const { batchId, first } = fixture(conn, clock);
+      const bridge = bridgeWithWorkerProbe(t, conn);
+      const { loop, errors } = setup(conn, clock, bridge.runtime, {
+        safetyIntervalMs: 10, maxOutboxAttempts: 3,
+        policy: (id) => {
+          const policy = defaultPolicy(id);
+          policy.routing.work.model = "codex/example-model";
+          return policy;
+        },
+      });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      startBatch(loop, batchId);
+      await drain();
+      const run = running(conn, first);
+      const marker = `cancel:${run.launch_key}`;
+      loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA1 });
+      await drain();
+      assert.equal(bridge.probes, 1);
+      assert.equal((await bridge.runtime.status({ launchKey: run.launch_key, reference: run.external_ref! })).status, "gone");
+      assert.equal(db.getOutboxByKey(conn, marker)?.state, "pending");
+      assert.ok(db.getOpenLease(conn, run.id));
+
+      clock.advance(10);
+      await drain();
+      assert.equal(bridge.probes, 2);
+      assert.ok(db.listRunObservations(conn, run.id).length > 0, "the safety pass must observe the cached terminal record");
+      assert.equal(db.getRun(conn, run.id)?.state, "running");
+      assert.ok(db.getOpenLease(conn, run.id));
+      if (confirms) bridge.stopWorker();
+      clock.advance(10);
+      await drain();
+      assert.equal(bridge.probes, 3);
+      assert.equal(bridge.terminalReads, 1);
+      assert.equal(db.getOutboxByKey(conn, marker)?.state, confirms ? "sent" : "failed");
+      assert.equal(db.getRun(conn, run.id)?.state, confirms ? "cancelled" : "running");
+      assert.equal(db.getOpenLease(conn, run.id) === undefined, confirms);
+      const needs = db.listOpenNeedsOwnerFor(conn, { card_id: first }).filter((need) => need.kind === "cancel_unclear");
+      assert.equal(needs.length, confirms ? 0 : 1);
+      if (!confirms) {
+        assert.equal(needs[0]?.run_id, run.id);
+        assert.match(needs[0]!.reason, new RegExp(`run ${run.id}.*worker.*still be running`, "i"));
+      }
+      clock.advance(100);
+      await drain();
+      assert.equal(bridge.probes, 3);
+      assert.deepEqual(errors, []);
     });
   }
 });

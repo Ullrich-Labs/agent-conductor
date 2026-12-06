@@ -44,7 +44,7 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   };
   const reporting = engine?.reporting ?? (engine && reports && {
     url: new URL(REPORT_PATH, options.origins[0]).href,
-    credential: reports.credential,
+    credential: bridge === undefined ? reports.credential : reports.bridgeCredential,
   });
   const app = createApp(db, {
     ...appOptions, engine: engine && { ...engine, reporting }, masterKeys, bearerPost: reports?.route,

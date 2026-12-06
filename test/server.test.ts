@@ -642,7 +642,8 @@ test("the configured server starts the engine and consumes scoped reports throug
       const run = getOpenRun(db, card)!;
       assert.equal(run.state, "running");
       assert.equal(runtime.starts, 1);
-      const capability = createAgentReports(db, material).credential(run.id);
+      const reports = createAgentReports(db, material);
+      const capability = configuredBridge ? reports.bridgeCredential(run.id) : reports.credential(run.id);
       if (configuredBridge) {
         assert.equal(request?.reporting?.url, ORIGIN + REPORT_PATH);
         assert.ok(request?.reporting?.token === capability);

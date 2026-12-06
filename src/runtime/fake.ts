@@ -94,7 +94,7 @@ export class FakeAgentRuntime implements AgentRuntime {
 
   async cancel(handle: RuntimeHandle): Promise<RuntimeCancellation> {
     this.setStatus(handle, "gone");
-    return { workerProcess: "unchecked", backgroundProcesses: "unchecked" };
+    return { workerProcess: "stopped", backgroundProcesses: "unchecked" };
   }
 
   async list(launchKey: string): Promise<readonly RuntimeRun[]> {

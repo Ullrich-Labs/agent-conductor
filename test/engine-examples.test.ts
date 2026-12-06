@@ -258,6 +258,24 @@ test("section 4: unknown leaves on LookupFound (active/errored/gone), LookupNotF
   assert.ok(!d1.changes.some((c) => c.type === "run_reserve"));
 });
 
+test("section 4: terminal observations keep the slot when a cancellation is pending", () => {
+  for (const status of ["gone", "errored"] as const) {
+    const run = mkRun({ state: "running", cancel_requested_at: T0, external_ref: "agent-1" });
+    const observed = apply(mkView({ runs: [run] }), {
+      type: "RunObserved", run_id: run.id, observation_id: `terminal-${status}`, status,
+    }, T0 + 1, POLICY);
+    assert.ok(observed.changes.some((change) => change.type === "run_set" && change.patch.last_observation_id === `terminal-${status}`));
+    assert.ok(!observed.changes.some((change) => change.type === "run_state"));
+
+    const unknown = mkRun({ state: "unknown", cancel_requested_at: T0, external_ref: null });
+    const found = apply(mkView({ runs: [unknown] }), {
+      type: "LookupFound", run_id: unknown.id, external_ref: "agent-1", status,
+    }, T0 + 1, POLICY);
+    assert.ok(found.changes.some((change) => change.type === "run_state" && change.to === "running"));
+    assert.ok(found.changes.some((change) => change.type === "outbox" && change.kind === "cancel"));
+  }
+});
+
 test("section 4: running leaves on RunReported, RunObserved (idle nudge -> no_report, errored, gone), CancelConfirmed, and DeadlinePassed", () => {
   const run = mkRun({ state: "running", external_ref: "agent-1", deadline_at: T0 + POLICY.deadlines.running.work });
   const v = mkView({ runs: [run] });

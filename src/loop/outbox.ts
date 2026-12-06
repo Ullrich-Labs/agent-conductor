@@ -320,6 +320,16 @@ export class Outbox {
         db.moveOutbox(conn, row.id, "unknown", "failed", { next_attempt_at: null, last_error: "unsupported_action" });
         return;
       }
+      if (action.kind === "cancel") {
+        if (stillNeeded(run, action)) {
+          // Runtime status can describe a terminal thread while its worker is still alive.
+          // Repeating cancel for this logical run is safe and asks for fresh stop confirmation.
+          this.#retry(current, "unknown", at, current.attempts, false, "cancel_unconfirmed");
+        } else {
+          db.moveOutbox(conn, row.id, "unknown", "cancelled", { next_attempt_at: null });
+        }
+        return;
+      }
       if (isStart(action) && run?.state === "starting") apply({ type: "StartUnclear", run_id: run.id }, at);
       return action;
     });
@@ -347,7 +357,6 @@ export class Outbox {
           apply({ type: "LookupFound", run_id: run!.id, external_ref: found.handle.reference,
             status: observedStatus(found.observation) }, at);
         }
-        if (action.kind === "cancel") apply({ type: "CancelConfirmed", run_id: run!.id }, at);
         db.moveOutbox(conn, row.id, "unknown", "sent", { sent_at: at, next_attempt_at: null, last_error: null });
         return;
       }
@@ -358,10 +367,6 @@ export class Outbox {
       }
       if (!start && !stillNeeded(run, action)) {
         db.moveOutbox(conn, row.id, "unknown", "cancelled", { next_attempt_at: null });
-        return;
-      }
-      if (action.kind === "cancel" && (lookup.state === "not_found" || runtimeHandle(action.run) !== undefined)) {
-        this.#retry(current, "unknown", at, current.attempts, false, "cancel_unconfirmed");
         return;
       }
       if (lookup.state === "unclear" || (start && run?.state === "running")) {
@@ -394,7 +399,7 @@ export class Outbox {
     }
   }
 
-  async #lookup(row: db.OutboxRow, action: Action): Promise<Lookup<RuntimeRun | void>> {
+  async #lookup(row: db.OutboxRow, action: Exclude<Action, { kind: "cancel" }>): Promise<Lookup<RuntimeRun | void>> {
     const { call, runtime, notifier, taskSource } = this.#options;
     const marker = row.dedupe_key;
     try {
@@ -410,13 +415,7 @@ export class Outbox {
         const found = await runtime.lookup(action.run);
         return found === undefined ? { state: "not_found" } : { state: "found", value: found };
       }
-      if (action.kind === "nudge") {
-        return await runtime.wasSent(action.run, marker) ? { state: "found", value: undefined } : { state: "not_found" };
-      }
-      const found = await runtime.status(action.run);
-      if (found?.observation.status === "gone") return { state: "found", value: undefined };
-      // Cancelling this exact logical run again is safe, including while the first request is in flight.
-      return found === undefined ? { state: "unclear" } : { state: "not_found" };
+      return await runtime.wasSent(action.run, marker) ? { state: "found", value: undefined } : { state: "not_found" };
     } catch {
       return { state: "unclear" };
     }

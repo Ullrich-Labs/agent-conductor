@@ -52,6 +52,7 @@ const KIND_LABEL: Record<NeedKind, string> = {
   cannot_place: "Cannot place", batch_stuck: "Batch stuck",
   awaiting_pr: "Waiting for a pull request", task_closed: "Issue closed",
   task_issue_access: "Issue access", delivery_unclear: "Delivery unconfirmed", label_delivery_unclear: "Label delivery unconfirmed", processing_failed: "Engine could not process work",
+  report_application_failed: "Report could not be applied",
 };
 
 const STAGE_LABEL: Record<Stage, string> = {

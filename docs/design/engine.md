@@ -108,7 +108,7 @@ Rules for facts:
 | `reserved` | The run row, its slot and the start request are stored. Nothing was sent. | `StartSending` → `starting` | → `cancelled`. Safe, because nothing was sent. The card wants again. |
 | `starting` | The request is being sent. | `StartConfirmed` → `running`. `StartRefused` → `failed`. `StartUnclear` → `unknown`. | → `unknown`, opens the `start_unclear` entry and sets the lookup deadline, all in the same list of changes. Every new deadline after a passed one lies after it (`unknown` timeout from the later of now and the passed deadline), so the same fact again is superseded (E9). |
 | `unknown` | Sent, answer unclear. Keeps its slot. | `LookupFound` → `running`, or closed if it has ended. `LookupNotFound` → `failed`. | "Needs you" entry and a new deadline. **Never a second start.** |
-| `running` | The agent works. | `RunReported` → `succeeded`. `RunObserved` `errored` or `gone` → `failed`. `CancelConfirmed` → `cancelled`. | "Needs you" entry and a new deadline. |
+| `running` | The agent works. | `RunReported` → `succeeded`. `RunObserved` `errored` or `gone` → `failed` if no cancel is pending. `CancelConfirmed` → `cancelled`. | "Needs you" entry and a new deadline. |
 | `succeeded`, `failed`, `cancelled` | Closed. | Nothing. | No deadline. |
 
 - The sender may send only after its change of the outbox row from `pending` to `sending` succeeded. A run in
@@ -128,10 +128,14 @@ Rules for facts:
 - **No report.** When an agent is observed `idle` without a report, the core sends one reminder and counts it on
   the run; a run still `starting` or `unknown` is `running` from that observation on. At `max_nudges`, the next `idle` closes the run as `failed` with the class `no_report` and opens a
   `run_failed` entry. The work may exist, so there is no automatic retry.
-- **Cancel.** A cancel request is stored on the run with a short deadline, and an outbox row asks the runtime. The
-  run closes on `CancelConfirmed` or `RunObserved` `gone`. A `reserved` run closes at once. For a run in `starting`
-  or `unknown` the cancel is sent when the run turns out to exist. A report that arrives before the cancel lands is
-  still accepted. If the cancel deadline passes, the card gets a `cancel_unclear` entry.
+- **Cancel.** A cancel request is stored on the run with a short deadline, and an outbox row asks the runtime.
+  The runtime's `cancel` operation confirms the stop when its worker check passes, or when the runtime explicitly
+  confirms the stop with no worker check available. A `gone` or `errored` observation can describe a terminal
+  thread whose worker is still running. The run keeps its slot and the sender retries until it gets
+  `CancelConfirmed` or exhausts the attempt limit. Exhaustion or a passed cancel deadline opens a
+  `cancel_unclear` entry naming the run and warning that the worker may still be running. The owner can release
+  the slot after verifying the worker has stopped. A `reserved` run closes at once. For a run in `starting`
+  or `unknown` the cancel is sent when the run turns out to exist. A report that arrives before the cancel lands is still accepted.
 
 Slice 1 answers every passed deadline of a sent run with a "needs you" entry. Slice 2 adds automatic answers
 (extend while the agent is active, cancel and retry) and deadlines on waits that have no run.

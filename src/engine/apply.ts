@@ -54,7 +54,7 @@ import type {
 const SEVERITIES: readonly FindingSeverity[] = ["blocker", "major", "minor", "nit"];
 const RUN_SCOPED: readonly NeedKind[] = ["run_overdue", "start_unclear", "cancel_unclear"];
 /** Decisions that remain actionable after a card ends. */
-const KEEP_ON_END: readonly NeedKind[] = ["start_unclear", "cancel_unclear", "label_delivery_unclear"];
+const KEEP_ON_END: readonly NeedKind[] = ["start_unclear", "cancel_unclear", "label_delivery_unclear", "report_application_failed"];
 const STAGES: readonly CardStage[] = ["up_next", "working", "review", "fix", "gate", "merge", "done", "dropped"];
 
 function isSha(value: unknown): value is string {
@@ -243,10 +243,10 @@ class Draft {
     if (entry && !cancelling) this.openNeed("run_failed", `run ${run.kind} failed: ${errorClass}`, runScope(run));
   }
 
-  /** An agent that is gone: cancelled if a cancel was asked for, else failed with an automatic retry. */
-  goneRun(run: DraftRun, extra: RunFields = {}): void {
-    if (run.cancel_requested_at !== null) this.runState(run, "cancelled", extra);
-    else this.runState(run, "failed", { ...extra, error_class: "gone" });
+  cancelUnclear(run: DraftRun): void {
+    const host = run.host_name ?? (run.host_id === null ? null : `host ${run.host_id}`);
+    const target = host === null ? `${run.kind} run ${run.id}` : `${run.kind} run ${run.id} on ${host}`;
+    this.openNeed("cancel_unclear", `Cancellation unconfirmed for ${target}. Its worker may still be running.`, runScope(run));
   }
 
   cancelRequest(run: DraftRun): void {
@@ -539,6 +539,12 @@ function handle(d: Draft, fact: Fact): Outcome {
       }
       return null;
     }
+    case "ReportApplicationFailed": {
+      const run = d.runs.find((candidate) => candidate.id === fact.run_id);
+      if (run === undefined) return "unknown_run";
+      d.openNeed("report_application_failed", `The engine could not apply the report for run ${run.id} after repeated attempts.`, runScope(run));
+      return null;
+    }
     case "OutboxLookupExhausted": {
       if (d.card === null) return "no_card";
       if (fact.card_id !== d.card.id) return "wrong_card";
@@ -546,7 +552,7 @@ function handle(d: Draft, fact: Fact): Outcome {
       if (fact.kind === "cancel") {
         const run = openRunOf(d.runs);
         if (run === undefined || run.cancel_requested_at === null) return "no_cancel_requested";
-        d.openNeed("cancel_unclear", `${run.kind}: cancel not confirmed`, runScope(run));
+        d.cancelUnclear(run);
       } else if (fact.kind === "label") {
         const label = fact.label;
         if (label === undefined) return "invalid";
@@ -635,8 +641,9 @@ function runFact(d: Draft, fact: RunFact): Outcome {
       if (!isText(fact.external_ref) || !OBSERVED.includes(fact.status)) return "invalid";
       if (run.state === "reserved") return "not_sent";
       if (run.state === "running") return rememberHandle(d, run, fact.external_ref);
-      if (fact.status === "errored") d.failRun(run, "errored", true, { external_ref: fact.external_ref });
-      else if (fact.status === "gone") d.goneRun(run, { external_ref: fact.external_ref });
+      if (run.cancel_requested_at !== null) d.confirmRunning(run, fact.external_ref);
+      else if (fact.status === "errored") d.failRun(run, "errored", true, { external_ref: fact.external_ref });
+      else if (fact.status === "gone") d.failRun(run, "gone", false, { external_ref: fact.external_ref });
       else d.confirmRunning(run, fact.external_ref);
       return null;
     case "LookupNotFound":
@@ -654,11 +661,11 @@ function runFact(d: Draft, fact: RunFact): Outcome {
       if (run.state === "reserved") return "not_sent";
       const external_ref = run.external_ref ?? (isText(fact.external_ref) ? fact.external_ref : null);
       const obs = { last_observation_id: fact.observation_id, external_ref };
-      if (fact.status === "errored") d.failRun(run, "errored", true, obs);
-      else if (fact.status === "gone") d.goneRun(run, obs);
-      else if (run.state !== "running" && (fact.status === "active" || run.cancel_requested_at !== null)) {
-        d.confirmRunning(run, external_ref, obs);
-      } else if (fact.status === "active" || run.cancel_requested_at !== null) d.runSet(run, obs);
+      if (run.cancel_requested_at !== null || fact.status === "active") {
+        if (run.state === "running") d.runSet(run, obs);
+        else d.confirmRunning(run, external_ref, obs);
+      } else if (fact.status === "errored") d.failRun(run, "errored", true, obs);
+      else if (fact.status === "gone") d.failRun(run, "gone", false, obs);
       else if (run.nudges < policy.max_nudges) {
         // An idle agent of a run still starting or unclear is running too, and gets the same reminder.
         if (run.state !== "running") d.confirmRunning(run, external_ref, obs);
@@ -698,7 +705,7 @@ function runFact(d: Draft, fact: RunFact): Outcome {
           break;
         default:
           if (run.cancel_requested_at !== null) {
-            d.openNeed("cancel_unclear", `${run.kind}: cancel not confirmed`);
+            d.cancelUnclear(run);
             d.renewDeadline(run, policy.deadlines.cancel);
           } else {
             d.openNeed("run_overdue", `${run.kind}: over time`, runScope(run));

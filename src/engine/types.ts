@@ -73,6 +73,7 @@ export type NeedKind =
   | "task_issue_access"
   | "delivery_unclear"
   | "label_delivery_unclear"
+  | "report_application_failed"
   | "processing_failed";
 
 // The card view ------------------------------------------------------------------------------------------------
@@ -97,6 +98,7 @@ export interface RunInfo {
   attempt: number;
   parent_run_id: Id | null;
   host_id: Id | null;
+  host_name?: string;
   /** The slot of the run's open lease, or null. */
   slot_id: Id | null;
   launch_key: string;
@@ -346,6 +348,7 @@ export type ProcessingFailed = {
 
 export type Fact =
   | ProcessingFailed
+  | { type: "ReportApplicationFailed"; run_id: Id }
   | StartSending
   | StartConfirmed
   | StartRefused

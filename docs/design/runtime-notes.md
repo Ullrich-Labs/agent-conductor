@@ -146,12 +146,13 @@ module exporting `createTransport(host)`. The factory receives the selected host
 returns a `T3CodeTransport` that satisfies the durable lookup and delivery contract above.
 The T3 Code CLI commands listed earlier do not supply that contract. Each configured host
 gets its own adapter. A transport with sockets, timers, or other owned resources releases
-or unreferences them in its shutdown `close()` hook. The bridge maps the runtime start request's repository to its project.
-The adapter uses its configured model defaults unless the engine supplies a provider-qualified
-model name such as `provider/model`.
+or unreferences them in its shutdown `close()` hook. The transport factory is responsible for matching
+the runtime start request's repository to its T3 Code project. The trial bridge requires a
+provider-qualified model name such as `provider/model`. The factory can supply one when the
+engine's routing has no explicit model.
 
 When the transport is configured, set `APP_REPORT_SIGNING_KEY` and put the origin reachable
-by agents first in `APP_ORIGINS`. The server gives the bridge the report URL and run credential
+by agents first in `APP_ORIGINS`. The server gives the bridge the report URL and bridge-scoped run credential
 in the private reporting field of the start request. The same signing key also enables intake
 when the server runs without a transport. The Settings health check keeps its own configured
 bridge health URL.

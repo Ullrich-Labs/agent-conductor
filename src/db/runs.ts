@@ -32,6 +32,7 @@ export interface RunRow {
   report_id: string | null;
   report_hash: Uint8Array | null;
   report_applied_at: number | null;
+  report_failed_at: number | null;
   late_report_result: string | null;
   error_class: string | null;
   tokens_in: number | null;
@@ -163,7 +164,9 @@ export function transitionRun(
     if (current.state === to) throw new Error(`run ${runId} is already ${to}`);
     const closing = CLOSED_RUN_STATES.includes(to);
     const starting = OPEN_RUN_STATES.includes(to) && to !== "reserved";
-    const { assignments, params } = patchSql(closing ? { ...patch, deadline_at: null } : patch);
+    // The inbox already stored the immutable receipt. Validation may normalize its contents or field order.
+    const storedResult = cause === "RunReported" && current.report_id !== null ? current.result : undefined;
+    const { assignments, params } = patchSql(closing ? { ...patch, deadline_at: null } : patch, storedResult);
     run(
       db,
       `UPDATE run SET
@@ -252,12 +255,21 @@ export function writeRunReport(db: Db, runId: number, reportId: string, hash: Ui
 }
 
 export function listPendingReportRuns(db: Db): RunRow[] {
-  return all(db, `SELECT * FROM run WHERE report_id IS NOT NULL AND report_applied_at IS NULL ORDER BY id`);
+  return all(db, `SELECT * FROM run WHERE report_id IS NOT NULL AND report_applied_at IS NULL
+    AND report_failed_at IS NULL ORDER BY id`);
 }
 
 /** Call in the same transaction as the engine changes or the decision that the report was late. */
 export function markRunReportApplied(db: Db, reportId: string, at: number): boolean {
-  return run(db, `UPDATE run SET report_applied_at = :at WHERE report_id = :report_id AND report_applied_at IS NULL`,
+  return run(db, `UPDATE run SET report_applied_at = :at WHERE report_id = :report_id AND report_applied_at IS NULL
+      AND report_failed_at IS NULL`,
+    { report_id: reportId, at }) === 1;
+}
+
+/** Call in the same transaction that opens the owner entry for an exhausted report. */
+export function markRunReportFailed(db: Db, reportId: string, at: number): boolean {
+  return run(db, `UPDATE run SET report_failed_at = :at WHERE report_id = :report_id AND report_applied_at IS NULL
+      AND report_failed_at IS NULL`,
     { report_id: reportId, at }) === 1;
 }
 
@@ -307,14 +319,16 @@ function writeTransition(db: Db, runId: number, from: RunState | null, to: RunSt
   );
 }
 
-function patchSql(patch: RunPatch): { assignments: string[]; params: Params } {
+function patchSql(patch: RunPatch, storedResult?: string | null): { assignments: string[]; params: Params } {
   const assignments: string[] = [];
   const params: Params = {};
   for (const column of PATCH_COLUMNS) {
     if (!(column in patch)) continue;
     const value = patch[column];
     assignments.push(`${column} = :p_${column}`);
-    params[`p_${column}`] = column === "result" ? json(value) : ((value ?? null) as Params[string]);
+    params[`p_${column}`] = column === "result"
+      ? (storedResult === undefined ? json(value) : storedResult)
+      : ((value ?? null) as Params[string]);
   }
   return { assignments, params };
 }

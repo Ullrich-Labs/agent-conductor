@@ -64,7 +64,10 @@ export class RunRuntime {
 
   async cancel(run: RunRow): Promise<void> {
     const handle = await this.#target(run);
-    await this.#invoke(run.host_id, (runtime, signal) => runtime.cancel(handle, signal));
+    const confirmation = await this.#invoke(run.host_id, (runtime, signal) => runtime.cancel(handle, signal));
+    if (confirmation?.workerProcess !== "stopped" && confirmation?.workerProcess !== "unchecked") {
+      throw new RuntimeError("unclear");
+    }
   }
 
   async status(run: RunRow): Promise<RuntimeRun | undefined> {

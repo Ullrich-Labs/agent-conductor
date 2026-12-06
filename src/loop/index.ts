@@ -21,6 +21,7 @@ export class LoopLeaseBusy extends Error {
 }
 
 const LANES = ["cancel", "delivery"] as const;
+const MAX_REPORT_ATTEMPTS = 4;
 
 class LoopLeaseLost extends Error {
   constructor() { super("The engine loop lost its database lease"); }
@@ -64,7 +65,7 @@ export class EngineLoop {
   #runtime: RunRuntime;
   #safetyInterval: number;
   #retryBaseMs: number;
-  #reportRetries = new Map<number, number>();
+  #reportRetries = new Map<number, { attempts: number; retryAt: number }>();
   #nextSafety = 0;
   #scheduleRetryAt = 0;
   #failedDeadlines = new Map<number, { deadline: number; retryAt: number }>();
@@ -259,7 +260,7 @@ export class EngineLoop {
           ? Math.max(retryAt, db.nextOutboxTime(this.#db, at, lane) ?? (retryAt || Infinity)) : Infinity;
       }));
       const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
-      const nextReport = Math.min(...this.#reportRetries.values());
+      const nextReport = Math.min(...Array.from(this.#reportRetries.values(), (retry) => retry.retryAt));
       const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport), nextSafety, nextSend, this.#renewAt);
       if (this.#active && Number.isFinite(next)) this.#arm(next);
     } catch (error) {
@@ -358,8 +359,12 @@ export class EngineLoop {
   /** True once this run has no pending report to protect from conflicting reconciliation. */
   #consumeReport(run: db.RunRow, at: number, externalRef?: string): boolean {
     const { report_id } = run;
-    if (report_id === null || run.report_applied_at !== null) return true;
-    if ((this.#reportRetries.get(run.id) ?? 0) > at) return false;
+    if (report_id === null || run.report_applied_at !== null || run.report_failed_at !== null) return true;
+    const prior = this.#reportRetries.get(run.id);
+    if (prior !== undefined && prior.retryAt > at) return false;
+    const attempts = prior?.attempts ?? 0;
+    if (attempts === MAX_REPORT_ATTEMPTS) return this.#reviewReportFailure(run, report_id, at);
+
     this.#processDeadlines([run], at);
     try {
       db.transaction(this.#db, () => {
@@ -382,11 +387,38 @@ export class EngineLoop {
       });
     } catch (error) {
       this.#reportError(error);
-      this.#reportRetries.set(run.id, at + this.#retryBaseMs);
+      if (!this.#active) throw error;
+      if (attempts + 1 === MAX_REPORT_ATTEMPTS) return this.#reviewReportFailure(run, report_id, at);
+      this.#reportRetries.set(run.id, { attempts: attempts + 1, retryAt: at + this.#retryBaseMs });
       return false;
     }
     this.#reportRetries.delete(run.id);
     return true;
+  }
+
+  #reviewReportFailure(run: db.RunRow, reportId: string, at: number): boolean {
+    try {
+      const escalated = db.transaction(this.#db, () => {
+        // This kind allows one open entry per card. If another run has one, wait for it to be addressed.
+        if (db.listOpenNeedsOwnerFor(this.#db, { card_id: run.card_id }).some((need) => need.kind === "report_application_failed")) {
+          return false;
+        }
+        const result = this.#apply({ type: "ReportApplicationFailed", run_id: run.id }, at, "engine");
+        if (result.reason !== "applied" || !db.markRunReportFailed(this.#db, reportId, at)) {
+          throw new Error("Could not record the report application failure.");
+        }
+        return true;
+      });
+      if (escalated) {
+        this.#reportRetries.delete(run.id);
+        return true;
+      }
+    } catch (error) {
+      this.#reportError(error);
+      if (!this.#active) throw error;
+    }
+    this.#reportRetries.set(run.id, { attempts: MAX_REPORT_ATTEMPTS, retryAt: at + this.#safetyInterval });
+    return false;
   }
 
   async #check(): Promise<void> {

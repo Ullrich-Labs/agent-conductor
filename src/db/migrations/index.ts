@@ -8,6 +8,7 @@ import { sql as agentReports } from "./0007-agent-reports.ts";
 import { sql as settingsTestOutbox } from "./0008-settings-test-outbox.ts";
 import { sql as engineLoopOwner } from "./0009-engine-loop-owner.ts";
 import { sql as labelDeliveryReview } from "./0010-label-delivery-review.ts";
+import { sql as reportApplicationFailure } from "./0011-report-application-failure.ts";
 
 export interface Migration {
   readonly version: number;
@@ -27,4 +28,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 8, name: "settings-test-outbox", sql: settingsTestOutbox },
   { version: 9, name: "engine-loop-owner", sql: engineLoopOwner },
   { version: 10, name: "label-delivery-review", sql: labelDeliveryReview },
+  { version: 11, name: "report-application-failure", sql: reportApplicationFailure },
 ];
