@@ -50,6 +50,14 @@ export class GitHubTaskSource implements TaskSource {
     this.#now = options.now ?? Date.now;
   }
 
+  /** Verify authentication or issue read access without writing to a repository. */
+  async checkAccess(repo?: string): Promise<boolean> {
+    const path = repo === undefined ? "/user" : `${repositoryPath(repo)}/issues?per_page=1`;
+    const response = await this.#request(new URL(path, API), { timeoutMs: 10_000 });
+    await discardBody(response);
+    return response.ok;
+  }
+
   async readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets): Promise<TaskSourceBatch> {
     const root = repositoryPath(repo);
     const listUrl = new URL(`${root}/issues`, API);
@@ -254,7 +262,7 @@ export class GitHubTaskSource implements TaskSource {
     await discardBody(response);
   }
 
-  async #request(url: URL, options: { etag?: string; method?: string; body?: unknown }): Promise<Response> {
+  async #request(url: URL, options: { etag?: string; method?: string; body?: unknown; timeoutMs?: number }): Promise<Response> {
     if (this.#rateLimit !== null && this.#rateLimit.retryAt > this.#now()) throw this.#rateLimit;
     let response: Response;
     try {
@@ -270,7 +278,7 @@ export class GitHubTaskSource implements TaskSource {
         headers,
         body: JSON.stringify(options.body),
         redirect: "manual",
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS),
       });
     } catch {
       // Transport errors can echo headers. Never attach the original cause.

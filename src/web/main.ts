@@ -55,6 +55,15 @@ function settlePending(ops: readonly Op[]): void {
   }
 }
 
+client.onAccessChange = () => {
+  noteFor = null;
+  drafts.clear();
+  for (const field of root.querySelectorAll<HTMLTextAreaElement>("textarea[data-draft]")) field.value = "";
+  for (const timer of pendingTimers.values()) clearTimeout(timer);
+  pendingTimers.clear();
+  pending.clear();
+};
+
 client.onUpdate = (ops) => {
   if (ops) settlePending(ops);
   else if (client.state !== lastState) clearPending(() => true);   // a new snapshot replaced the state
@@ -63,6 +72,7 @@ client.onUpdate = (ops) => {
 };
 
 async function post(key: string, url: string, body: unknown): Promise<void> {
+  const access = client.state?.viewer.access;
   pending.set(key, { state: "pending", text: null });
   render();
   try {
@@ -70,10 +80,12 @@ async function post(key: string, url: string, body: unknown): Promise<void> {
       method: "POST", credentials: "same-origin",
       headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify(body),
     });
+    if (client.state?.viewer.access !== access) return;
     if (response.status === 401) {
       pending.set(key, { state: "failed", text: "You are signed out. Reload the page to sign in." });
     } else if (!response.ok) {
       const text = await response.text().catch(() => "");
+      if (client.state?.viewer.access !== access) return;
       pending.set(key, { state: "failed", text: `Not accepted (${response.status})${text ? `: ${text.slice(0, 120)}` : ""}` });
     } else {
       pendingTimers.set(key, setTimeout(() => {
@@ -84,6 +96,7 @@ async function post(key: string, url: string, body: unknown): Promise<void> {
       }, 30_000));
     }
   } catch {
+    if (client.state?.viewer.access !== access) return;
     pending.set(key, { state: "failed", text: "The request did not reach the server." });
   }
   render();

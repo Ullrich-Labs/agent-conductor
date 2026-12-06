@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { getUser, listSecrets, putSecret, readSecretForUse, recordAudit, type SecretRow } from "../db/settings.ts";
+import { getSecretRevision, getUser, listSecrets, putSecret, readSecretForUse, recordAudit, type SecretRow } from "../db/settings.ts";
 import { run, transaction, type Db } from "../db/connection.ts";
 import type { RequestContext } from "./http.ts";
 
@@ -12,6 +12,7 @@ export interface MasterKeys {
 }
 
 export type KeyTest = (key: Uint8Array) => boolean | Promise<boolean>;
+type KeyTestResult = "passed" | "failed" | "unset" | "unknown" | "busy";
 
 /** Load the versioned master key ring from the startup environment. */
 export function loadMasterKeys(env: NodeJS.ProcessEnv = process.env): MasterKeys {
@@ -41,7 +42,7 @@ function associatedData(name: string, version: number): Buffer {
 }
 
 /** The registry is supplied by the process. Client requests can only select registered key names. */
-export function createKeyStore(db: Db, master: MasterKeys, tests: ReadonlyMap<string, KeyTest>, now = Date.now) {
+export function createKeyStore(db: Db, master: MasterKeys, tests: ReadonlyMap<string, KeyTest | undefined>, now = Date.now) {
   const versions = new Map<number, Buffer>();
   for (const [version, key] of master.versions) {
     if (!Number.isSafeInteger(version) || version < 1 || key.length !== 32) throw new Error("Invalid master key ring.");
@@ -78,6 +79,27 @@ export function createKeyStore(db: Db, master: MasterKeys, tests: ReadonlyMap<st
     }
   }
 
+  /** Internal consumer for a previously authorized, durable Settings test request. */
+  async function testStored(name: string, test: KeyTest | undefined, revision?: number): Promise<KeyTestResult | "superseded"> {
+    if (!tests.has(name) || !test) return "unknown";
+    const row = readSecretForUse(db, name);
+    if (!row) return "unset";
+    if (revision !== undefined && getSecretRevision(db, name) !== revision) return "superseded";
+    if (testing.has(name)) return "busy";
+    testing.add(name);
+    let plaintext: Buffer | undefined;
+    try {
+      plaintext = decrypt(row);
+      return await test(plaintext) === true ? "passed" : "failed";
+    } catch {
+      // Provider errors and results may contain credentials. Only the status is exposed.
+      return "failed";
+    } finally {
+      plaintext?.fill(0);
+      testing.delete(name);
+    }
+  }
+
   return {
     /** Only metadata goes to the Settings snapshot or stream. */
     list(context: RequestContext) {
@@ -105,25 +127,12 @@ export function createKeyStore(db: Db, master: MasterKeys, tests: ReadonlyMap<st
       return "stored";
     },
 
-    async test(context: RequestContext, name: string): Promise<"passed" | "failed" | "unset" | "unknown" | "busy"> {
+    testStored,
+
+    async test(context: RequestContext, name: string): Promise<KeyTestResult> {
       context.require("operator");
-      const test = tests.get(name);
-      if (!test) return "unknown";
-      const row = readSecretForUse(db, name);
-      if (!row) return "unset";
-      if (testing.has(name)) return "busy";
-      testing.add(name);
-      let plaintext: Buffer | undefined;
-      try {
-        plaintext = decrypt(row);
-        return await test(plaintext) === true ? "passed" : "failed";
-      } catch {
-        // Provider errors and results may contain credentials. Only the status is exposed.
-        return "failed";
-      } finally {
-        plaintext?.fill(0);
-        testing.delete(name);
-      }
+      const result = await testStored(name, tests.get(name));
+      return result === "superseded" ? "failed" : result;
     },
 
     /** Offline maintenance. Preserve who last replaced the key and when, and audit each re-encryption. */

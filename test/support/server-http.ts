@@ -92,6 +92,7 @@ type Request = {
   raw?: string;
   headers?: Record<string, string>;
   blockAfter?: number;
+  sendOrigin?: boolean;
 };
 
 export function fixture(t: TestContext, at: number, seed?: (db: Db) => void,
@@ -113,7 +114,7 @@ export function fixture(t: TestContext, at: number, seed?: (db: Db) => void,
 export async function dispatch(handler: (req: IncomingMessage, res: ServerResponse) => void, path: string, request: Request = {}) {
   const content = request.raw ?? (request.body === undefined ? "" : JSON.stringify(request.body));
   const headers = {
-    host: HOST, origin: ORIGIN, ...(request.cookie ? { cookie: request.cookie } : {}),
+    host: HOST, ...(request.sendOrigin === false ? {} : { origin: ORIGIN }), ...(request.cookie ? { cookie: request.cookie } : {}),
     ...((request.body !== undefined || request.raw !== undefined) ? { "content-type": "application/json" } : {}),
     ...request.headers,
   };

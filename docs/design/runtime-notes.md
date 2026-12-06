@@ -70,5 +70,6 @@ with the receipt. The converter tells the engine those findings are already pres
 blocked report for an open run uses the engine's run-failure handling. Findings from stale
 reviews stay in history. Fix runs receive only findings from reviews that counted.
 
-The live engine loop and transport remain integration work. The adapter and intake were verified
-through the in-memory transport and authenticated request handler.
+The live engine loop and the run transport remain integration work. The startup Settings consumer
+uses the health operation of the T3 Code adapter with a configured bridge health URL. The report
+route is mounted when a dedicated report signing key is configured.

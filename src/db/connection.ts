@@ -84,9 +84,23 @@ export function observeCommits(db: Db, prepare: PrepareCommit): () => void {
   return () => { commitObservers.delete(db); };
 }
 
-/** Deferred transaction for read models. The callback and its first read stay in one synchronous turn. */
+/** SQLite enforces read-only access, including writes attempted through an existing prepared statement. */
 export function readTransaction<T>(db: Db, fn: () => Synchronous<T>): Synchronous<T> {
-  return inTransaction(db, fn, false);
+  const wasReadOnly = db.prepare("PRAGMA query_only").get()?.query_only === 1;
+  db.exec("PRAGMA query_only = ON");
+  try {
+    return inTransaction<T>(db, () => {
+      // Also refuse a write if an internal caller changed the pragma within the callback.
+      const before = one<{ count: number }>(db, "SELECT total_changes() AS count")!.count;
+      const result = fn();
+      if (before !== one<{ count: number }>(db, "SELECT total_changes() AS count")!.count) {
+        throw new Error("A read transaction attempted a write.");
+      }
+      return result;
+    }, false);
+  } finally {
+    db.exec(wasReadOnly ? "PRAGMA query_only = ON" : "PRAGMA query_only = OFF");
+  }
 }
 
 /**

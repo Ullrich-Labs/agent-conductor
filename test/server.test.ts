@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
 import {
-  acquireLease, enqueueOutbox, getCard, getNeedsOwner, insertBatch, insertCard, insertProject, listActiveSlots, listAudit, listOutboxInState,
-  listOwnerActions, moveOutbox, openDatabase, reserveRun, setCardWaitingOn, transitionRun, type Db,
+  acquireLease, enqueueOutbox, getCard, getNeedsOwner, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOutboxInState,
+  listOwnerActions, moveOutbox, openDatabase, readTransaction, reserveRun, setCardWaitingOn, transitionRun, type Db,
 } from "../src/db/index.ts";
+import { createConfiguredApp } from "../src/index.ts";
+import { createAgentReports, REPORT_PATH } from "../src/runtime/index.ts";
 import { applyOps } from "../src/now/apply.ts";
 import type { NowSnapshot, StreamMessage } from "../src/now/contract.ts";
 import { checkSnapshot } from "../src/now/sample/rules.ts";
@@ -16,7 +18,7 @@ import type { SettingsMessage, SettingsSnapshot } from "../src/settings/contract
 import { SETTINGS_SCENARIOS } from "../src/settings/sample/scenarios.ts";
 import { assemble as sampleSettings, CHOICES } from "../src/settings/sample/world.ts";
 import { dayStartAt } from "../src/server/now-view.ts";
-import { cursor, dispatch, fixture, ORIGIN } from "./support/server-http.ts";
+import { cursor, dispatch, fixture, ORIGIN, session } from "./support/server-http.ts";
 import { databaseNowWorld, seedNow, seedSettings } from "./support/server-worlds.ts";
 
 for (const [name, make] of Object.entries(SCENARIOS)) {
@@ -293,7 +295,7 @@ test("settings writes audit atomically, keep keys out of payloads, and queue tes
   const row = listOutboxInState(f.db, "pending")[0];
   assert.equal(row.kind, "settings_test");
   f.app.write(() => moveOutbox(f.db, row.id, "pending", "sending"));
-  f.app.completeTest(row.id, true);
+  f.app.completeTest(row.id, "passed");
   let current = (await f.request("/api/settings", f.admin)).json<SettingsSnapshot>();
   assert.equal(current.connections[0].state, "connected");
   assert.deepEqual(stream.messages<SettingsMessage>().filter((m) => m.type === "change").map((m) => m.commandId),
@@ -355,4 +357,133 @@ test("settings validates duplicates, no-op edits and slot retirement without clo
   assert.equal((await post({ ...project, repo: "another/work", defaultBranch: "topic+one/part" })).statusCode, 202);
   const projects = (await f.request("/api/settings", f.admin)).json<SettingsSnapshot>().projects;
   assert.deepEqual(projects.map((p) => [p.name, p.repo]), [["work", "example/work"], ["work", "another/work"]]);
+});
+
+test("read transactions reject writes and an actual host insertion publishes both streams", async (t) => {
+  const f = fixture(t, FIXED_CLOCK);
+  const now = (await f.request("/api/now", f.admin)).json<NowSnapshot>();
+  const settings = (await f.request("/api/settings", f.admin)).json<SettingsSnapshot>();
+  const a = await f.request(cursor("now", now), f.admin);
+  const b = await f.request(cursor("settings", settings), f.admin);
+  const stmt = f.db.prepare("INSERT INTO host (name, created_at) VALUES (?, ?) RETURNING id");
+
+  assert.throws(() => readTransaction(f.db, () => insertHost(f.db, { name: "forbidden" }, FIXED_CLOCK, f.admin.id)), /readonly/);
+  assert.throws(() => readTransaction(f.db, () => stmt.get("also-forbidden", FIXED_CLOCK)), /readonly/);
+  assert.throws(() => readTransaction(f.db, () => {
+    f.db.exec("PRAGMA query_only = OFF");
+    insertHost(f.db, { name: "rolled-back" }, FIXED_CLOCK, f.admin.id);
+  }), /read transaction attempted a write/);
+  assert.deepEqual((await f.request("/api/now", f.admin)).json<NowSnapshot>(), now);
+
+  insertHost(f.db, { name: "worker-one" }, FIXED_CLOCK, f.admin.id);
+  const [change] = a.messages<StreamMessage>();
+  const [settingsChange] = b.messages<SettingsMessage>();
+  assert.equal(change.type, "change");
+  assert.equal(settingsChange.type, "change");
+  assert.equal(change.seq, now.seq + 1);
+  assert.equal(settingsChange.seq, settings.seq + 1);
+  assert.deepEqual({ ...applyOps(now, change.ops), seq: change.seq }, (await f.request("/api/now", f.admin)).json());
+  assert.deepEqual({ ...applySettingsOps(settings, settingsChange.ops), seq: settingsChange.seq },
+    (await f.request("/api/settings", f.admin)).json());
+});
+
+test("configured startup exposes report intake exclusively to the scoped bearer over the app boundary", async (t) => {
+  const db = openDatabase(":memory:");
+  const admin = session(db, "report-admin", "admin", FIXED_CLOCK);
+  insertProject(db, { name: "work", repo: "example/work" }, FIXED_CLOCK);
+  const card = newCard(db, FIXED_CLOCK, 1);
+  const reserved = reserveRun(db, { card_id: card, kind: "work", deadline_at: FIXED_CLOCK + 60_000 }, FIXED_CLOCK);
+  transitionRun(db, reserved.id, "starting", FIXED_CLOCK, "fixture");
+  const signingMaterial = randomBytes(32);
+  const encoded = signingMaterial.toString("base64");
+  const app = createConfiguredApp(db, { origins: [ORIGIN], now: () => FIXED_CLOCK }, { APP_REPORT_SIGNING_KEY: encoded });
+  t.after(() => { app.close(); db.close(); });
+  const authorization = "Bearer " + createAgentReports(db, signingMaterial).credential(reserved.id);
+  const before = (await dispatch(app.handler, "/api/now", admin)).json<NowSnapshot>();
+  const stream = await dispatch(app.handler, cursor("now", before), admin);
+  const { launch_key } = reserved;
+  const body = {
+    version: 1, report_id: randomUUID(), run_id: reserved.id, card_id: card, launch_key,
+    role: "work", status: "done", result: { pr_number: 1, head_sha: "3".repeat(40), summary: "Ready for review" },
+  };
+  assert.equal((await dispatch(app.handler, REPORT_PATH, { ...admin, method: "POST", body })).statusCode, 401);
+  assert.equal((await dispatch(app.handler, REPORT_PATH, {
+    method: "POST", body, headers: { authorization, origin: "null" },
+  })).statusCode, 403);
+  assert.equal((await dispatch(app.handler, REPORT_PATH, {
+    method: "POST", body, headers: { authorization }, sendOrigin: false,
+  })).statusCode, 204);
+  assert.equal(getRun(db, reserved.id)?.report_id, body.report_id);
+  assert.equal(stream.messages<StreamMessage>()[0]?.type, "change");
+  assert.equal((await dispatch(app.handler, "/api/now", { headers: { authorization } })).statusCode, 401);
+});
+
+test("a configured thread-link adapter exposes the selected run and drawer link", async (t) => {
+  const world = databaseNowWorld(SCENARIOS.normal());
+  const f = fixture(t, world.now, (db) => seedNow(db, world), {
+    agentLink: (runtime, ref) => runtime === "T3 Code" ? `https://github.com/example/threads/${ref}` : null,
+  });
+  const snapshot = (await f.request("/api/now", f.admin)).json<NowSnapshot>();
+  const wCard = world.cards.find((c) => c.stage === "working" && c.runs.some((r) => r.kind === "work" && r.state === "running"))!;
+  const card = snapshot.cards.find((c) => c.id === wCard.id)!;
+  const expected = `https://github.com/example/threads/ref-${card.run!.id}`;
+  assert.equal(card.run?.agentUrl, expected);
+  assert.equal(card.detail.runs.find((r) => r.id === card.run?.id)?.agentUrl, expected);
+  assert.deepEqual(card.detail.actions.find((action) => action.kind === "open_agent"), {
+    kind: "open_agent", label: "Open agent thread", href: expected, enabled: true, disabledText: null,
+  });
+});
+
+test("startup consumes queued Settings tests and reports missing runtime configuration immediately", async (t) => {
+  const db = openDatabase(":memory:");
+  const admin = session(db, "checks-admin", "admin", FIXED_CLOCK);
+  const master = randomBytes(32).toString("base64");
+  const baseEnv = { APP_SECRET_KEYS: JSON.stringify({ 1: master }), APP_SECRET_KEY_VERSION: "1" };
+  const calls: { path: string; headers: Headers }[] = [];
+  const fetcher: typeof fetch = async (input, options) => {
+    assert.ok(input instanceof URL);
+    const headers = new Headers(options?.headers);
+    assert.ok(headers.has("authorization"));
+    assert.ok(options?.signal);
+    assert.ok(["error", "manual"].includes(options?.redirect ?? ""));
+    calls.push({ path: input.pathname, headers });
+    return new Response(null, { status: 204 });
+  };
+  const options = { origins: [ORIGIN], now: () => FIXED_CLOCK };
+  let app = createConfiguredApp(db, options, baseEnv, fetcher);
+  t.after(() => { app.close(); db.close(); });
+  async function snapshot() {
+    return (await dispatch(app.handler, "/api/settings", admin)).json<SettingsSnapshot>();
+  }
+  const post = (body: unknown) => dispatch(app.handler, "/api/settings/command", { ...admin, method: "POST", body });
+  const firstValue = randomBytes(24).toString("hex");
+  const secondValue = randomBytes(24).toString("hex");
+  assert.equal((await post({ command: "key.replace", connectionId: "github", key: "token", value: firstValue })).statusCode, 202);
+  assert.equal((await post({ command: "key.replace", connectionId: "runtime.t3code", key: "token", value: secondValue })).statusCode, 202);
+  let stream = await dispatch(app.handler, cursor("settings", await snapshot()), admin);
+  const run = (id: string, commandId: string) => post({ command: "test", target: "connection", id, commandId });
+  assert.equal((await run("github", "github-check")).statusCode, 202);
+  assert.equal((await run("runtime.t3code", "runtime-check")).statusCode, 202);
+  await new Promise<void>((done) => setImmediate(done));
+  let current = await snapshot();
+  assert.equal(current.connections[0].state, "connected");
+  assert.match(current.connections[1].test?.text ?? "", /runtime is not connected/);
+  assert.deepEqual(calls.map((c) => c.path), ["/user"]);
+  assert.deepEqual(stream.messages<SettingsMessage>().flatMap((m) => m.type === "change" ? [m.commandId] : []),
+    ["github-check", "github-check", "runtime-check", "runtime-check"]);
+
+  app.close();
+  enqueueOutbox(db, { kind: "settings_test", dedupe_key: "resume", payload: {
+    target: "connection", id: "runtime.t3code", keyRevision: getSecretRevision(db, "runtime.t3code.token"), commandId: "restart",
+  } }, FIXED_CLOCK);
+  const endpoint = [ORIGIN, "/readiness"].join("");
+  app = createConfiguredApp(db, options, { ...baseEnv, APP_T3CODE_HEALTH_URL: endpoint }, fetcher);
+  stream = await dispatch(app.handler, cursor("settings", await snapshot()), admin);
+  await new Promise<void>((done) => setImmediate(done));
+  current = await snapshot();
+  assert.deepEqual(current.checklist.slice(0, 2).map((item) => item.done), [true, true]);
+  assert.deepEqual(calls.map((call) => call.path), ["/user", "/readiness"]);
+  assert.equal(calls[1].headers.get("authorization"), "Bearer " + secondValue);
+  assert.ok(stream.messages<SettingsMessage>().some((m) => m.type === "change" && m.commandId === "restart"));
+  assert.ok(stream.chunks.every((chunk) => !chunk.includes(firstValue) && !chunk.includes(secondValue)));
 });

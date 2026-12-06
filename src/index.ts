@@ -1,8 +1,32 @@
 import { createServer } from "node:http";
 import { loadMasterKeys } from "./auth/index.ts";
-import { openDatabase } from "./db/index.ts";
-import { createApp } from "./server/app.ts";
+import { openDatabase, type Db } from "./db/index.ts";
+import { createAgentReports } from "./runtime/index.ts";
+import { createApp, type AppOptions } from "./server/app.ts";
 import { loadAssets } from "./server/assets.ts";
+import { createSettingsChecks } from "./server/settings-checks.ts";
+
+export function createConfiguredApp(db: Db, options: Omit<AppOptions, "bearerPost" | "masterKeys" | "settingsChecks">,
+  env: NodeJS.ProcessEnv = process.env, fetcher: typeof fetch = fetch) {
+  const masterKeys = env.APP_SECRET_KEYS !== undefined || env.APP_SECRET_KEY_VERSION !== undefined
+    ? loadMasterKeys(env) : undefined;
+  const rawSigningMaterial = env.APP_REPORT_SIGNING_KEY;
+  let reports: ReturnType<typeof createAgentReports> | undefined;
+  if (rawSigningMaterial !== undefined) {
+    const material = Buffer.from(rawSigningMaterial, "base64");
+    try {
+      if (material.length !== 32 || material.toString("base64") !== rawSigningMaterial) {
+        throw new Error("Invalid report signing key configuration.");
+      }
+      reports = createAgentReports(db, material, options.now);
+    } finally {
+      material.fill(0);
+    }
+  }
+  return createApp(db, {
+    ...options, masterKeys, bearerPost: reports?.route, settingsChecks: createSettingsChecks(env, fetcher),
+  });
+}
 
 function start(): void {
   const port = Number(process.env.PORT ?? 4317);
@@ -11,14 +35,11 @@ function start(): void {
   const authority = host.includes(":") ? `[${host}]` : host;
   const origins = process.env.APP_ORIGINS?.split(",").map((origin) => origin.trim()) ??
     [new URL("http://" + authority + ":" + port).origin];
-  const masterKeys = process.env.APP_SECRET_KEYS !== undefined || process.env.APP_SECRET_KEY_VERSION !== undefined
-    ? loadMasterKeys() : undefined;
   const asset = loadAssets(new URL("../", import.meta.url));
   const db = openDatabase(process.env.APP_DB_FILE ?? "app.db");
   try {
-    const app = createApp(db, { origins, masterKeys, timezone: process.env.APP_TIMEZONE, asset });
-    // Engine loop and runtime port integration point. Future adapters use app.write,
-    // app.setRuntimeHealth and app.completeTest. This process currently starts HTTP only.
+    const app = createConfiguredApp(db, { origins, timezone: process.env.APP_TIMEZONE, asset });
+    // Engine loop integration point. Its database writes use app.write.
     const server = createServer(app.handler);
     let stopping = false;
     function stop() {
@@ -41,9 +62,11 @@ function start(): void {
   }
 }
 
-try {
-  start();
-} catch {
-  console.error("The app could not start. Check the database, assets and startup configuration.");
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    start();
+  } catch {
+    console.error("The app could not start. Check the database, assets and startup configuration.");
+    process.exitCode = 1;
+  }
 }

@@ -44,6 +44,17 @@ function sectionFromHash(): Section {
 
 const clearPending = (key: string) => posts.clear(key);
 
+client.onAccessChange = () => {
+  form = null;
+  opener = null;
+  posts.reset();
+  for (const input of root.querySelectorAll<HTMLInputElement>("form[data-form] input")) {
+    input.value = "";
+    input.checked = false;
+  }
+  for (const select of root.querySelectorAll<HTMLSelectElement>("form[data-form] select")) select.selectedIndex = -1;
+};
+
 client.onUpdate = (ops, commandId) => {
   if (ops) {
     // Only the change that carries out a post's own command settles it and closes its form (section 6).

@@ -8,7 +8,7 @@ import {
 import { SLOT_ROLES, ROLE_COMMANDS, ROLE_DENIED, type Choices, type CommandName, type RulesDefaults, type SlotRole } from "../settings/contract.ts";
 import { projectName } from "../settings/projection.ts";
 import { isId, refuse } from "./command-error.ts";
-import { CONNECTIONS, projectRulesKey, readSettingsTests, type TestRequest } from "./settings-data.ts";
+import { CONNECTIONS, projectRulesKey, readSettingsTests, type TestOutcome, type TestRequest } from "./settings-data.ts";
 
 type Body = Record<string, unknown>;
 const COMMAND_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -203,18 +203,20 @@ commandId: string | undefined): void {
   }
 }
 
-/** Future settings test worker: record a sanitized outcome after it claims a queued check. */
-export function finishSettingsTest(db: Db, id: number, passed: boolean, at: number, expired = false): string | undefined {
+/** Record a sanitized outcome from the worker or the queue deadline. */
+export function finishSettingsTest(db: Db, id: number, outcome: TestOutcome, at: number): string | undefined {
+  const expired = outcome === "test_timeout";
+  const passed = outcome === "passed";
   const row = getOutbox(db, id);
   if (!row || row.kind !== "settings_test" ||
     (expired ? !["pending", "sending", "unknown"].includes(row.state) : row.state !== "sending")) return;
   const request = JSON.parse(row.payload) as TestRequest;
   const finishedAt = Math.max(at, row.created_at);
   if (!moveOutbox(db, id, row.state, passed ? "sent" : "failed", {
-    sent_at: finishedAt, ...(expired ? { last_error: "test_timeout" } : {}),
+    sent_at: finishedAt, last_error: passed ? null : outcome,
   })) return;
-  if (!expired && request.target === "server" && typeof request.id === "number") {
-    setHostState(db, request.id, passed ? "online" : "offline");
+  if (passed && request.target === "server" && typeof request.id === "number") {
+    setHostState(db, request.id, "online");
   }
   return request.commandId;
 }

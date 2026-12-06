@@ -76,8 +76,10 @@ The default database is `app.db` and the default listener is loopback. Set `APP_
 address and `APP_ORIGINS` to a comma-separated list of exact public origins when using a reverse proxy.
 Set `APP_TIMEZONE` to override `display_timezone`, which the server reads at startup and defaults to UTC.
 Sign in with a same-origin JSON POST to `/api/auth/session` to get the cookie before loading the screens.
-ADR 0002 keeps the HTML and assets behind authentication. This task supplies the sign-in API and the
-existing offline bootstrap. An interactive sign-in form is outside the screen work in this task.
+ADR 0002 keeps the HTML and assets behind authentication. Agent report intake uses the separate
+scoped bearer credentials in [ADR 0003](../adr/0003-agent-reports.md) when `APP_REPORT_SIGNING_KEY`
+is configured. Supply the dedicated signing key as 32 bytes encoded in base64. The browser sign-in
+API and offline bootstrap serve their existing roles.
 
 - The process owns the database connection. Future engine and runtime adapters should use
   `app.write` for each transaction and `app.setRuntimeHealth` for published health. Maintenance
@@ -93,3 +95,6 @@ existing offline bootstrap. An interactive sign-in form is outside the screen wo
 - Batch commands accept `add` and `remove` with a card id, using the engine's membership rules.
   Tests write the existing sample scenarios through SQLite constraints, including full commit SHAs,
   unique pull requests and run attempts, and a start time for starting runs.
+
+- A snapshot with a new access revision erases decision-note drafts and closes their editor. A
+  refresh with the same access revision keeps the draft.

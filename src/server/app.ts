@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type MasterKeys } from "../auth/index.ts";
+import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type KeyTest, type MasterKeys } from "../auth/index.ts";
 import { RequestError } from "../auth/http.ts";
 import { all, getSettingValue, type Db } from "../db/index.ts";
 import type { Choices } from "../settings/contract.ts";
@@ -9,7 +9,9 @@ import { createLiveData } from "./live-data.ts";
 import { batchCommand, decide } from "./now-commands.ts";
 import type { AgentLink } from "./now-view.ts";
 import { finishSettingsTest, settingsCommand, settingsCommandId } from "./settings-commands.ts";
-import { CONNECTIONS, DEFAULT_CHOICES } from "./settings-data.ts";
+import type { SettingsChecks } from "./settings-checks.ts";
+import { CONNECTIONS, DEFAULT_CHOICES, type TestOutcome } from "./settings-data.ts";
+import { createSettingsWorker } from "./settings-worker.ts";
 
 const SETTINGS_COMMAND = "/api/settings/command";
 const NOW_COMMAND = /^\/api\/(needs|batches)\/([1-9][0-9]*)\/(decide|command)$/;
@@ -21,6 +23,7 @@ export interface AppOptions extends HttpOptions {
   choices?: Choices;
   asset?: (url: string) => { type: string; body: string | Buffer } | undefined;
   agentLink?: AgentLink;
+  settingsChecks?: SettingsChecks;
 }
 
 export function createApp(db: Db, options: AppOptions) {
@@ -28,10 +31,13 @@ export function createApp(db: Db, options: AppOptions) {
   const timezone = options.timezone ?? getSettingValue<string>(db, "display_timezone") ?? "UTC";
   const choices = options.choices ?? DEFAULT_CHOICES;
   const live = createLiveData(db, { now, timezone, choices, agentLink: options.agentLink });
-  // The runtime ports are added at the process entry point when available. The HTTP process
-  // uses this store only for replacement, and publishes test requests to the existing outbox.
-  const keyStore = options.masterKeys && createKeyStore(db, options.masterKeys,
-    new Map(CONNECTIONS.map((c) => [c.secretName, () => false])), now);
+  const keyStore = options.masterKeys && createKeyStore(db, options.masterKeys, new Map<string, KeyTest | undefined>([
+    [CONNECTIONS[0].secretName, options.settingsChecks?.github],
+    [CONNECTIONS[1].secretName, options.settingsChecks?.runtime],
+  ]), now);
+  const worker = options.settingsChecks && createSettingsWorker(db, {
+    checks: options.settingsChecks, keys: keyStore, write: live.write, finish: completeTest,
+  });
 
   const handler = createAuthenticatedHandler(db, {
     ...options, appWriteRole: (path) => path === SETTINGS_COMMAND ? "viewer" : "operator",
@@ -63,6 +69,7 @@ export function createApp(db: Db, options: AppOptions) {
         } else {
           const id = settingsCommandId(body);
           live.write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id), id);
+          if (body.command === "test") void worker?.wake();
         }
       });
     }
@@ -79,20 +86,22 @@ export function createApp(db: Db, options: AppOptions) {
     end(res, 404);
   });
 
-  function completeTest(id: number, passed: boolean, expired = false): void {
+  function completeTest(id: number, outcome: TestOutcome): void {
     let commandId: string | undefined;
-    live.write(() => { commandId = finishSettingsTest(db, id, passed, now(), expired); }, () => commandId);
+    live.write(() => { commandId = finishSettingsTest(db, id, outcome, now()); }, () => commandId);
   }
 
   function tick(): void {
     const cutoff = now() - TEST_TIMEOUT_MS;
     const overdue = all<{ id: number }>(db, `SELECT id FROM outbox WHERE kind = 'settings_test'
       AND state IN ('pending', 'sending', 'unknown') AND created_at <= :cutoff ORDER BY id`, { cutoff });
-    for (const row of overdue) completeTest(row.id, false, true);
+    for (const row of overdue) completeTest(row.id, "test_timeout");
     live.tick();
+    void worker?.wake();
   }
 
   const timer = setInterval(tick, BEAT_MS).unref();
+  void worker?.wake();
   return {
     handler,
     /** Integration point for future engine, task-source and runtime work. */
@@ -102,6 +111,7 @@ export function createApp(db: Db, options: AppOptions) {
     tick,
     close() {
       clearInterval(timer);
+      worker?.close();
       live.close();
     },
   };

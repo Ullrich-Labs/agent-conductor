@@ -64,6 +64,15 @@ async function call<T>(operation: () => T | Promise<T>): Promise<T> {
   }
 }
 
+/** Health checks need only the health operation of a T3 Code bridge. */
+export function checkT3CodeHealth(transport: Pick<T3CodeTransport, "checkHealth">): Promise<{ readonly available: boolean }> {
+  return call(async () => {
+    const available = await transport.checkHealth();
+    if (typeof available !== "boolean") throw new RuntimeError("unclear");
+    return { available };
+  });
+}
+
 export class T3CodeRuntime implements AgentRuntime {
   readonly #transport: T3CodeTransport;
   readonly #readReport: ReportReader;
@@ -118,10 +127,6 @@ export class T3CodeRuntime implements AgentRuntime {
   }
 
   health(): Promise<{ readonly available: boolean }> {
-    return call(async () => {
-      const available = await this.#transport.checkHealth();
-      if (typeof available !== "boolean") throw new RuntimeError("unclear");
-      return { available };
-    });
+    return checkT3CodeHealth(this.#transport);
   }
 }

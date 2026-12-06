@@ -5,12 +5,12 @@ import type { Choices, ConnectionView, RulesDefaults, TestTarget, TestView } fro
 export const CONNECTIONS = [
   {
     id: "github", kind: "github", name: "GitHub", secretName: "github.token", label: "Token",
-    okLine: "Can read and write issues and read pull requests.",
+    okLine: "The token can authenticate with GitHub.",
     setupLine: "Add a token that can read and write issues and read pull requests.",
   },
   {
     id: "runtime.t3code", kind: "agent_runtime", name: "Agent runtime: T3 Code", secretName: "runtime.t3code.token",
-    label: "Access token", okLine: "The runtime is ready to start and watch runs.",
+    label: "Access token", okLine: "The runtime health endpoint is reachable.",
     setupLine: "Add the runtime's access token.",
   },
 ] as const satisfies readonly {
@@ -36,6 +36,18 @@ export interface TestRequest {
   keyRevision: number | null;
   commandId?: string;
 }
+
+const TEST_MESSAGES = {
+  passed: "The check passed.",
+  failed: "The check failed.",
+  test_timeout: "The check timed out.",
+  runtime_not_connected: "The agent runtime is not connected. Configure its health endpoint.",
+  server_check_not_connected: "Configure the runtime’s server health endpoint to test this server.",
+  key_unavailable: "The key required for this check is unavailable.",
+  superseded: "The key changed before the check could run. Test again.",
+} as const;
+
+export type TestOutcome = keyof typeof TEST_MESSAGES;
 
 export interface TestRow {
   id: number;
@@ -70,7 +82,8 @@ export function testView(row: TestRow | null | undefined): TestView | null {
   if (row.sent_at === null) return { state: "running", startedAt: row.created_at, finishedAt: null, text: "Testing…" };
   return {
     state: row.state === "sent" ? "passed" : "failed", startedAt: row.created_at, finishedAt: row.sent_at,
-    text: row.state === "sent" ? "The check passed."
-      : row.last_error === "test_timeout" ? "The check timed out." : "The check failed.",
+    text: row.state === "sent" ? TEST_MESSAGES.passed
+      : row.last_error && Object.hasOwn(TEST_MESSAGES, row.last_error)
+        ? TEST_MESSAGES[row.last_error as TestOutcome] : TEST_MESSAGES.failed,
   };
 }

@@ -150,6 +150,7 @@ test("agent reports upgrade a database with the main branch's blocked dependency
   assert.deepEqual(rows(upgraded, "SELECT version, name, applied_at FROM schema_migration WHERE version >= 6 ORDER BY version"), [
     { version: 6, name: "blocked-entry-dependencies", applied_at: 1 },
     { version: 7, name: "agent-reports", applied_at: 2 },
+    { version: 8, name: "settings-test-outbox", applied_at: 2 },
   ]);
   assert.equal(getRun(upgraded, 1)?.result, JSON.stringify({ summary: "Existing result" }));
   assert.equal(getRun(upgraded, 1)?.report_applied_at, null);

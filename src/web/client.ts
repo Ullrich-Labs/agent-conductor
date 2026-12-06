@@ -50,6 +50,8 @@ export class LiveClient<S extends LiveSnapshot, O> {
    * message's `commandId` if it has one.
    */
   onUpdate: (ops: readonly O[] | null, commandId?: string | null) => void = () => {};
+  /** Clear local input before rendering a different session or role revision. */
+  onAccessChange: () => void = () => {};
 
   private streamNo = 0;
   private current: number | null = null;
@@ -74,6 +76,7 @@ export class LiveClient<S extends LiveSnapshot, O> {
   snapshotArrived(snapshot: S): void {
     if (!this.snapshotPending) return;
     this.snapshotPending = false;
+    if (this.state && this.state.viewer.access !== snapshot.viewer.access) this.onAccessChange();
     this.state = snapshot;
     this.view = "board";
     this.clockOffset = snapshot.serverTime - this.now();
@@ -213,6 +216,8 @@ export class LiveClient<S extends LiveSnapshot, O> {
 
   private signIn(): void {
     this.closeCurrent();
+    if (this.state) this.onAccessChange();
+    this.state = null;
     this.view = "sign_in";
     this.onUpdate(null);
   }
