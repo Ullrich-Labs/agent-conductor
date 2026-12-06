@@ -143,6 +143,7 @@ test("agent reports upgrade a database with the main branch's blocked dependency
     INSERT INTO card_dependency (card_id, depends_on_card_id, created_at) VALUES (1, 2, 0);
     INSERT INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at, dependency_ids)
       VALUES (1, 'blocked', 'test', 1, 0, 0, '[2]');
+    INSERT INTO outbox (kind, dedupe_key, payload, created_at) VALUES ('alert', 'prior', '{}', 0);
   `);
   previous.close();
 
@@ -152,9 +153,13 @@ test("agent reports upgrade a database with the main branch's blocked dependency
     { version: 6, name: "blocked-entry-dependencies", applied_at: 1 },
     { version: 7, name: "agent-reports", applied_at: 2 },
     { version: 8, name: "settings-test-outbox", applied_at: 2 },
+    { version: 9, name: "engine-loop-owner", applied_at: 2 },
   ]);
   assert.equal(getRun(upgraded, 1)?.result, JSON.stringify({ summary: "Existing result" }));
   assert.equal(getRun(upgraded, 1)?.report_applied_at, null);
+  assert.deepEqual(rows(upgraded, "SELECT dedupe_key, state, lookup_attempts FROM outbox"), [
+    { dedupe_key: "prior", state: "pending", lookup_attempts: 0 },
+  ]);
   assert.deepEqual(rows(upgraded, "SELECT card_id, dependency_ids FROM needs_owner"), [{ card_id: 1, dependency_ids: "[2]" }]);
   assert.throws(() => upgraded.exec("UPDATE needs_owner SET card_id = 3"), /a blocked entry names dependencies of its own card/);
   healthy(upgraded);

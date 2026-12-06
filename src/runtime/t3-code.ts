@@ -33,13 +33,13 @@ export class T3CodeTransportError extends Error {
 
 /** Boundary for a T3 Code HTTP/CLI bridge. The bridge owns durable launch and message deduplication. */
 export abstract class T3CodeTransport {
-  abstract ensureRun(request: RuntimeStart): Promise<string>;
-  abstract sendToRun(reference: string, message: string, dedupeKey: string): Promise<void>;
-  abstract wasSentToRun(reference: string, dedupeKey: string): Promise<boolean>;
-  abstract readRun(reference: string): Promise<T3CodeRun>;
-  abstract findRun(launchKey: string): Promise<T3CodeRun | undefined>;
-  abstract stopRun(reference: string): Promise<void>;
-  abstract checkHealth(): Promise<boolean>;
+  abstract ensureRun(request: RuntimeStart, signal?: AbortSignal): Promise<string>;
+  abstract sendToRun(reference: string, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void>;
+  abstract wasSentToRun(reference: string, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
+  abstract readRun(reference: string, signal?: AbortSignal): Promise<T3CodeRun>;
+  abstract findRun(launchKey: string, signal?: AbortSignal): Promise<T3CodeRun | undefined>;
+  abstract stopRun(reference: string, signal?: AbortSignal): Promise<void>;
+  abstract checkHealth(signal?: AbortSignal): Promise<boolean>;
 }
 
 function observation(run: T3CodeRun): RuntimeObservation {
@@ -66,9 +66,9 @@ async function call<T>(operation: () => T | Promise<T>): Promise<T> {
 }
 
 /** Health checks need only the health operation of a T3 Code bridge. */
-export function checkT3CodeHealth(transport: Pick<T3CodeTransport, "checkHealth">): Promise<{ readonly available: boolean }> {
+export function checkT3CodeHealth(transport: Pick<T3CodeTransport, "checkHealth">, signal?: AbortSignal): Promise<{ readonly available: boolean }> {
   return call(async () => {
-    const available = await transport.checkHealth();
+    const available = await transport.checkHealth(signal);
     if (typeof available !== "boolean") throw new RuntimeError("unclear");
     return { available };
   });
@@ -98,29 +98,29 @@ export class T3CodeRuntime implements AgentRuntime {
     this.#readReport = readReport;
   }
 
-  async start(request: RuntimeStart): Promise<RuntimeHandle> {
+  async start(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle> {
     return call(async () => {
-      const reference = await this.#transport.ensureRun(request);
+      const reference = await this.#transport.ensureRun(request, signal);
       if (typeof reference !== "string" || !reference) throw new RuntimeError("unclear");
       return { reference, launchKey: request.launchKey };
     });
   }
 
-  send(handle: RuntimeHandle, message: string, dedupeKey: string): Promise<void> {
-    return call(() => this.#transport.sendToRun(handle.reference, message, dedupeKey));
+  send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void> {
+    return call(() => this.#transport.sendToRun(handle.reference, message, dedupeKey, signal));
   }
 
-  wasSent(handle: RuntimeHandle, dedupeKey: string): Promise<boolean> {
+  wasSent(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal): Promise<boolean> {
     return call(async () => {
-      const sent = await this.#transport.wasSentToRun(handle.reference, dedupeKey);
+      const sent = await this.#transport.wasSentToRun(handle.reference, dedupeKey, signal);
       if (typeof sent !== "boolean") throw new RuntimeError("unclear");
       return sent;
     });
   }
 
-  status(handle: RuntimeHandle): Promise<RuntimeObservation> {
+  status(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeObservation> {
     return call(async () => {
-      const run = await this.#transport.readRun(handle.reference);
+      const run = await this.#transport.readRun(handle.reference, signal);
       if (run?.reference !== handle.reference) throw new RuntimeError("unclear");
       return observation(run);
     });
@@ -130,19 +130,19 @@ export class T3CodeRuntime implements AgentRuntime {
     return call(() => this.#readReport(handle.launchKey));
   }
 
-  cancel(handle: RuntimeHandle): Promise<void> {
-    return call(() => this.#transport.stopRun(handle.reference));
+  cancel(handle: RuntimeHandle, signal?: AbortSignal): Promise<void> {
+    return call(() => this.#transport.stopRun(handle.reference, signal));
   }
 
-  list(launchKey: string): Promise<readonly RuntimeRun[]> {
+  list(launchKey: string, signal?: AbortSignal): Promise<readonly RuntimeRun[]> {
     return call(async () => {
-      const run = await this.#transport.findRun(launchKey);
+      const run = await this.#transport.findRun(launchKey, signal);
       if (run === undefined) return [];
       return [{ handle: { launchKey, reference: run.reference }, observation: observation(run) }];
     });
   }
 
-  health(): Promise<{ readonly available: boolean }> {
-    return checkT3CodeHealth(this.#transport);
+  health(signal?: AbortSignal): Promise<{ readonly available: boolean }> {
+    return checkT3CodeHealth(this.#transport, signal);
   }
 }

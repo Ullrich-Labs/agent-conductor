@@ -56,9 +56,9 @@ listener. The sample server serves sample app data. The runtime's result reader 
 `createAgentReports(...).result` directly.
 
 Report intake records the receipt and payload in the run row and returns HTTP 204 once that
-transaction commits. The loop must read `createAgentReports(...).pending()` across all run
-states. In one transaction, load the current view, pass `reportedFact(report)` to `apply`,
-record the engine outcome, and call `markApplied(report.report_id)`. A cancellation can close
+transaction commits. The loop reads pending receipts across all run states.
+In one transaction it loads the current view, passes `reportedFact(report)` to `apply`,
+records the engine outcome, and sets `report_applied_at`. A cancellation can close
 the run between receipt and consumption. Still pass the report to `apply` and follow the
 engine's late-event rule. The outcome is `late` with no card or run state changes. Record the
 late audit if intake did not already record it, then mark the report consumed. An engine
@@ -70,6 +70,16 @@ with the receipt. The converter tells the engine those findings are already pres
 blocked report for an open run uses the engine's run-failure handling. Findings from stale
 reviews stay in history. Fix runs receive only findings from reviews that counted.
 
-The live engine loop and the run transport remain integration work. The startup Settings consumer
-uses the health operation of the T3 Code adapter with a configured bridge health URL. The report
-route is mounted when a dedicated report signing key is configured.
+The server starts the engine when `APP_T3CODE_TRANSPORT_MODULE` names a trusted local
+module exporting `createTransport(host)`. The factory receives the selected host row and
+returns a `T3CodeTransport` that satisfies the durable lookup and delivery contract above.
+The T3 Code CLI commands listed earlier do not supply that contract. Each configured host
+gets its own adapter. The bridge maps the runtime start request's repository to its project.
+The adapter uses its configured model defaults unless the engine supplies a provider-qualified
+model name such as `provider/model`.
+
+When the transport is configured, set `APP_REPORT_SIGNING_KEY` and put the origin reachable
+by agents first in `APP_ORIGINS`. The server gives the bridge the report URL and run credential
+in the private reporting field of the start request. The same signing key also enables intake
+when the server runs without a transport. The Settings health check keeps its own configured
+bridge health URL.

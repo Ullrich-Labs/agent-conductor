@@ -7,6 +7,10 @@
 - A definite refusal can arrive after the start deadline moved the run to `unknown`. The engine preserves the refusal class so a permanent refusal still goes to the owner.
 - The safety check uses the existing task-source cursor and replacement-PR query. Task access facts now open or resolve an entry through the pure engine, since the task source already emits those facts.
 - Settings producers pass `HostChanged` for newly eligible capacity and call `wake()` after other committed changes. Routing and deadline overrides can be supplied through the policy reader.
-- Run and alert keys come from the stored installation and row IDs. Runtime observations supply stable IDs, with an injectable ID for a conclusive missing-agent observation.
+- Run and alert keys come from the stored installation and row IDs. The runtime supplies stable observation IDs and an authoritative lookup by launch key, including ended runs.
 - Slice 1 enqueues issue comments and labels through `enqueueStatus`. The caller supplies the text or label and a stable action key. A newer label intent supersedes older pending writes for that issue and label. If an older delivery is unclear, the sender reconciles it first. Merge delivery belongs to slice 2.
 - The loop bounds each port call to 30 seconds by default and sends an abort signal on timeout or shutdown. Delivery timeouts are recorded as unclear. GitHub comment retries reuse the existing marker and depend on the provider exposing accepted comments to lookup.
+
+- A fix starts a new logical run with the parent handle as its resume target. Report reminders reuse their outbox dedupe key and reconcile with the runtime's delivery check. An unavailable lookup leaves the run in the engine's owner-review path.
+- The run row is the report inbox. Receipt consumption, engine changes, and the applied marker commit together. Closed runs retain their state when a report is consumed.
+- Settings test actions use their existing worker. Lease recovery and due-action selection leave those rows alone.

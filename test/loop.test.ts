@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,9 +7,10 @@ import test from "node:test";
 import * as db from "../src/db/index.ts";
 import { defaultPolicy } from "../src/engine/index.ts";
 import {
-  buildView, EngineLoop, systemClock, type AgentRuntime, type AgentSend, type AgentStart, type AgentStatus, type AgentTarget,
+  buildView, EngineLoop, systemClock, type AgentRuntime, type RuntimeRun, type RuntimeStart,
   type Clock, type Delivery, type LoopOptions, type Notifier, type TaskSource,
 } from "../src/loop/index.ts";
+import { FakeT3CodeTransport, RuntimeError, T3CodeRuntime, T3CodeTransportError } from "../src/runtime/index.ts";
 import type { Checkpoint } from "../src/loop/outbox.ts";
 import type { TaskSourceBatch } from "../src/task-source/index.ts";
 
@@ -43,53 +45,73 @@ const emptyTasks = (): TaskSourceBatch => ({
 class FakeRuntime implements AgentRuntime {
   calls: string[] = [];
   agents = new Map<string, string>();
-  reports = new Map<string, unknown>();
+  sentKeys = new Set<string>();
   statusCalls = 0;
   unclearFix = false;
-  onStart?: (request: AgentStart, key: string) => Delivery<string> | Promise<Delivery<string>>;
-  onStatus?: (target: AgentTarget, key: string) => AgentStatus | Promise<AgentStatus>;
+  onStart?: (request: RuntimeStart, key: string) => Delivery<string> | Promise<Delivery<string>>;
+  onLookup?: (key: string) => readonly RuntimeRun[] | Promise<readonly RuntimeRun[]>;
   onCancel?: () => Promise<Delivery>;
 
-  start: AgentRuntime["start"] = async (request, key) => {
-    this.calls.push(`start:${key}`);
-    if (this.onStart !== undefined) return this.onStart(request, key);
-    return this.create(key);
+  start: AgentRuntime["start"] = async (request) => {
+    const { launchKey: key } = request;
+    this.calls.push(`${request.resume ? "fix" : "start"}:${key}`);
+    const reply = this.onStart ? await this.onStart(request, key) : this.create(key, request.resume?.reference);
+    if (this.unclearFix && request.resume) throw new RuntimeError("unclear");
+    if (reply.state === "unclear") throw new RuntimeError("unclear");
+    if (reply.state === "refused") throw new RuntimeError(reply.error_class === "permanent" ? "permanent" : "refused");
+    return { launchKey: key, reference: reply.value };
   };
 
-  create(key: string): Delivery<string> {
+  create(key: string, ref = `agent-${this.agents.size + 1}`): Delivery<string> {
     assert.equal(this.agents.has(key), false, "the runtime received a second start for one run");
-    const ref = `agent-${this.agents.size + 1}`;
     this.agents.set(key, ref);
     return sent(ref);
   }
 
-  async send(message: AgentSend, key: string): Promise<Delivery<string>> {
-    this.calls.push(`${message.kind}:${key}`);
-    const ref = message.request.external_ref ?? "agent";
-    if (message.kind === "fix") {
-      this.agents.set(key, ref);
-      if (this.unclearFix) return { state: "unclear" };
-    }
-    return sent(ref);
-  }
-
-  status: AgentRuntime["status"] = async (target, action) => {
-    this.statusCalls++;
-    const key = action?.key ?? target.launch_key;
-    if (action !== undefined) this.calls.push(`lookup:${key}`);
-    if (this.onStatus !== undefined) return this.onStatus(target, key);
-    const external_ref = this.agents.get(key);
-    return external_ref === undefined ? { state: "not_found" }
-      : { state: "found", value: { external_ref, status: "active", observation_id: `active:${key}` } };
+  send: AgentRuntime["send"] = async (_handle, message, key) => {
+    assert.match(message, /report/);
+    this.calls.push(`report:${key}`);
+    this.sentKeys.add(key);
   };
 
-  async result(target: AgentTarget) { return this.reports.get(target.launch_key) ?? null; }
-  async list() { return []; }
-  health: AgentRuntime["health"] = async () => "online";
-  async cancel(target: AgentTarget): Promise<Delivery> {
-    this.calls.push(`cancel:${target.launch_key}`);
-    return this.onCancel === undefined ? sent(undefined) : this.onCancel();
+  wasSent: AgentRuntime["wasSent"] = async (handle, key) => {
+    this.calls.push(`delivered:${handle.launchKey}:${key}`);
+    return this.sentKeys.has(key);
+  };
+
+  status: AgentRuntime["status"] = async (handle) => {
+    this.statusCalls++;
+    return { status: "running", id: `active:${handle.launchKey}` };
+  };
+
+  observe(launchKey: string, status: RuntimeRun["observation"]["status"] = "running"): RuntimeRun[] {
+    const reference = this.agents.get(launchKey);
+    return reference === undefined ? [] : [{
+      handle: { launchKey, reference }, observation: { status, id: `${status}:${launchKey}` },
+    }];
   }
+
+  list: AgentRuntime["list"] = async (key) => {
+    this.calls.push(`lookup:${key}`);
+    return this.onLookup === undefined ? this.observe(key) : this.onLookup(key);
+  };
+
+  async result(): Promise<never> { throw new Error("The loop must consume the run inbox."); }
+  health: AgentRuntime["health"] = async () => ({ available: true });
+  cancel: AgentRuntime["cancel"] = async (target) => {
+    this.calls.push(`cancel:${target.launchKey}`);
+    const reply = await this.onCancel?.();
+    if (reply?.state === "unclear") throw new RuntimeError("unclear");
+    if (reply?.state === "refused") throw new RuntimeError(reply.error_class === "permanent" ? "permanent" : "refused");
+  };
+}
+
+function persistReport(conn: db.Db, run: db.RunRow, result: object) {
+  const id = randomUUID();
+  const late = !db.isOpenRunState(run.state);
+  db.writeRunReport(conn, run.id, id, Buffer.alloc(32), result, late);
+  db.recordEvent(conn, { kind: late ? "RunReportedLate" : "RunReported", at: 1_000, actor: "agent", card_id: run.card_id, run_id: run.id });
+  return id;
 }
 
 function fixture(conn: db.Db, clock: FakeClock, limit = 1) {
@@ -233,10 +255,9 @@ test("an unclear start holds its slot through uncertain lookups and creates a ne
         if (found) runtime.create(key);
         throw new Error("lost reply");
       };
-      runtime.onStatus = (_target, key) => {
-        if (uncertain) return { state: "unclear" };
-        return found ? { state: "found", value: { external_ref: runtime.agents.get(key)!, status: "active", observation_id: "found" } }
-          : { state: "not_found" };
+      runtime.onLookup = (key) => {
+        if (uncertain) throw new RuntimeError("unclear");
+        return runtime.observe(key);
       };
       const { loop, errors } = setup(conn, clock, runtime);
       startBatch(loop, batchId);
@@ -282,7 +303,7 @@ test("event and deadline wakes run before the safety interval, which recovers a 
   await drain();
   assert.equal(db.listOpenNeedsOwner(conn)[0]?.kind, "run_overdue");
   assert.equal(runtime.statusCalls, 0);
-  runtime.reports.set(work.launch_key, { pr_number: 2, head_sha: SHA1, summary: "Work finished" });
+  persistReport(conn, work, { pr_number: 2, head_sha: SHA1, summary: "Work finished" });
   clock.advance(50);
   await drain();
   assert.equal(db.getRun(conn, work.id)?.state, "succeeded");
@@ -556,16 +577,16 @@ test("hung port calls time out, and shutdown aborts calls that ignore the signal
   let healthChecks = 0;
   let alertSends = 0;
   let taskReads = 0;
-  let resolveStart!: (delivery: Delivery<string>) => void;
-  runtime.start = (_request, _key, signal) => {
+  let resolveStart!: (value: string) => void;
+  runtime.start = (request, signal) => {
     startSignal = signal;
-    return new Promise((resolve) => { resolveStart = resolve; });
+    return new Promise((resolve) => { resolveStart = (reference) => resolve({ launchKey: request.launchKey, reference }); });
   };
-  runtime.status = (_target, _action, signal) => {
+  runtime.list = (_key, signal) => {
     lookupSignal = signal;
     return new Promise(() => {});
   };
-  runtime.health = (_host, signal?: AbortSignal) => {
+  runtime.health = (signal) => {
     healthChecks++;
     healthSignal = signal;
     return new Promise(() => {});
@@ -609,7 +630,7 @@ test("hung port calls time out, and shutdown aborts calls that ignore the signal
   assert.equal(healthSignal?.aborted, true);
   assert.equal(commentSignal?.aborted, true);
   assert.equal(db.getOutbox(conn, comment)?.state, "unknown");
-  resolveStart(sent("late"));
+  resolveStart("late");
   await drain();
   assert.equal(db.getRun(conn, run.id)?.external_ref, null);
   assert.equal(clock.timers.size, 0);
@@ -622,11 +643,10 @@ test("an async error handler can reject while the safety check continues", async
   const { worker } = fixture(conn, clock);
   const runtime = new FakeRuntime();
   let calls = 0;
-  runtime.health = async (host) => {
-    if (host === worker) throw new Error("host unavailable");
-    return "online";
-  };
+  const unavailable = new FakeRuntime();
+  unavailable.health = async () => { throw new Error("host unavailable"); };
   const { loop } = setup(conn, clock, runtime, {
+    runtime: (id) => id === worker ? unavailable : runtime,
     onError: async () => { calls++; throw new Error("error handler failed"); },
   });
   loop.start();
@@ -704,19 +724,24 @@ test("start reconciliation applies a persisted report even if an observation alr
   const conn = db.openDatabase(":memory:");
   const { batchId, first } = fixture(conn, clock);
   const runtime = new FakeRuntime();
-  runtime.onStart = (request, key) => {
-    runtime.create(key);
-    if (request.kind !== "work") return sent(runtime.agents.get(key)!);
-    runtime.reports.set(key, { pr_number: 2, head_sha: SHA1, summary: "Persisted before the reply arrived" });
+  const { loop } = setup(conn, clock, runtime);
+  runtime.onStart = (_request, key) => {
+    const reply = runtime.create(key);
+    const work = db.getRunByLaunchKey(conn, key)!;
+    if (work.kind !== "work") return reply;
+    loop.accept({ type: "RunObserved", run_id: work.id, observation_id: "early", status: "active" });
     return { state: "unclear" };
   };
-  const { loop } = setup(conn, clock, runtime);
-  runtime.onStatus = (target, key) => {
+  let returned!: () => void;
+  runtime.onLookup = async (key) => {
+    await new Promise<void>((resolve) => { returned = resolve; });
     const work = db.getRunByLaunchKey(conn, key)!;
-    loop.accept({ type: "RunObserved", run_id: work.id, observation_id: "early", status: "active" });
-    return { state: "found", value: { ...target, external_ref: runtime.agents.get(key)!, status: "idle", observation_id: "found" } };
+    persistReport(conn, work, { pr_number: 2, head_sha: SHA1, summary: "Persisted during keyed lookup" });
+    return runtime.observe(key, "idle");
   };
   startBatch(loop, batchId);
+  await drain();
+  returned();
   await drain();
   const [work] = db.listCardRuns(conn, first);
   assert.equal(work?.state, "succeeded");
@@ -728,13 +753,13 @@ test("start reconciliation applies a persisted report even if an observation alr
   conn.close();
 });
 
-test("the safety check applies reports from unknown runs without treating generic status as start lookup", async () => {
+test("the inbox applies reports from unknown runs even when runtime lookup is unavailable", async () => {
   const clock = new FakeClock();
   const conn = db.openDatabase(":memory:");
   const { batchId, first } = fixture(conn, clock);
   const runtime = new FakeRuntime();
-  runtime.onStart = (request, key) => request.kind === "work" ? { state: "unclear" } : runtime.create(key);
-  runtime.status = async (_target, action) => action === undefined ? { state: "not_found" } : { state: "unclear" };
+  runtime.onStart = (_request, key) => key.includes(":work:") ? { state: "unclear" } : runtime.create(key);
+  runtime.onLookup = () => { throw new RuntimeError("unclear"); };
   const { loop } = setup(conn, clock, runtime);
   startBatch(loop, batchId);
   await drain();
@@ -743,7 +768,7 @@ test("the safety check applies reports from unknown runs without treating generi
   clock.advance(100);
   await drain();
   assert.equal(db.getRun(conn, work.id)?.state, "unknown");
-  runtime.reports.set(work.launch_key, { pr_number: 2, head_sha: SHA1, summary: "Recovered by safety check" });
+  persistReport(conn, work, { pr_number: 2, head_sha: SHA1, summary: "Recovered from the inbox" });
   clock.advance(100);
   await drain();
   assert.equal(db.getRun(conn, work.id)?.state, "succeeded");
@@ -967,7 +992,7 @@ test("confirming a missing start cancels its old outbox row and stops polling", 
     initial = false;
     return { state: "unclear" };
   };
-  runtime.onStatus = () => ({ state: "unclear" });
+  runtime.onLookup = () => { throw new RuntimeError("unclear"); };
   const { loop } = setup(conn, clock, runtime, { maxLookupAttempts: 1 });
   startBatch(loop, batchId);
   await drain();
@@ -985,6 +1010,123 @@ test("confirming a missing start cancels its old outbox row and stops polling", 
   await drain();
   assert.equal(calls(), 2);
   assert.notEqual(db.getOpenRun(conn, first)?.id, run.id);
+  await loop.stop();
+  conn.close();
+});
+
+test("an unavailable T3 lookup raises a start entry without replacing a run accepted by the bridge", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const transport = new FakeT3CodeTransport();
+  const find = transport.findRun.bind(transport);
+  const lookups: string[] = [];
+  let available = false;
+  transport.findRun = async (key) => {
+    lookups.push(key);
+    if (!available) throw new T3CodeTransportError("unsupported");
+    return find(key);
+  };
+  transport.failNextStart("lost-reply");
+  const { loop } = setup(conn, clock, new FakeRuntime(), { runtime: new T3CodeRuntime(transport, () => undefined) });
+  startBatch(loop, batchId);
+  await drain();
+  const run = db.getOpenRun(conn, first)!;
+  assert.equal(run.state, "unknown");
+  assert.equal(transport.starts, 1);
+  clock.advance(100);
+  await drain();
+  assert.equal(db.listOpenNeedsOwner(conn)[0]?.kind, "start_unclear");
+  assert.equal(db.getOpenLease(conn, run.id)?.run_id, run.id);
+  assert.equal(transport.starts, 1);
+  assert.deepEqual(lookups, [run.launch_key, run.launch_key]);
+
+  available = true;
+  clock.advance(100);
+  await drain();
+  assert.equal(running(conn, first).id, run.id);
+  assert.equal(transport.starts, 1);
+  assert.equal(db.listOpenNeedsOwner(conn).filter((need) => need.kind === "start_unclear").length, 0);
+  await loop.stop();
+  conn.close();
+});
+
+test("a reminder with a lost reply is reconciled by its original dedupe key", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const send = runtime.send;
+  runtime.send = async (...args) => {
+    await send(...args);
+    throw new RuntimeError("unclear");
+  };
+  const { loop } = setup(conn, clock, runtime);
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  loop.accept({ type: "RunObserved", run_id: run.id, observation_id: "idle", status: "idle" });
+  await drain();
+  const marker = `nudge:${run.launch_key}:1`;
+  assert.deepEqual(runtime.calls.slice(-2), [`report:${marker}`, `delivered:${run.launch_key}:${marker}`]);
+  assert.equal(db.getOutboxByKey(conn, marker)?.state, "sent");
+  await loop.stop();
+  conn.close();
+});
+
+test("the inbox records a late engine outcome without applying the report to a closed run", async (t) => {
+  for (const receivedOpen of [true, false]) {
+    await t.test(receivedOpen ? "closed after intake" : "closed before intake", async () => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:");
+      const { batchId, first } = fixture(conn, clock);
+      const runtime = new FakeRuntime();
+      const { loop } = setup(conn, clock, runtime);
+      startBatch(loop, batchId);
+      await drain();
+      const run = running(conn, first);
+      loop.accept({ type: "BatchCommand", batch_id: batchId, command: "pause" });
+      const payload = { pr_number: 8, head_sha: SHA1, summary: "Too late to count" };
+      if (receivedOpen) persistReport(conn, run, payload);
+      loop.accept({ type: "RunObserved", run_id: run.id, observation_id: "gone", status: "gone" });
+      const closed = db.getRun(conn, run.id)!;
+      assert.equal(closed.state, "failed");
+      if (!receivedOpen) persistReport(conn, closed, payload);
+      await drain();
+
+      const consumed = db.getRun(conn, run.id)!;
+      assert.equal(consumed.report_applied_at, clock.now());
+      assert.equal(consumed.state, "failed");
+      assert.equal(consumed.error_class, "gone");
+      assert.equal(consumed.head_sha, null);
+      assert.equal(db.getCard(conn, first)?.pr_number, null);
+      assert.equal(db.listCardRuns(conn, first).length, 1);
+      const events = db.listCardHistory(conn, first);
+      assert.equal(events.filter((event) => event.kind === "RunReportedLate").length, 1);
+      assert.match(events.find((event) => event.kind === "RunReported" && event.actor === "inbox")!.data!, /"outcome":"late"/);
+      if (!receivedOpen) {
+        assert.equal(consumed.result, closed.result);
+        assert.deepEqual(JSON.parse(consumed.late_report_result!), payload);
+      }
+      await loop.stop();
+      conn.close();
+    });
+  }
+});
+
+test("the engine lease recovery leaves the Settings worker's outbox rows alone", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  const records = ["settings:pending", "settings:sending"];
+  const [pending, sending] = records.map((marker) => db.enqueueOutbox(conn, {
+    kind: "settings_test", dedupe_key: marker, payload: {},
+  }, clock.now())!);
+  db.moveOutbox(conn, sending!, "pending", "sending");
+  loop.start();
+  await drain();
+  assert.equal(db.getOutbox(conn, pending!)?.state, "pending");
+  assert.equal(db.getOutbox(conn, sending!)?.state, "sending");
   await loop.stop();
   conn.close();
 });

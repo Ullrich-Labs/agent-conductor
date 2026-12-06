@@ -2,7 +2,7 @@ import { getNeedsOwner, recordEvent, recordOwnerAction, type Db } from "../db/in
 import { apply, LINK_OPTIONS, type BatchCommand, type OwnerDecision } from "../engine/index.ts";
 import { readBoardRows } from "./board-rows.ts";
 import { isId, refuse } from "./command-error.ts";
-import { writeEngineChanges } from "./engine-writes.ts";
+import { writeEngineChanges } from "../loop/changes.ts";
 import { projectRules } from "./settings-data.ts";
 
 type Body = Record<string, unknown>;

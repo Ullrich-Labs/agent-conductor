@@ -190,6 +190,8 @@ const NEED_OPTIONS: Record<NeedKind, string[]> = {
   batch_stuck: [],
   awaiting_pr: ["open_pr_on_github", "drop"],
   task_closed: ["wait_for_pr", "drop"],
+  task_issue_access: [],
+  delivery_unclear: ["acknowledge"],
 };
 
 export function needOptionIds(kind: NeedKind): readonly string[] {
@@ -198,6 +200,7 @@ export function needOptionIds(kind: NeedKind): readonly string[] {
 
 function optionLabel(kind: NeedKind, id: string): string {
   switch (id) {
+    case "acknowledge": return "Acknowledge";
     case "merge_on_github": return "Merge on GitHub";
     case "send_back": return "Send back to the worker";
     case "wait_longer": return "Wait 30 min more";

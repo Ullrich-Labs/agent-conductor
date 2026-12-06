@@ -39,19 +39,19 @@ export type ReportReader = (launchKey: string) => AgentReport | undefined;
 
 export interface AgentRuntime {
   /** The same launch key always identifies the same run, including after lost replies and cancellation. */
-  start(request: RuntimeStart): Promise<RuntimeHandle>;
+  start(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle>;
   /** Retrying an outbox dedupe key delivers at most one message to this run. */
-  send(handle: RuntimeHandle, message: string, dedupeKey: string): Promise<void>;
+  send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void>;
   /** False means the runtime can rule out acceptance, including a still-pending send. */
-  wasSent(handle: RuntimeHandle, dedupeKey: string): Promise<boolean>;
-  status(handle: RuntimeHandle): Promise<RuntimeObservation>;
+  wasSent(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
+  status(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeObservation>;
   /** The explicit agent report, if accepted by the app. */
   result(handle: RuntimeHandle): Promise<AgentReport | undefined>;
   /** Success confirms the run cannot keep executing. */
-  cancel(handle: RuntimeHandle): Promise<void>;
+  cancel(handle: RuntimeHandle, signal?: AbortSignal): Promise<void>;
   /** An empty result is definitive. An unresolved or failed lookup throws. Includes retained ended runs. */
-  list(launchKey: string): Promise<readonly RuntimeRun[]>;
-  health(): Promise<{ readonly available: boolean }>;
+  list(launchKey: string, signal?: AbortSignal): Promise<readonly RuntimeRun[]>;
+  health(signal?: AbortSignal): Promise<{ readonly available: boolean }>;
 }
 
 const FAILURE_MESSAGES = {

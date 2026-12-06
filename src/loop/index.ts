@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import { acquireLoopOwner, ownsLoop, releaseLoopOwner, renewLoopOwner } from "../db/loop-owner.ts";
 import * as db from "../db/index.ts";
 import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy } from "../engine/index.ts";
+import { readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
 import { syncProjectTasks } from "../task-source/sync.ts";
 import { callPort, type PortCall } from "./call.ts";
 import { applyFact, applyTaskFact } from "./facts.ts";
-import { enqueueTaskStatus, Outbox, targetForRun, type Checkpoint, type OutboxOptions, type TaskStatus } from "./outbox.ts";
-import type { AgentRuntime, Clock, Notifier, TaskSource } from "./ports.ts";
+import { enqueueTaskStatus, Outbox, type Checkpoint, type OutboxOptions, type TaskStatus } from "./outbox.ts";
+import type { Clock, Notifier, TaskSource } from "./ports.ts";
+import { observedStatus, RunRuntime, type RuntimeProvider } from "./runtime.ts";
 import { buildSchedule } from "./view.ts";
 
 export { buildBatch, buildSlots, buildView } from "./view.ts";
@@ -30,13 +32,12 @@ export const systemClock: Clock = {
 export interface LoopOptions {
   db: db.Db;
   clock: Clock;
-  runtime: AgentRuntime;
-  taskSource: TaskSource;
-  notifier: Notifier;
+  runtime: RuntimeProvider;
+  taskSource?: TaskSource;
+  notifier?: Notifier;
+  reporting?: OutboxOptions["reporting"];
   /** Read the latest routing and limits. The supplied installation id must remain the launch-key namespace. */
   policy?: (installationId: string) => Policy;
-  /** Stable id for a conclusive missing-agent observation when the adapter has no observation id. */
-  missingObservationId?: (launchKey: string) => string;
   safetyIntervalMs?: number;
   portTimeoutMs?: number;
   ownerLeaseMs?: number;
@@ -54,6 +55,7 @@ export class EngineLoop {
   #db: db.Db;
   #clock: Clock;
   #outbox: Outbox;
+  #runtime: RunRuntime;
   #safetyInterval: number;
   #nextSafety = 0;
   #senderRetryAt = 0;
@@ -82,9 +84,12 @@ export class EngineLoop {
       this.#assertOwner();
       return call(signal);
     });
+    this.#runtime = new RunRuntime(options.runtime, this.#call);
     const sender: OutboxOptions = {
       ...options,
       call: this.#call,
+      runtime: this.#runtime,
+      consumeReport: (run, at, ref) => this.#consumeReport(run, at, this.#policy(), ref),
       assertOwner: () => this.#assertOwner(),
       safetyIntervalMs: this.#safetyInterval,
       retryBaseMs: positive(options.retryBaseMs ?? 1_000),
@@ -153,14 +158,18 @@ export class EngineLoop {
     this.#renewAt = renewedAt + Math.floor(this.#leaseMs / 3);
   }
 
-  #acceptSafety(fact: Fact): ApplyResult {
-    const result = db.transaction(this.#db, () => {
+  #acceptObservation(fact: Extract<Fact, { type: "RunObserved" }>): void {
+    db.transaction(this.#db, () => {
       this.#shutdown!.signal.throwIfAborted();
       this.#assertOwner();
-      return this.#apply(fact, this.#clock.now(), this.#policy(), "safety");
+      const run = db.getRun(this.#db, fact.run_id);
+      if (run?.state !== "running") return;
+      const at = this.#clock.now();
+      const policy = this.#policy();
+      this.#consumeReport(run, at, policy, fact.external_ref);
+      if (db.getRun(this.#db, run.id)?.state === "running") this.#apply(fact, at, policy, "safety");
     });
     this.wake();
-    return result;
   }
 
   accept(fact: Fact, actor = "input"): ApplyResult {
@@ -269,6 +278,7 @@ export class EngineLoop {
     db.transaction(this.#db, () => {
       this.#assertOwner();
       const policy = this.#policy();
+      for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at, policy);
       for (const fact of due(db.listOpenRuns(this.#db), at)) this.#apply(fact, at, policy, "timer");
       const { views, slots, loads } = buildSchedule(this.#db);
       const result = assign(views.map((view) => want(view, policy)), slots, loads, policy);
@@ -276,38 +286,32 @@ export class EngineLoop {
     });
   }
 
+  #consumeReport(run: db.RunRow, at: number, policy: Policy, externalRef?: string): void {
+    if (run.report_id === null || run.report_applied_at !== null) return;
+    const fact = reportedFact(readStoredAgentReport(run));
+    const result = this.#apply({ ...fact, external_ref: externalRef }, at, policy, "inbox");
+    if (result.reason === "late" && run.late_report_result === null) {
+      db.recordEvent(this.#db, { kind: "RunReportedLate", actor: "engine", at, card_id: run.card_id, run_id: run.id });
+    }
+    db.markRunReportApplied(this.#db, run.report_id, at);
+  }
+
   async #check(): Promise<void> {
-    const { runtime, taskSource } = this.#options;
+    const { taskSource } = this.#options;
     // These reads have independent failures. A project or host that cannot answer must not hide the rest.
     for (const run of db.listOpenRuns(this.#db)) {
       if (!this.#active) return;
-      // Reports prove a run exists. Only the outbox can establish absence of an exact start or fix delivery.
-      if (run.state !== "running" && run.state !== "unknown") continue;
-      const target = targetForRun(run);
-      if (target === null) continue;
+      if (run.state !== "running" || run.host_id === null) continue;
       await this.#tryRead(async () => {
-        const { launch_key, card_id } = run;
-        const result = await this.#call((signal) => runtime.result(target, signal));
-        if (this.#active && result !== null && this.#acceptSafety({
-          type: "RunReported", card_id, launch_key, result,
-        }).reason === "applied") return;
-        if (!this.#active) return;
-        const current = db.getRun(this.#db, run.id);
-        const statusTarget = current?.state === "running" ? targetForRun(current) : null;
-        if (statusTarget === null) return;
-        const observation = await this.#call((signal) => runtime.status(statusTarget, undefined, signal));
-        if (!this.#active) return;
-        if (observation.state === "found") {
-          this.#acceptSafety({ type: "RunObserved", run_id: run.id, ...observation.value });
-        } else if (observation.state === "not_found") {
-          const id = this.#options.missingObservationId?.(launch_key) ?? `missing:${launch_key}`;
-          this.#acceptSafety({ type: "RunObserved", run_id: run.id, observation_id: id, status: "gone" });
-        }
+        const found = await this.#runtime.status(run);
+        if (!this.#active || found === undefined) return;
+        this.#acceptObservation({ type: "RunObserved", run_id: run.id, observation_id: found.observation.id,
+          status: observedStatus(found.observation), external_ref: found.handle.reference });
       });
     }
-    for (const project of db.listProjects(this.#db)) {
+    for (const project of taskSource === undefined ? [] : db.listProjects(this.#db)) {
       if (!this.#active) return;
-      if (!project.enabled) continue;
+      if (!project.enabled || taskSource === undefined) continue;
       await this.#tryRead(async () => {
         const at = this.#clock.now();
         await syncProjectTasks(this.#db, project.id, {
@@ -327,7 +331,8 @@ export class EngineLoop {
       if (!this.#active) return;
       if (!host.enabled) continue;
       await this.#tryRead(async () => {
-        const state = await this.#call((signal) => runtime.health(host.id, signal));
+        const { available } = await this.#runtime.health(host.id);
+        const state = available ? "online" : "offline";
         if (!this.#active) return;
         db.transaction(this.#db, () => {
           this.#assertOwner();

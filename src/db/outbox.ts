@@ -141,6 +141,10 @@ export function listOutboxInState(db: Db, state: OutboxState): OutboxRow[] {
   return all<OutboxRow>(db, "SELECT * FROM outbox WHERE state = :state ORDER BY id", { state });
 }
 
+export function interruptedEngineActions(db: Db): OutboxRow[] {
+  return all<OutboxRow>(db, "SELECT * FROM outbox WHERE state = 'sending' AND kind <> 'settings_test' ORDER BY id");
+}
+
 /** Compare the GitHub issue and label in existing rows as well as newly enqueued ones. */
 export function hasNewerLabelIntent(db: Db, id: number, repo: string, issue: number, label: string): boolean {
   return one(db, `SELECT 1 FROM outbox WHERE id > :id AND kind = 'label'
@@ -150,7 +154,7 @@ export function hasNewerLabelIntent(db: Db, id: number, repo: string, issue: num
 }
 
 // Wait for older uncertain label writes on the same issue. Other targets can keep sending.
-const READY_OUTBOX = `item.state IN ('pending', 'unknown') AND (item.kind <> 'label' OR NOT EXISTS (
+const READY_OUTBOX = `item.kind <> 'settings_test' AND item.state IN ('pending', 'unknown') AND (item.kind <> 'label' OR NOT EXISTS (
   SELECT 1 FROM outbox AS earlier WHERE earlier.id < item.id AND earlier.kind = 'label'
     AND earlier.state IN ('sending', 'unknown')
     AND json_extract(earlier.payload, '$.repo') = json_extract(item.payload, '$.repo') COLLATE NOCASE

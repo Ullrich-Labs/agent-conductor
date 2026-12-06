@@ -36,7 +36,7 @@ export function needInfo(row: NeedsOwnerRow): NeedInfo & Pick<NeedsOwnerRow, "op
   return { ...row, kind, options, dependency_ids: row.dependency_ids === null ? null : JSON.parse(row.dependency_ids) as number[] };
 }
 
-function readPolicy(db: Db): Policy {
+export function readPolicy(db: Db): Policy {
   const policy = defaultPolicy(getInstallationId(db));
   const maxFix = getSettingValue<number>(db, "policy.max_fix_rounds");
   const maxAttempts = getSettingValue<number>(db, "policy.max_attempts");

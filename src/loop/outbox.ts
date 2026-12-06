@@ -1,9 +1,12 @@
 import * as db from "../db/index.ts";
 import type { PortCall } from "./call.ts";
-import type { AgentKind, Fact } from "../engine/index.ts";
+import type { Fact } from "../engine/index.ts";
+import { reportInstructions } from "../runtime/report-instructions.ts";
+import { isReportRole } from "../runtime/report-schema.ts";
+import { RuntimeError, type RuntimeRun, type RuntimeStart } from "../runtime/runtime.ts";
+import { observedStatus, runtimeHandle, type RunRuntime } from "./runtime.ts";
 import type {
-  AgentAction, AgentObservation, AgentRuntime, AgentSend, AgentStart, AgentTarget, Clock, Delivery, Lookup,
-  Notifier, TaskSource,
+  Clock, Delivery, Lookup, Notifier, TaskSource,
 } from "./ports.ts";
 
 export type Checkpoint =
@@ -14,9 +17,11 @@ export interface OutboxOptions {
   clock: Clock;
   call: PortCall;
   assertOwner(): void;
-  runtime: AgentRuntime;
-  notifier: Notifier;
-  taskSource: TaskSource;
+  runtime: RunRuntime;
+  notifier?: Notifier;
+  taskSource?: TaskSource;
+  reporting?: { url: string; credential(runId: number): string };
+  consumeReport(run: db.RunRow, at: number, externalRef?: string): void;
   apply(fact: Fact, at: number): boolean;
   retryBaseMs: number;
   maxAttempts: number;
@@ -25,10 +30,10 @@ export interface OutboxOptions {
   checkpoint?: (step: Checkpoint, row: db.OutboxRow) => void;
 }
 
-type StartAction = { kind: "launch" | "fix"; request: AgentStart };
+type StartAction = { kind: "start"; run: db.RunRow; request: RuntimeStart };
 type Action = StartAction
-  | { kind: "nudge"; request: AgentTarget }
-  | { kind: "cancel"; request: AgentTarget }
+  | { kind: "nudge"; run: db.RunRow }
+  | { kind: "cancel"; run: db.RunRow }
   | { kind: "alert"; need: db.NeedsOwnerRow }
   | { kind: "comment"; repo: string; issue: number; body: string }
   | { kind: "label"; repo: string; issue: number; label: string; present: boolean };
@@ -38,12 +43,6 @@ export type TaskStatus =
   | { kind: "label"; label: string; present: boolean };
 
 type DeliveryResult = Delivery<string | void>;
-
-export function targetForRun(run: db.RunRow): AgentTarget | null {
-  const { host_id, runtime, launch_key, external_ref } = run;
-  if (host_id === null || runtime === null) return null;
-  return { host_id, runtime, launch_key, external_ref };
-}
 
 function startsRun(row: db.OutboxRow, run: db.RunRow): boolean {
   return row.kind === "launch" || (row.kind === "send" && row.dedupe_key === `send:${run.launch_key}`);
@@ -68,10 +67,12 @@ function issueNumber(key: string): number {
 function readAction(conn: db.Db, row: db.OutboxRow, run: db.RunRow | undefined): Action | null {
   const payload = JSON.parse(row.payload) as Record<string, unknown> | null;
   switch (row.kind) {
+    case "settings_test":
     case "merge":
       return null; // Core merges arrive in slice 2.
     case "alert": {
-      const need = typeof payload?.need === "number" ? db.getNeedsOwner(conn, payload.need) : undefined;
+      const id = payload?.needs_owner_id ?? payload?.need;
+      const need = typeof id === "number" ? db.getNeedsOwner(conn, id) : undefined;
       return need === undefined ? null : { kind: "alert", need };
     }
     case "comment":
@@ -85,24 +86,37 @@ function readAction(conn: db.Db, row: db.OutboxRow, run: db.RunRow | undefined):
       }
       return null;
     default: {
-      const target = run === undefined ? null : targetForRun(run);
-      if (run === undefined || target === null) return null;
-      if (row.kind === "cancel") return { kind: "cancel", request: target };
-      if (!startsRun(row, run)) return { kind: "nudge", request: target };
+      if (run === undefined || run.host_id === null || run.runtime === null) return null;
+      if (row.kind === "cancel") return { kind: "cancel", run };
+      if (!startsRun(row, run)) return { kind: "nudge", run };
+      if (!isReportRole(run.kind)) return null;
 
       const card = db.getCard(conn, run.card_id)!;
       const project = db.getProject(conn, card.project_id)!;
-      const { source_key, url: task_url } = card;
-      const findings = Array.isArray(payload?.findings) ? payload.findings as number[] : [];
-      const external_ref = run.external_ref ?? (typeof payload?.agent_ref === "string" ? payload.agent_ref : null);
+      const parent = run.parent_run_id === null ? undefined : db.getRun(conn, run.parent_run_id);
+      const resume = row.kind === "send" && parent !== undefined && parent.external_ref === payload?.agent_ref
+        ? runtimeHandle(parent) : undefined;
+      const findingIds = new Set(Array.isArray(payload?.findings) ? payload.findings : []);
+      const findings = db.listCardRuns(conn, card.id).flatMap((r) => db.listFindings(conn, r.id))
+        .filter((finding) => findingIds.has(finding.id))
+        .map(({ id, severity, title, location }) => ({ id, severity, title, location }));
+      const { launch_key } = run;
+      const instructions = [
+        `Perform ${run.kind} for issue ${card.source_key} in ${project.repo}.`,
+        `Issue: ${card.url}`,
+        ...(card.pr_number === null ? [] : [`Pull request: #${card.pr_number}`]),
+        ...(run.base_sha === null ? [] : [`Base commit: ${run.base_sha}`]),
+        ...(findings.length === 0 ? [] : [`Review findings: ${JSON.stringify(findings)}`]),
+        reportInstructions({ run_id: run.id, card_id: card.id, launch_key, role: run.kind }),
+      ];
+      const [provider, name] = run.model?.split("/", 2) ?? [];
       return {
-        kind: row.kind === "launch" ? "launch" : "fix",
+        kind: "start", run,
         request: {
-          ...target, external_ref, card_id: card.id, kind: run.kind as AgentKind, repo: project.repo,
-          source_key, task_url, default_branch: project.default_branch, base_sha: run.base_sha,
-          model: run.model!, effort: run.effort!,
-          findings: db.listCardRuns(conn, card.id).flatMap((r) => db.listFindings(conn, r.id))
-            .filter((finding) => findings.includes(finding.id)),
+          launchKey: run.launch_key, project: project.repo, prompt: instructions.join("\n\n"), resume,
+          worktree: resume === undefined ? { base: run.base_sha ?? project.default_branch } : undefined,
+          model: provider && name ? { provider, name, options: run.effort && run.effort !== "default"
+            ? { reasoningEffort: run.effort } : undefined } : undefined,
         },
       };
     }
@@ -110,7 +124,7 @@ function readAction(conn: db.Db, row: db.OutboxRow, run: db.RunRow | undefined):
 }
 
 function isStart(action: Action): action is StartAction {
-  return action.kind === "launch" || action.kind === "fix";
+  return action.kind === "start";
 }
 
 function stillNeeded(run: db.RunRow | undefined, action: Action): boolean {
@@ -118,11 +132,6 @@ function stillNeeded(run: db.RunRow | undefined, action: Action): boolean {
   if (action.kind === "nudge") return run?.state === "running" && run.cancel_requested_at === null;
   if (action.kind === "cancel") return run?.state === "running" && run.cancel_requested_at !== null;
   return true;
-}
-
-function deliveryKey(row: db.OutboxRow, action: Action): string {
-  if (isStart(action)) return action.request.launch_key;
-  return row.dedupe_key;
 }
 
 export class Outbox {
@@ -144,7 +153,7 @@ export class Outbox {
     const { db: conn, clock, apply } = this.#options;
     const at = clock.now();
     this.#write(() => {
-      for (const row of db.listOutboxInState(conn, "sending")) {
+      for (const row of db.interruptedEngineActions(conn)) {
         const run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
         if (run !== undefined && startsRun(row, run)) {
           if (db.settleClosedStart(conn, run, at)) continue;
@@ -242,38 +251,48 @@ export class Outbox {
   }
 
   async #deliver(row: db.OutboxRow, action: Action): Promise<DeliveryResult> {
-    const { call, runtime, notifier, taskSource } = this.#options;
-    const marker = deliveryKey(row, action);
+    const { call, runtime, notifier, taskSource, reporting } = this.#options;
+    const marker = row.dedupe_key;
     try {
       switch (action.kind) {
-        case "launch":
-          return await call((signal) => runtime.start(action.request, marker, signal));
-        case "fix":
-        case "nudge": {
-          const message: AgentSend = action.kind === "fix"
-            ? { kind: "fix", request: action.request } : { kind: "report", request: action.request };
-          return await call((signal) => runtime.send(message, marker, signal));
+        case "start": {
+          const capability = reporting?.credential(action.run.id);
+          const request = reporting === undefined || capability === undefined ? action.request : {
+            ...action.request, reporting: { url: reporting.url, token: capability },
+          };
+          return { state: "sent", value: await runtime.start(action.run, request) };
         }
+        case "nudge":
+          await runtime.send(action.run, "Send the terminal report for this run to the app.", marker);
+          break;
         case "cancel":
-          return await call((signal) => runtime.cancel(action.request, marker, signal));
+          await runtime.cancel(action.run);
+          break;
         case "alert": {
+          if (notifier === undefined) return { state: "refused", error_class: "permanent" };
           const { id: need_id, card_id, batch_id, kind, reason } = action.need;
           return await call((signal) => notifier.send({ need_id, card_id, batch_id, kind, reason }, marker, signal));
         }
         case "comment":
+          if (taskSource === undefined) return { state: "refused", error_class: "permanent" };
           await call((signal) => taskSource.postComment(action.repo, action.issue, action.body, marker, signal));
-          return { state: "sent", value: undefined };
+          break;
         case "label":
+          if (taskSource === undefined) return { state: "refused", error_class: "permanent" };
           await call((signal) => taskSource.setLabel(action.repo, action.issue, action.label, action.present, signal));
-          return { state: "sent", value: undefined };
+          break;
       }
-    } catch {
+      return { state: "sent", value: undefined };
+    } catch (error) {
+      if (error instanceof RuntimeError && error.kind !== "unclear") {
+        return { state: "refused", error_class: error.kind === "refused" ? "transient" : "permanent" };
+      }
       return { state: "unclear" };
     }
   }
 
   async #reconcile(row: db.OutboxRow): Promise<void> {
-    const { db: conn, clock, call, apply, runtime } = this.#options;
+    const { db: conn, clock, apply, consumeReport } = this.#options;
     const action = this.#write(() => {
       const at = clock.now();
       const current = db.getOutbox(conn, row.id);
@@ -291,40 +310,30 @@ export class Outbox {
     if (action === undefined) return;
 
     const lookup = await this.#lookup(row, action);
-    const found = lookup.state === "found" ? lookup.value : undefined;
-    let report: unknown = null;
-    let reportUnavailable = false;
-    if (isStart(action) && found !== undefined) {
-      const { external_ref } = found;
-      try {
-        report = await call((signal) => runtime.result({ ...action.request, external_ref }, signal));
-      } catch {
-        // An idle or ended agent may have a report. Give the report endpoint another chance before closing it.
-        reportUnavailable = found.status !== "active";
-      }
-    }
-
+    const found = lookup.state === "found" ? lookup.value ?? undefined : undefined;
     this.#write(() => {
       const at = clock.now();
+      let run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
+      if (run !== undefined && run.report_id !== null && run.report_applied_at === null) {
+        consumeReport(run, at, found?.handle.reference);
+        run = db.getRun(conn, run.id);
+      }
       const current = db.getOutbox(conn, row.id);
       if (current?.state !== "unknown") return;
-      const run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
       const start = isStart(action);
       if (start && run !== undefined && db.settleClosedStart(conn, run, at)) return;
 
-      if (lookup.state === "found" && !reportUnavailable) {
+      if (lookup.state === "found") {
         if (start && found !== undefined) {
-          const { card_id, launch_key } = action.request;
-          const { external_ref, status } = found;
-          const reported = report !== null && apply({ type: "RunReported", card_id, launch_key, result: report, external_ref }, at);
-          if (!reported) apply({ type: "LookupFound", run_id: run!.id, external_ref, status }, at);
+          apply({ type: "LookupFound", run_id: run!.id, external_ref: found.handle.reference,
+            status: observedStatus(found.observation) }, at);
         }
         if (action.kind === "cancel") apply({ type: "CancelConfirmed", run_id: run!.id }, at);
         db.moveOutbox(conn, row.id, "unknown", "sent", { sent_at: at, next_attempt_at: null, last_error: null });
         return;
       }
 
-      if (start && run?.state === "running" && run.external_ref !== null && !reportUnavailable) {
+      if (start && run?.state === "running" && run.external_ref !== null) {
         db.moveOutbox(conn, row.id, "unknown", "sent", { sent_at: at, next_attempt_at: null, last_error: null });
         return;
       }
@@ -332,7 +341,7 @@ export class Outbox {
         db.moveOutbox(conn, row.id, "unknown", "cancelled", { next_attempt_at: null });
         return;
       }
-      if (lookup.state === "unclear" || reportUnavailable || (start && run?.state === "running")) {
+      if (lookup.state === "unclear" || (start && run?.state === "running")) {
         this.#deferLookup(current, action, at);
         return;
       }
@@ -358,26 +367,34 @@ export class Outbox {
     }
   }
 
-  async #lookup(row: db.OutboxRow, action: Action): Promise<Lookup<AgentObservation | void>> {
+  async #lookup(row: db.OutboxRow, action: Action): Promise<Lookup<RuntimeRun | void>> {
     const { call, runtime, notifier, taskSource } = this.#options;
-    const marker = deliveryKey(row, action);
+    const marker = row.dedupe_key;
     try {
-      if (action.kind === "alert") return await call((signal) => notifier.lookup(marker, signal));
+      if (action.kind === "alert") return notifier === undefined ? { state: "unclear" } : await call((signal) => notifier.lookup(marker, signal));
       if (action.kind === "comment") {
+        if (taskSource === undefined) return { state: "unclear" };
         const found = await call((signal) => taskSource.findComment(action.repo, action.issue, marker, signal));
         return found === null ? { state: "not_found" } : { state: "found", value: undefined };
       }
       if (action.kind === "label") {
+        if (taskSource === undefined) return { state: "unclear" };
         const { issues } = await call((signal) => taskSource.readChanges(action.repo, null, { issues: [action.issue], pullRequests: [] }, signal));
         const labels = issues.find((issue) => issue.number === action.issue)?.labels;
         if (labels === undefined) return { state: "unclear" };
         const present = labels.some((label) => label.toLowerCase() === action.label.toLowerCase());
         return present === action.present ? { state: "found", value: undefined } : { state: "not_found" };
       }
-      const kind: AgentAction = action.kind === "launch" ? "start" : action.kind === "cancel" ? "cancel" : "send";
-      const lookup = await call((signal) => runtime.status(action.request, { kind, key: marker }, signal));
-      if (isStart(action) && lookup.state === "found" && !lookup.value?.external_ref?.trim()) return { state: "unclear" };
-      return lookup;
+      if (action.kind === "start") {
+        const found = await runtime.lookup(action.run);
+        return found === undefined ? { state: "not_found" } : { state: "found", value: found };
+      }
+      if (action.kind === "nudge") {
+        return await runtime.wasSent(action.run, marker) ? { state: "found", value: undefined } : { state: "not_found" };
+      }
+      const found = await runtime.status(action.run);
+      // A live status cannot rule out a cancel request that is still in flight.
+      return found?.observation.status === "gone" ? { state: "found", value: undefined } : { state: "unclear" };
     } catch {
       return { state: "unclear" };
     }

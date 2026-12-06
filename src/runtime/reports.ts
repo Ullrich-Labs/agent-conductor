@@ -51,6 +51,21 @@ function store(db: Db, report: AgentReport, at: number): number {
   });
 }
 
+export function readStoredAgentReport(run: RunRow): AgentReport {
+  const payload = run.late_report_result ?? run.result;
+  if (run.report_id === null || payload === null) throw new Error("Stored report is unavailable.");
+  const { launch_key } = run;
+  const stored: unknown = JSON.parse(payload);
+  const blocked = typeof stored === "object" && stored !== null && "status" in stored && stored.status === "blocked";
+  const report = parseAgentReport({
+    version: REPORT_VERSION, report_id: run.report_id, run_id: run.id, card_id: run.card_id,
+    launch_key, role: run.kind, status: blocked ? "blocked" : "done",
+    result: blocked && "reason" in stored ? { reason: stored.reason } : stored,
+  });
+  if (!report) throw new Error("Stored report is invalid.");
+  return report;
+}
+
 /** Mount route as the bearerPost of createAuthenticatedHandler. Keep the signing key outside SQLite. */
 export function createAgentReports(db: Db, key: Uint8Array, now: () => number = Date.now) {
   const tokens = createScopedTokenSigner(key, "agent-report-v1");
@@ -81,28 +96,13 @@ export function createAgentReports(db: Db, key: Uint8Array, now: () => number = 
     },
   };
 
-  function readReport(run: RunRow): AgentReport {
-    const payload = run.late_report_result ?? run.result;
-    if (run.report_id === null || payload === null) throw new Error("Stored report is unavailable.");
-    const { launch_key } = run;
-    const stored: unknown = JSON.parse(payload);
-    const blocked = typeof stored === "object" && stored !== null && "status" in stored && stored.status === "blocked";
-    const report = parseAgentReport({
-      version: REPORT_VERSION, report_id: run.report_id, run_id: run.id, card_id: run.card_id,
-      launch_key, role: run.kind, status: blocked ? "blocked" : "done",
-      result: blocked && "reason" in stored ? { reason: stored.reason } : stored,
-    });
-    if (!report) throw new Error("Stored report is invalid.");
-    return report;
-  }
-
   function result(launchKey: string): AgentReport | undefined {
     const run = getRunByLaunchKey(db, launchKey);
-    return run && run.report_id !== null ? readReport(run) : undefined;
+    return run && run.report_id !== null ? readStoredAgentReport(run) : undefined;
   }
 
   function pending(): AgentReport[] {
-    return listPendingReportRuns(db).map(readReport);
+    return listPendingReportRuns(db).map(readStoredAgentReport);
   }
 
   function markApplied(reportId: string, at: number = now()): boolean {

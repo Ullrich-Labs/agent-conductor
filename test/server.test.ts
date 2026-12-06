@@ -3,11 +3,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
 import {
-  acquireLease, enqueueOutbox, getCard, getNeedsOwner, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOutboxInState,
+  acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getNeedsOwner, getOpenRun, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOutboxInState,
   listOwnerActions, moveOutbox, openDatabase, readTransaction, reserveRun, setCardWaitingOn, transitionRun, type Db,
 } from "../src/db/index.ts";
 import { createConfiguredApp } from "../src/index.ts";
-import { createAgentReports, REPORT_PATH } from "../src/runtime/index.ts";
+import { createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, type RuntimeStart } from "../src/runtime/index.ts";
 import { applyOps } from "../src/now/apply.ts";
 import type { NowSnapshot, StreamMessage } from "../src/now/contract.ts";
 import { checkSnapshot } from "../src/now/sample/rules.ts";
@@ -600,4 +600,61 @@ test("a project check verifies issue reads and displays that scope on the Projec
   assert.match(html, /Can read issues in this repository/i);
   assert.match(html, /Test issue read access for work/);
   assert.doesNotMatch(html, /read and write/i);
+});
+
+test("the configured server starts the engine and consumes scoped reports through its inbox", async (t) => {
+  for (const configuredBridge of [false, true]) {
+    await t.test(configuredBridge ? "configured T3 adapter" : "injected fake runtime", async (t) => {
+      const db = openDatabase(":memory:");
+      const admin = session(db, "engine-admin", "admin", FIXED_CLOCK);
+      const project = insertProject(db, { name: "work", repo: "example/work" }, FIXED_CLOCK);
+      const card = newCard(db, FIXED_CLOCK, 1);
+      const worker = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+      addSlot(db, worker, "worker", FIXED_CLOCK, null);
+      const batch = insertBatch(db, { project_id: project, name: "Batch", parallel_limit: 1 }, FIXED_CLOCK);
+      addCardToBatch(db, { batch_id: batch, card_id: card, position: 0 }, FIXED_CLOCK);
+      const material = randomBytes(32);
+      const encoded = material.toString("base64");
+      const runtime = new FakeAgentRuntime();
+      const transport = new FakeT3CodeTransport(runtime);
+      const ensureRun = transport.ensureRun.bind(transport);
+      let request: RuntimeStart | undefined;
+      transport.ensureRun = (start) => { request = start; return ensureRun(start); };
+      const app = createConfiguredApp(db, {
+        origins: [ORIGIN], now: () => FIXED_CLOCK,
+        ...(configuredBridge ? { createTransport: (host) => {
+          assert.equal(host.id, worker);
+          return transport;
+        } } : { engine: { runtime } }),
+      }, { APP_REPORT_SIGNING_KEY: encoded });
+      t.after(async () => { await app.close(); db.close(); });
+      app.start();
+      assert.equal((await dispatch(app.handler, `/api/batches/${batch}/command`, {
+        ...admin, method: "POST", body: { command: "start" },
+      })).statusCode, 202);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const run = getOpenRun(db, card)!;
+      assert.equal(run.state, "running");
+      assert.equal(runtime.starts, 1);
+      const capability = createAgentReports(db, material).credential(run.id);
+      if (configuredBridge) {
+        assert.equal(request?.reporting?.url, ORIGIN + REPORT_PATH);
+        assert.ok(request?.reporting?.token === capability);
+        assert.ok(!request.prompt.includes(capability));
+      }
+      const { launch_key } = run;
+      const authorization = "Bearer " + capability;
+      assert.equal((await dispatch(app.handler, REPORT_PATH, {
+        method: "POST", headers: { authorization }, sendOrigin: false,
+        body: {
+          version: 1, report_id: randomUUID(), run_id: run.id, card_id: card, launch_key, role: "work",
+          status: "done", result: { pr_number: 4, head_sha: "4".repeat(40), summary: "Ready for review" },
+        },
+      })).statusCode, 204);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(getRun(db, run.id)?.report_applied_at, FIXED_CLOCK);
+      assert.equal(getRun(db, run.id)?.state, "succeeded");
+      assert.equal(getCard(db, card)?.pr_number, 4);
+    });
+  }
 });

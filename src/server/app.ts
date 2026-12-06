@@ -1,8 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type KeyProbe, type MasterKeys } from "../auth/index.ts";
 import { RequestError } from "../auth/http.ts";
-import { all, getSettingValue, type Db } from "../db/index.ts";
+import { all, getSettingValue, type Db, type Synchronous } from "../db/index.ts";
+import { EngineLoop, systemClock, type Clock, type LoopOptions } from "../loop/index.ts";
 import type { Choices } from "../settings/contract.ts";
+import { readPolicy } from "./board-rows.ts";
 import { CommandRefusal } from "./command-error.ts";
 import { BEAT_MS } from "./feed.ts";
 import { createLiveData } from "./live-data.ts";
@@ -11,6 +13,7 @@ import type { AgentLink } from "./now-view.ts";
 import { finishSettingsTest, settingsCommand, settingsCommandId } from "./settings-commands.ts";
 import type { SettingsChecks } from "./settings-checks.ts";
 import { CONNECTIONS, DEFAULT_CHOICES, type TestOutcome } from "./settings-data.ts";
+import { storedTaskSource } from "./task-source.ts";
 import { createSettingsWorker } from "./settings-worker.ts";
 
 const SETTINGS_COMMAND = "/api/settings/command";
@@ -24,6 +27,8 @@ export interface AppOptions extends HttpOptions {
   asset?: (url: string) => { type: string; body: string | Buffer } | undefined;
   agentLink?: AgentLink;
   settingsChecks?: SettingsChecks;
+  engine?: Omit<LoopOptions, "db" | "clock"> & { clock?: Clock };
+  taskSourceFetch?: typeof fetch;
 }
 
 export function createApp(db: Db, options: AppOptions) {
@@ -35,12 +40,32 @@ export function createApp(db: Db, options: AppOptions) {
     [CONNECTIONS[0].secretName, options.settingsChecks?.github],
     [CONNECTIONS[1].secretName, options.settingsChecks?.runtime],
   ]), now);
+  const engineOptions = options.engine;
+  const loop = engineOptions && new EngineLoop({
+    ...engineOptions, db, clock: engineOptions.clock ?? { ...systemClock, now },
+    policy: engineOptions.policy ?? (() => readPolicy(db)),
+    taskSource: engineOptions.taskSource ?? (keyStore && storedTaskSource(db, keyStore, options.taskSourceFetch)),
+  });
+  function write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
+    const result = live.write<T>(fn, correlation);
+    loop?.wake();
+    return result;
+  }
   const worker = options.settingsChecks && createSettingsWorker(db, {
-    checks: options.settingsChecks, keys: keyStore, write: live.write, finish: completeTest,
+    checks: options.settingsChecks, keys: keyStore, write, finish: completeTest,
   });
 
+  const bearerPost = options.bearerPost;
   const handler = createAuthenticatedHandler(db, {
-    ...options, appWriteRole: (path) => path === SETTINGS_COMMAND ? "viewer" : "operator",
+    ...options,
+    bearerPost: bearerPost && {
+      ...bearerPost,
+      async handle(req, res, runId) {
+        await bearerPost.handle(req, res, runId);
+        if (res.statusCode === 204) loop?.wake();
+      },
+    },
+    appWriteRole: (path) => path === SETTINGS_COMMAND ? "viewer" : "operator",
   }, async (req, res, context) => {
     const path = context.url.pathname;
     const get = context.method === "GET";
@@ -65,10 +90,10 @@ export function createApp(db: Db, options: AppOptions) {
         if (match && nowCommand) {
           const id = Number(match[2]);
           if (!Number.isSafeInteger(id)) throw new CommandRefusal(400, "Invalid id.");
-          live.write(() => nowCommand(db, id, body, context.require("operator").userId, now()));
+          write(() => nowCommand(db, id, body, context.require("operator").userId, now()));
         } else {
           const id = settingsCommandId(body);
-          live.write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id), id);
+          write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id), id);
           if (body.command === "test") void worker?.wake();
         }
       });
@@ -88,7 +113,7 @@ export function createApp(db: Db, options: AppOptions) {
 
   function completeTest(id: number, outcome: TestOutcome): void {
     let commandId: string | undefined;
-    live.write(() => { commandId = finishSettingsTest(db, id, outcome, now()); }, () => commandId);
+    write(() => { commandId = finishSettingsTest(db, id, outcome, now()); }, () => commandId);
   }
 
   function tick(): void {
@@ -104,8 +129,8 @@ export function createApp(db: Db, options: AppOptions) {
   void worker?.wake();
   return {
     handler,
-    /** Integration point for future engine, task-source and runtime work. */
-    write: live.write,
+    start: () => loop?.start(),
+    write,
     setRuntimeHealth: live.setRuntimeHealth,
     completeTest,
     tick,
@@ -113,6 +138,7 @@ export function createApp(db: Db, options: AppOptions) {
       clearInterval(timer);
       worker?.close();
       live.close();
+      return loop?.stop();
     },
   };
 }

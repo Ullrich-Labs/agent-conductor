@@ -1,7 +1,7 @@
 import * as db from "../db/index.ts";
 import { apply, type ApplyResult, type Fact, type Policy } from "../engine/index.ts";
 import type { TaskFact } from "../task-source/sync.ts";
-import { writeChanges } from "./changes.ts";
+import { writeEngineChanges } from "./changes.ts";
 import { buildView } from "./view.ts";
 
 /** In a write transaction, so audit, view, and changes all see the same state. */
@@ -52,7 +52,11 @@ function applyToSubject(
       data: { fact: detail, outcome: result.reason },
     });
   }
-  writeChanges(conn, result.changes, at);
+  if (fact.type === "OwnerDecision" && fact.user_id != null && result.reason === "applied") {
+    db.recordOwnerAction(conn, { user_id: fact.user_id, kind: "decide", card_id: view.card?.id,
+      needs_owner_id: fact.need_id, at, detail: { option: fact.option } });
+  }
+  writeEngineChanges(conn, result.changes, at, actor);
   for (const change of result.changes) {
     if (change.type !== "card_stage") continue;
     if (change.to !== "dropped" && change.to !== "done") continue;
