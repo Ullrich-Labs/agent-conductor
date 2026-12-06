@@ -425,6 +425,16 @@ test("rule 21: a blocked entry names dependencies of its own card, and keeps the
   refuses(db, insert(2, "blocked", "{}"), CHECK);
   db.exec(insert(2, "blocked", "[2]"));
   refuses(db, "UPDATE needs_owner SET dependency_ids = '[]' WHERE cause_event_id = 2", /an entry keeps its dependencies/);
+  // Also on update, plain or OR REPLACE (migration 6): the entry cannot move to a card without that dependency or
+  // become another kind while it keeps the ids.
+  for (const verb of ["UPDATE", "UPDATE OR REPLACE"]) {
+    refuses(db, `${verb} needs_owner SET card_id = 2 WHERE cause_event_id = 2`, /a blocked entry names dependencies of its own card/);
+    refuses(db, `${verb} needs_owner SET kind = 'run_failed' WHERE cause_event_id = 2`, /a blocked entry names dependencies of its own card/);
+    refuses(db, `${verb} needs_owner SET card_id = 2, kind = 'run_failed' WHERE cause_event_id = 2`, /a blocked entry names dependencies of its own card/);
+  }
+  // A card that has the same dependency may hold the entry.
+  db.exec("INSERT INTO card_dependency (id, card_id, depends_on_card_id, created_at) VALUES (2, 3, 2, 0)");
+  db.exec("UPDATE needs_owner SET card_id = 3 WHERE cause_event_id = 2");
   db.exec("UPDATE needs_owner SET resolved_at = 1, resolution = 'remove_dependency' WHERE cause_event_id = 2");
 });
 

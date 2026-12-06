@@ -152,34 +152,27 @@ function toEngineRun(r: C.RunSnapshot): E.RunInfo {
 
 /** Synthetic ids for rows the contract does not carry; far below any id the engine hands out within one list. */
 const SYNTHETIC_NEED = -1_000_000;
-/** Error classes of failed runs the engine retries without asking the owner (no `run_failed` entry, so no grant). */
-const AUTOMATIC_RETRY: readonly string[] = ["gone", "refused_transient", "not_found"];
 const SYNTHETIC_RUN = -2_000_000;
 const SYNTHETIC_LAUNCH = "synthetic:batch-run";
 
-function toEngineView(view: C.CardView, policy: E.Policy): E.View {
+function toEngineView(view: C.CardView): E.View {
   const card = view.card;
   const runs = view.runs.map(toEngineRun);
   const needs: E.NeedInfo[] = view.openNeedsOwner.map(toEngineNeed);
   if (card !== null) {
     // The contract keeps owner grants as counters per kind, without the run each was granted for; production ties a
-    // grant to that run (needs_owner.run_id), so it lapses when the step moves on (E14). The adapter recovers the
-    // binding only where it is certain (docs/design/engine-notes.md, D4). A grant is about a run of its kind that
-    // failed and asked the owner ("retry"; not one retried automatically), was over time ("cancel and retry": its cancel was requested), or was the latest try when the
-    // tries of its step ran out ("one more": at least max_attempts tries of the kind in that step up to it). Other
-    // runs carry none. When the runs that may carry one lie on one side of the current step's start, every grant
-    // counts (after it) or every grant lapsed (before it), and the latest such run stands for them. Otherwise the
-    // adapter refuses rather than guess.
+    // grant to that run (needs_owner.run_id), so it lapses when the step moves on (E14). The adapter binds a grant
+    // only where the run history alone makes its run certain, never from a limit, which may have changed since
+    // (docs/design/engine-notes.md, D4). A grant is about a failed run ("retry"), a run whose cancel was requested
+    // ("cancel and retry"), or the latest try of a step whose tries ran out ("one more"; every step allows at least
+    // one try, so that run is never the one that ended an earlier step). So a succeeded run that moved the card
+    // without a cancel request carries none, and every other run of the kind may. When those runs all lie in the
+    // current step, every grant counts; when all lie before it, every grant lapsed; the latest stands for them.
+    // Otherwise the run link is missing and the adapter refuses rather than guess.
     let id = SYNTHETIC_NEED;
     const start = stepStart(runs);
     const movesStep = (r: E.RunInfo) => r.state === "succeeded" && (r.error_class === null || !NOT_COUNTED.includes(r.error_class));
-    const mayCarryGrant = (r: E.RunInfo): boolean => {
-      if ((r.state === "failed" && !AUTOMATIC_RETRY.includes(r.error_class ?? "")) || r.cancel_requested_at !== null) return true;
-      if (movesStep(r)) return false;
-      const stepOf = runs.reduce((max, x) => (x.id < r.id && movesStep(x) && x.id > max ? x.id : max), 0);
-      const triesUpTo = runs.filter((x) => x.kind === r.kind && x.id > stepOf && x.id <= r.id).length;
-      return triesUpTo >= policy.max_attempts[r.kind as E.AgentKind];
-    };
+    const mayCarryGrant = (r: E.RunInfo): boolean => r.cancel_requested_at !== null || !movesStep(r);
     for (const kind of AGENT_KINDS) {
       const grants = view.extraAttempts?.[kind] ?? 0;
       if (grants === 0) continue;
@@ -531,7 +524,7 @@ function fromEngineChange(change: E.Change, ctx: ChangeContext): C.Change[] {
 
 export function apply(view: C.CardView, fact: C.Fact, now: number, policy: C.Policy): C.ApplyResult {
   const enginePolicy = toEnginePolicy(policy);
-  const engineView = toEngineView(view, enginePolicy);
+  const engineView = toEngineView(view);
   const needKinds = new Map<number, E.NeedKind>();
   for (const n of [...engineView.needs, ...(engineView.batch?.needs ?? [])]) needKinds.set(n.id, n.kind);
   const result = engineApply(engineView, toEngineFact(view, engineView, fact, enginePolicy), now, enginePolicy);
@@ -551,7 +544,7 @@ interface RunWantExtras {
 
 export function want(view: C.CardView, policy: C.Policy): C.Want {
   const enginePolicy = toEnginePolicy(policy);
-  const w = engineWant(toEngineView(view, enginePolicy), enginePolicy);
+  const w = engineWant(toEngineView(view), enginePolicy);
   const cardId = w.card_id ?? view.card?.id ?? 0;
   const runKind = w.need;
   if (w.run !== null && (runKind === "work" || runKind === "review" || runKind === "fix") && (w.blocked === null || w.blocked === "batch_limit")) {
