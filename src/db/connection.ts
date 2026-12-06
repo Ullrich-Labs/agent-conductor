@@ -1,4 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync, fchmodSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, unlinkSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { types } from "node:util";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { migrate } from "./migrate.ts";
@@ -12,6 +17,8 @@ export interface OpenOptions {
   readonly migrations?: readonly Migration[];
   /** Clock for the applied-at time of migrations. */
   readonly now?: () => number;
+  /** Number of pre-migration snapshots to keep beside a file database. */
+  readonly migrationBackupKeep?: number;
 }
 
 /**
@@ -20,18 +27,26 @@ export interface OpenOptions {
  * after its transaction() ended (see there).
  */
 export function openDatabase(file: string, options: OpenOptions = {}): Db {
+  const onDisk = file !== ":memory:" && file !== "";
+  const keep = options.migrationBackupKeep ?? 3;
+  if (!Number.isSafeInteger(keep) || keep < 1) {
+    throw new MigrationBackupError("Migration backup retention must be a positive integer.");
+  }
+  const backupFile = onDisk ? resolve(file) : null;
   const db = new DatabaseSync(file, { enableForeignKeyConstraints: true });
   try {
     db.exec("PRAGMA foreign_keys = ON");
     // REPLACE deletes conflicting rows; with recursive triggers on, those deletes meet the delete guards.
     db.exec("PRAGMA recursive_triggers = ON");
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-    if (file !== ":memory:" && file !== "") {
+    if (backupFile !== null) {
       enableWal(db);
       // An outbox claim must survive loss of power before its outside action is sent.
       db.exec("PRAGMA synchronous = FULL");
+      reclaimInterruptedBackups(db, backupFile);
     }
-    migrate(db, options.migrations ?? MIGRATIONS, options.now ?? Date.now);
+    migrate(db, options.migrations ?? MIGRATIONS, options.now ?? Date.now,
+      backupFile === null ? undefined : () => backupBeforeMigration(backupFile, keep));
     return guarded(db);
   } catch (error) {
     db.close();
@@ -65,11 +80,143 @@ function isBusy(error: unknown): boolean {
 }
 
 /**
- * Writes a consistent copy of the open database to a new file (VACUUM INTO). The target must not exist.
+ * Writes a consistent copy of the open database to a new or empty file (VACUUM INTO).
  * The copy opens with openDatabase like the original.
  */
 export function exportDatabase(db: Db, target: string): void {
   db.prepare("VACUUM INTO ?").run(target);
+}
+
+export class MigrationBackupError extends Error {}
+
+const BACKUP_SUFFIX = /^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z)-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(\.db|\.pending\.db(?:-journal|-wal|-shm)?)$/;
+const BACKUP_LEFTOVERS = "Migration backup leftovers require operator review.";
+
+function backupDirectory(file: string): string {
+  return `${file}.migration-backups`;
+}
+
+function backupPrefix(file: string): string {
+  return `${basename(file)}.pre-migration-`;
+}
+
+function backupKind(file: string, name: string): "retained" | "pending" | null {
+  const prefix = backupPrefix(file);
+  if (!name.startsWith(prefix)) return null;
+  const match = BACKUP_SUFFIX.exec(name.slice(prefix.length));
+  if (match === null || match[0].length !== name.length - prefix.length) return null;
+  const iso = match[1]!.replace(/T(\d{2})-(\d{2})-/, "T$1:$2:");
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime()) || date.toISOString() !== iso) return null;
+  return match[2] === ".db" ? "retained" : "pending";
+}
+
+function backupEntries(file: string) {
+  const directory = backupDirectory(file);
+  const stat = lstatSync(directory, { throwIfNoEntry: false });
+  if (stat === undefined) return [];
+  if (!stat.isDirectory()) throw new Error("The migration backup path must be a directory.");
+  return readdirSync(directory, { withFileTypes: true });
+}
+
+function reclaimInterruptedBackups(db: Db, file: string): void {
+  try {
+    const entries = backupEntries(file);
+    const legacyStaging = readdirSync(dirname(file), { withFileTypes: true })
+      .some((entry) => entry.isDirectory() && entry.name.startsWith(".migration-backup-"));
+    if (legacyStaging || entries.some((entry) => !entry.isFile() || backupKind(file, entry.name) === null)) {
+      console.warn(BACKUP_LEFTOVERS);
+    }
+
+    const isPending = (entry: (typeof entries)[number]) => entry.isFile() && backupKind(file, entry.name) === "pending";
+    if (entries.some(isPending)) {
+      // A started migration can still be writing a snapshot. List pending files
+      // again after taking the write lock it uses.
+      transaction(db, () => {
+        for (const entry of backupEntries(file).filter(isPending)) {
+          unlinkSync(join(backupDirectory(file), entry.name));
+        }
+      });
+    }
+  } catch (error) {
+    throw new MigrationBackupError("Interrupted database backup cleanup failed. Check the database directory.", { cause: error });
+  }
+}
+
+function syncDirectory(directory: string): void {
+  const fd = openSync(directory, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function removeAttemptFile(file: string): void {
+  try {
+    unlinkSync(file);
+  } catch {
+    console.warn(BACKUP_LEFTOVERS);
+  }
+}
+
+function backupBeforeMigration(file: string, keep: number): void {
+  const directory = backupDirectory(file);
+  const timestamp = new Date().toISOString().replaceAll(":", "-");
+  const stem = `${backupPrefix(file)}${timestamp}-${randomUUID()}`;
+  const staged = join(directory, stem + ".pending.db");
+  const snapshotName = stem + ".db";
+  const snapshot = join(directory, snapshotName);
+  let stagedCreated = false;
+  let snapshotLinked = false;
+  try {
+    const existing = lstatSync(directory, { throwIfNoEntry: false });
+    if (existing === undefined) {
+      mkdirSync(directory, { mode: 0o700 });
+    } else if (!existing.isDirectory()) {
+      throw new Error("The migration backup path must be a directory.");
+    }
+    // VACUUM cannot run inside the migration transaction. WAL lets this reader see
+    // the committed database while the other connection holds the migration write lock.
+    const source = new DatabaseSync(file, { readOnly: true });
+    try {
+      const fd = openSync(staged, "wx", 0o600);
+      stagedCreated = true;
+      try {
+        fchmodSync(fd, 0o600);
+        exportDatabase(source, staged);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } finally {
+      source.close();
+    }
+    linkSync(staged, snapshot);
+    snapshotLinked = true;
+    // Persist both the snapshot link and its containing directory before pruning or migrating.
+    syncDirectory(directory);
+    syncDirectory(dirname(file));
+  } catch (error) {
+    if (snapshotLinked) removeAttemptFile(snapshot);
+    throw new MigrationBackupError(
+      "The pre-migration database backup failed. Check the database directory permissions and available space.",
+      { cause: error },
+    );
+  } finally {
+    if (stagedCreated) removeAttemptFile(staged);
+  }
+
+  try {
+    const previous = backupEntries(file)
+      .filter((entry) => entry.isFile() && entry.name !== snapshotName && backupKind(file, entry.name) === "retained")
+      .map((entry) => entry.name).sort();
+    for (const name of previous.slice(0, Math.max(0, previous.length - keep + 1))) {
+      unlinkSync(join(directory, name));
+    }
+  } catch {
+    console.warn("Migration backup retention could not be enforced.");
+  }
 }
 
 /** A callback result that is not a promise: a transaction ends when its callback returns. */

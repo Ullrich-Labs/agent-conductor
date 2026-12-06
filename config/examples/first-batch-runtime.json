@@ -1,0 +1,19 @@
+{
+  "repository": "owner/repo",
+  "healthPort": 4318,
+  "healthSecret": "",
+  "storeDirectory": "state/bridge",
+  "reportDirectory": "state/reports",
+  "servers": {
+    "worker": {
+      "endpoint": "",
+      "projectId": "example-project",
+      "model": { "provider": "example-provider", "name": "example-model" }
+    },
+    "reviewer": {
+      "endpoint": "",
+      "projectId": "example-project",
+      "model": { "provider": "example-provider", "name": "example-model" }
+    }
+  }
+}

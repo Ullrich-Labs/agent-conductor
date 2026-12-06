@@ -19,7 +19,8 @@ import {
   type Want,
 } from "../src/engine/index.ts";
 import { allowedTries } from "../src/engine/want.ts";
-import { makeCard, makePolicy, makeRun, makeView } from "./engine-rules/support/contract.ts";
+import { apply as applyContract, want as wantContract } from "./support/engine-contract.ts";
+import { makeCard, makeNeedsOwner, makePolicy, makeRun, makeView } from "./engine-rules/support/contract.ts";
 import { cardViewFromDb, DbMirror } from "./support/engine-db.ts";
 import { checkState } from "./support/engine-rules.ts";
 import { isOpenState, sha, World } from "./support/engine-world.ts";
@@ -569,36 +570,21 @@ test("M5: a card in working whose dependency is dropped asks the owner (blocked)
   checkState(w);
 });
 
-// Third round: the independent suite's adapter binds owner grants like production does (needs_owner.run_id) ---------
-
-test("M5: the independent-suite adapter counts a grant of the current step, and never revives one of an earlier step", () => {
-  const policy = makePolicy();
+test("E14: the rule-test adapter preserves a grant's run across later review steps and limit changes", () => {
   const card = makeCard({ stage: "review", prNumber: 7, headSha: "head-1" });
-  const run = (id: number, kind: "work" | "review" | "fix", state: "succeeded" | "failed", errorClass: string | null = null) =>
-    makeRun({ id, kind, attempt: id, state, errorClass, headSha: "head-1" });
-  const firstReviews = [run(1, "work", "succeeded"), run(2, "review", "failed", "errored"), run(3, "review", "failed", "errored")];
-  // Two review tries used up and the owner granted one more: it counts in this step.
-  const current = want(makeView({ card, runs: firstReviews, extraAttempts: { review: 1 } }), policy);
-  assert.equal(current.kind, "run", "the grant of the current step allows a third review");
-  // The step moved on (review, then fix) and two more review tries are used up. The old grant was for run 3, but
-  // the contract keeps only a count: the adapter cannot tell it from a grant for run 7, and refuses rather than
-  // reuse it (before the fix, it allowed a fifth review without asking the owner).
-  const later = [...firstReviews, run(4, "review", "succeeded"), run(5, "fix", "succeeded"),
-    run(6, "review", "failed", "errored"), run(7, "review", "failed", "errored")];
-  assert.throws(() => want(makeView({ card, runs: later, extraAttempts: { review: 1 } }), policy), /engine-notes\.md, D4/);
-});
+  const run = (id: number, kind: "work" | "review" | "fix", state: "succeeded" | "failed") =>
+    makeRun({ id, kind, attempt: id, state, errorClass: state === "failed" ? "errored" : null, headSha: "head-1" });
+  const resolvedNeedsOwner = [makeNeedsOwner({
+    kind: "attempts_used", runId: 2, options: ["one_more_attempt"], resolvedAt: 1_100, resolution: "one_more_attempt",
+  })];
+  const firstStep = [run(1, "work", "succeeded"), run(2, "review", "failed")];
+  const current = wantContract(makeView({ card, runs: firstStep, resolvedNeedsOwner }), makePolicy({ maxAttempts: 1 }));
+  assert.equal(current.kind, "run", "the grant allows another try of the first review step");
 
-test("M2 (third re-check): a grant is never bound by today's limit; raising it hides no earlier recipient", () => {
-  const card = makeCard({ stage: "review", prNumber: 7, headSha: "head-1" });
-  const run = (id: number, kind: "work" | "review" | "fix", state: "succeeded" | "failed", errorClass: string | null = null) =>
-    makeRun({ id, kind, attempt: id, state, errorClass, headSha: "head-1" });
-  // Granted under a limit of one, for review 2 (its only try ran out). The step moved on (review 3, fix 4), and with
-  // the limit now two, reviews 5 and 6 used up the new step. The grant has lapsed, but a count does not say so:
-  // the adapter refuses (D4) instead of allowing a third review (before the fix, it read today's limit, missed
-  // review 2 as the recipient and allowed it).
-  const runs = [run(1, "work", "succeeded"), run(2, "review", "failed", "gone"), run(3, "review", "succeeded"),
-    run(4, "fix", "succeeded"), run(5, "review", "failed", "errored"), run(6, "review", "failed", "errored")];
-  assert.throws(() => want(makeView({ card, runs, extraAttempts: { review: 1 } }), makePolicy({ maxAttempts: 2 })), /engine-notes\.md, D4/);
+  const secondStep = [...firstStep, run(3, "review", "succeeded"), run(4, "fix", "succeeded"),
+    run(5, "review", "failed"), run(6, "review", "failed")];
+  const later = wantContract(makeView({ card, runs: secondStep, resolvedNeedsOwner }), makePolicy({ maxAttempts: 2 }));
+  assert.equal(later.kind, "owner", "the second review step needs its own grant");
 });
 
 test("M2 (third re-check): every step allows at least one try, so a limit below one cannot stall a card", () => {
@@ -617,7 +603,7 @@ test("E26: the rule-test contract preserves the publication entry run and all fo
     id: 9, kind: "fix", state: "succeeded", baseSha: HEAD_A, headSha: HEAD_B, errorClass: "fix_unverified",
     result: { head_sha: HEAD_B, addressed: [] },
   });
-  const timeout = apply(makeView({ card, runs: [run] }),
+  const timeout = applyContract(makeView({ card, runs: [run] }),
     { kind: "PublicationDeadlinePassed", cardId: card.id, runId: run.id, deadlineAt: 100 }, 100, policy);
   const opening = timeout.changes.find((change) => change.kind === "open_needs_owner")!;
   assert.equal(opening.runId, run.id);
@@ -630,7 +616,7 @@ test("E26: the rule-test contract preserves the publication entry run and all fo
         options: opening.options, recommendedAction: opening.recommendedAction, reason: opening.reason, runId: opening.runId,
       }],
     });
-    const result = apply(view, { kind: "OwnerDecision", needsOwnerId: 10, option, pullRequest: { number: 8, headSha: HEAD_A }, userId: 1 }, 110, policy);
+    const result = applyContract(view, { kind: "OwnerDecision", needsOwnerId: 10, option, pullRequest: { number: 8, headSha: HEAD_A }, userId: 1 }, 110, policy);
     assert.equal(result.reason, "applied", option);
     assert.ok(result.changes.some((change) => change.kind === "resolve_needs_owner" && change.resolution === option));
     if (option === "review_current_head") {
@@ -669,12 +655,12 @@ test("E28: the rule-test contract rejects selection A after the observed head mo
     }],
   });
   for (const option of ["review_current_head", "check_publication", "rerun_fix"] as const) {
-    const stale = apply(view, {
+    const stale = applyContract(view, {
       kind: "OwnerDecision", needsOwnerId: 10, userId: 1, option, pullRequest: { number: 8, headSha: "commit-a" },
     }, 110, policy);
     assert.deepEqual(stale, { reason: "pull_request_changed", changes: [] });
   }
-  const accepted = apply(view, {
+  const accepted = applyContract(view, {
     kind: "OwnerDecision", needsOwnerId: 10, userId: 1, option: "review_current_head", pullRequest: { number: 8, headSha: "commit-b" },
   }, 110, policy);
   assert.ok(accepted.changes.some((change) => change.kind === "move_card_stage" && change.toStage === "review"));
@@ -692,7 +678,7 @@ test("E31: the rule-test contract refuses head-dependent choices with a null hea
       id: 10, cardId: card.id, batchId: null, kind, reason: "Awaiting a decision", recommendedAction: option,
       options: [option], openedAt: 100, resolvedAt: null,
     }] });
-    const refused = apply(view, {
+    const refused = applyContract(view, {
       kind: "OwnerDecision", needsOwnerId: 10, option, userId: 1, pullRequest: { number: 8, headSha: null },
     }, 110, policy);
     assert.deepEqual(refused, { reason: "pull_request_head_unavailable", changes: [] });

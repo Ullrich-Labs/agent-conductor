@@ -1,6 +1,5 @@
-// The camelCase contract of the independent rule tests (test/engine-rules/support/contract.ts, written from
-// docs/design/engine.md without seeing the engine). Types only, copied verbatim; ./contract.ts translates them to
-// the engine's own shapes (./types.ts). Differences are listed in docs/design/engine-notes.md.
+// Public camelCase rule contract described in docs/design/engine.md.
+// The independent rule tests translate these types to the runtime engine's shapes.
 
 import type {
   BatchCardState,
@@ -36,11 +35,13 @@ export type NeedsOwnerKind =
   | "pr_closed"
   | "blocked"
   | "cannot_place"
-  | "batch_stuck";
+  | "batch_stuck"
+  | "task_closed";
 
 export type OwnerDecisionOption =
   | "merge_on_github"
   | "send_back"
+  | "wait_for_pr"
   | "wait_longer"
   | "cancel_and_retry"
   | "cancel_and_hold"
@@ -158,6 +159,7 @@ export interface NeedsOwnerSnapshot {
   readonly options: readonly OwnerDecisionOption[];
   readonly openedAt: number;
   readonly resolvedAt: number | null;
+  readonly resolution?: string | null;
 }
 
 export interface DependencySnapshot {
@@ -200,10 +202,8 @@ export interface CardView {
   readonly membership: BatchMemberSnapshot | null;
   readonly batch: BatchContext | null;
   readonly host?: HostSnapshot | null;
-  /** Extra attempts granted by owner decisions for the current step (per kind). */
-  readonly extraAttempts?: Partial<Record<ActiveRunKind, number>>;
-  /** Extra fix rounds granted by owner decisions. */
-  readonly extraFixRounds?: number;
+  /** Resolved owner decisions, including the run each decision applied to. */
+  readonly resolvedNeedsOwner?: readonly NeedsOwnerSnapshot[];
 }
 
 export interface SlotSnapshot {
@@ -607,13 +607,6 @@ export interface SetHostEnabledChange {
   readonly at: number;
 }
 
-export interface RecordExtraAllowanceChange {
-  readonly kind: "record_extra_allowance";
-  readonly cardId: number;
-  readonly allowance: "attempt" | "fix_round";
-  readonly runKind?: ActiveRunKind;
-}
-
 export type Change =
   | ReserveRunChange
   | TransitionRunChange
@@ -632,8 +625,7 @@ export type Change =
   | SetBatchStateChange
   | SetBatchCardStateChange
   | AddBatchCardChange
-  | SetHostEnabledChange
-  | RecordExtraAllowanceChange;
+  | SetHostEnabledChange;
 
 export interface ApplyResult {
   readonly changes: readonly Change[];

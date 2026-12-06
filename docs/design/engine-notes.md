@@ -161,48 +161,20 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
 
 ## Independent rule tests
 
-`test/engine-rules/` is byte for byte the suite written from engine.md without seeing the engine, except nine
-`skip` options listed below (assertions untouched). It uses its own camelCase contract; `src/engine/index.ts` serves
-it through `src/engine/contract.ts` (translation only: names, shapes, ids, option names, commit names), told apart
-by the policy it is given. Result: 72 pass, 9 skipped, 0 fail.
+`test/engine-rules/` exercises the camelCase contract written from the engine design. It imports
+the adapter in `test/support/engine-contract.ts`, which calls the same engine functions as the loop.
+All independent rules run, including the seeded properties and the real SQLite change-list tests.
 
-Remaining disagreements (rule; what the test assumes; what the engine does; which is right and why):
-
-- **D1, E15/E10** (`E15: PR merged or task dropped while an open run is cancelling`, skipped). The test assumes a
-  task closed without a pull request drops the card at once, also with a run in flight. The engine opens
-  `task_closed` instead (see E10 above). The engine follows review finding H3: a silent drop can throw away work
-  whose pull request was not yet seen. The test's "merged" half still holds; its batch assertions hold after a
-  "drop" decision.
-- **D2, E20** (three DB tests, skipped). The tests write commit names such as `sha-1` into `run.base_sha`,
-  `run.head_sha` and `card.head_sha`, which the database requires as 40 or 64 hex digits (data model rule 13), so
-  the database refuses them whatever the engine does. A test defect: with the names hex-encoded on the way into
-  the database (tried locally, not committed), all three pass.
-- **D4, owner grants without their run** (five property tests skipped: E3, E4, E5, E12, E15). The contract keeps
-  grants as counters per kind (`extraAttempts`); production ties each grant to the run it was given for
-  (`needs_owner.run_id`), so it lapses when the step moves on (E14). The adapter binds a grant only where the run
-  history alone makes its run certain, never from a limit (it may have changed since the grant): a grant is about a
-  failed run, a run whose cancel was requested, or the latest try of a step whose tries ran out, never the
-  succeeded run that ended an earlier step without a cancel request (every step allows at least one try, engine.md
-  Tries). If the runs that may carry a grant all lie in the current step, every grant counts; if all lie before
-  it, every grant lapsed. Otherwise the link is missing and the adapter throws (`engine-notes.md, D4`) instead of
-  guessing. Some seeds of the five property tests reach that case, so they are skipped with that reason; the
-  engine's own random test and walk check the same rules (E3-E5, E12, E15) on every step. Earlier versions tied
-  every grant to the latest run of its kind (second re-check M5), then used today's attempt limit to find the
-  recipient (third re-check M2); both could revive a lapsed grant. Fix-round grants count for the whole card in
-  both, so they map exactly.
-- **D3, contract gaps the adapter bridges** (no failing test; listed so nobody relies on them):
-  - Owner grants are counters instead of resolved entries; the adapter turns them into resolved entries (see D4)
-    and emits `record_extra_allowance`.
-  - The contract has no column for the dependencies a `blocked` entry names; the engine writes them into the
-    reason (`dependency dropped: 3, 4`), which the contract keeps verbatim, and the adapter reads them back.
-  - No change stores an observation id except a reminder, and none stores `waiting_on` within a stage
-    (`card_waiting` is dropped). The engine's idle-observation rule above keeps E9 replays exact anyway.
-  - A batch view has no runs: other members' open runs become stand-ins that count against the limit; a stop
-    cannot express cancel requests for them (dropped). The loop's real batch view has the runs.
-  - A waived dependency is removed (`set_card_dependencies remove`) instead of marked, and resolved entries are not
-    in the view, so a "hold" decision is not remembered once another entry opens and closes.
-  - Commit names that are not hex are spelled as 64 hex digits for the engine and turned back on the way out.
-  - Only gate `off` and merge by the owner (slice 1); `gateEnabled` and `mergeMode` are not read.
+- E14 grants retain the resolved owner entry and its run ID. The engine uses that history to count
+  current-step attempts and card-wide fix rounds.
+- E15 covers both an observed merge and an owner-approved drop after an issue closes with work
+  in flight. The batch waits for the cancelling run to close in both cases.
+- E20 spells fixture commit names as 64 hexadecimal digits before writing them to SQLite.
+- The adapter still reads blocked dependency IDs from the entry reason. Waived dependencies are
+  removed in the test world. The adapter has no change for re-arming a cancel or updating the
+  wait reason within a stage. A batch snapshot can indicate another member has open work but
+  lacks that member's run details. The adapter uses a stand-in for slot and batch accounting.
+- The independent tests exercise the slice 1 policy of gate off and merge by the owner.
 
 ## Open points of section 11
 

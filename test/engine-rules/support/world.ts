@@ -2,7 +2,7 @@
 // for the independent engine rule tests.
 
 import assert from "node:assert/strict";
-import { apply, assign, due, want } from "../../../src/engine/index.ts";
+import { apply, assign, due, want } from "../../support/engine-contract.ts";
 import {
   isOpenRunState,
   SLOT_RUN_KINDS,
@@ -15,7 +15,6 @@ import {
 } from "../../../src/db/index.ts";
 import {
   DEFAULT_POLICY,
-  type ActiveRunKind,
   type ApplyResult,
   type AssignResult,
   type BatchContext,
@@ -82,10 +81,6 @@ export interface World {
   slots: Map<number, SlotSnapshot>;
   leases: LeaseRecord[];
   outbox: OutboxRecord[];
-  extraAttempts: Map<number, Partial<Record<ActiveRunKind, number>>>;
-  extraFixRounds: Map<number, number>;
-  /** Records whether an owner ever granted an extra attempt or round for a card (for E14). */
-  ownerGrantedExtra: Set<number>;
   nextRunId: number;
   nextFindingId: number;
   nextNeedsOwnerId: number;
@@ -113,9 +108,6 @@ export function createWorld(setup: WorldSetup): World {
     slots: new Map(),
     leases: [],
     outbox: [],
-    extraAttempts: new Map(),
-    extraFixRounds: new Map(),
-    ownerGrantedExtra: new Set(),
     nextRunId: 1,
     nextFindingId: 1,
     nextNeedsOwnerId: 1,
@@ -215,9 +207,6 @@ export function cloneWorld(world: World): World {
     slots: new Map([...world.slots.entries()].map(([k, v]) => [k, { ...v }])),
     leases: world.leases.map((l) => ({ ...l })),
     outbox: world.outbox.map((o) => ({ ...o })),
-    extraAttempts: new Map([...world.extraAttempts.entries()].map(([k, v]) => [k, { ...v }])),
-    extraFixRounds: new Map(world.extraFixRounds),
-    ownerGrantedExtra: new Set(world.ownerGrantedExtra),
     nextRunId: world.nextRunId,
     nextFindingId: world.nextFindingId,
     nextNeedsOwnerId: world.nextNeedsOwnerId,
@@ -329,12 +318,11 @@ export function buildCardView(world: World, cardId: number): CardView {
     runs,
     findings,
     openNeedsOwner,
+    resolvedNeedsOwner: [...world.needsOwner.values()].filter((entry) => entry.cardId === cardId && entry.resolvedAt !== null),
     dependencies,
     dependencyGraph: world.dependencies,
     membership,
     batch,
-    extraAttempts: world.extraAttempts.get(cardId),
-    extraFixRounds: world.extraFixRounds.get(cardId),
   };
 }
 
@@ -589,6 +577,7 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
           world.needsOwner.set(existing.id, {
             ...existing,
             resolvedAt: Math.max(change.at, existing.openedAt),
+            resolution: change.resolution,
           });
         }
         break;
@@ -644,19 +633,6 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
           if (slot.hostId === change.hostId) {
             world.slots.set(slotId, { ...slot, hostEnabled: change.enabled });
           }
-        }
-        break;
-      }
-      case "record_extra_allowance": {
-        world.ownerGrantedExtra.add(change.cardId);
-        if (change.allowance === "fix_round") {
-          world.extraFixRounds.set(change.cardId, (world.extraFixRounds.get(change.cardId) ?? 0) + 1);
-        } else if (change.runKind !== undefined) {
-          const prev = world.extraAttempts.get(change.cardId) ?? {};
-          world.extraAttempts.set(change.cardId, {
-            ...prev,
-            [change.runKind]: (prev[change.runKind] ?? 0) + 1,
-          });
         }
         break;
       }
@@ -1073,9 +1049,19 @@ export function assertE13StageTransition(
   }
 }
 
+const EXTRA_TRY_OR_ROUND: Partial<Record<NeedsOwnerSnapshot["kind"], string>> = {
+  attempts_used: "one_more_attempt",
+  fix_rounds_used: "one_more_round",
+  fix_not_published: "rerun_fix",
+  pr_not_observed: "rerun_work",
+  run_failed: "retry",
+  run_overdue: "cancel_and_retry",
+};
+
 export function assertE14Limits(world: World, policy: Policy, context = ""): void {
   for (const card of world.cards.values()) {
-    if (world.ownerGrantedExtra.has(card.id)) continue;
+    if ([...world.needsOwner.values()].some((entry) => entry.cardId === card.id && entry.resolvedAt !== null &&
+      entry.resolution != null && entry.resolution === EXTRA_TRY_OR_ROUND[entry.kind])) continue;
     const cardRuns = [...world.runs.values()].filter((r) => r.cardId === card.id).sort((a, b) => a.id - b.id);
     const fixRuns = cardRuns.filter((r) => r.kind === "fix");
     assert.ok(

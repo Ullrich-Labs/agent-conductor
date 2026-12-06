@@ -11,7 +11,8 @@ of the checkout, command arguments and logs.
 Use the server-specific start script supplied with the instance to start its
 transient unit. Stop it with `systemctl --user stop "$UNIT"` and follow its logs
 with `journalctl --user -u "$UNIT" -f`. The start script recreates the unit with the
-same database and configuration.
+same database and configuration. See [database backup and restore](database-backup.md)
+for snapshots and migration rollback.
 
 From your workstation, forward the same port on both ends. Use the server access
 details and port supplied with the instance.
@@ -53,12 +54,21 @@ Add access token**. Both server entries use this one bearer against the shared
 loopback origin. T3 Code lists active sessions under **Settings → Sharing &
 access** and `t3 auth session list`.
 
+The trial bearer expires after 24 hours. Expiry can interrupt new starts, status
+checks and cancellation or recovery calls while runs are still open. For a batch
+that may outlast the token, issue a bearer with a longer approved lifetime or
+schedule rotation before expiry. Replace it in Settings and repeat the connection
+and server tests. The wrapper reads the replacement on its next operation.
+
 ## Configure the server mapping
 
 The instance loads `config/first-batch-runtime.mjs` through
-`APP_T3CODE_TRANSPORT_MODULE`. The private JSON file named by
-`APP_FIRST_BATCH_RUNTIME_CONFIG` defines the `repository`, the local
-`healthPort`, the durable `storeDirectory`, the private `reportDirectory`, and
+`APP_T3CODE_TRANSPORT_MODULE`. That path re-exports the example wiring in
+`config/examples/` so existing start scripts can keep using it. Use the
+[example JSON](../../config/examples/first-batch-runtime.json) as a reference
+and keep actual values in the mode-0600 JSON file named by
+`APP_FIRST_BATCH_RUNTIME_CONFIG`. It defines the `repository`, the local
+`healthPort` and `healthSecret`, the durable `storeDirectory`, the private `reportDirectory`, and
 a `servers` object keyed by the names used in Settings. Each server entry
 supplies `endpoint` (HTTPS or loopback HTTP origin), `projectId` for this
 repository, and `model` with `provider` (T3 Code provider instance ID),
@@ -70,9 +80,14 @@ checkout for that project and configure the model and options per role. The
 factory reads the write-only Settings key for each operation, including after
 replacement.
 
-Point `APP_T3CODE_HEALTH_URL` and `APP_T3CODE_SERVER_HEALTH_URL` at the local
-health listener's `/connection` and `/server` routes. The latter receives the
-Settings name in `server`. The app's report URL is `/api/agent/reports` at the
+Before starting a build with authenticated health checks, add `healthSecret`
+to the existing private JSON. Generate it with
+`node -e 'console.log(require("node:crypto").randomBytes(32).toString("base64url"))'`
+in a private shell and store it with the other private configuration.
+Point `APP_T3CODE_HEALTH_URL` and `APP_T3CODE_SERVER_HEALTH_URL` at the loopback
+HTTP listener's `/connection` and `/server` routes on `healthPort`. The latter
+receives the Settings name in `server`. The wrapper adds the
+`X-First-Batch-Health-Secret` header for Settings checks. The app's report URL is `/api/agent/reports` at the
 first `APP_ORIGINS` origin. Use a separate 32-byte `APP_REPORT_SIGNING_KEY`,
 keep the listener private, and confirm that the worker can access its private
 report socket and that the relay can reach the report URL. See the
@@ -85,6 +100,17 @@ thread's model. The wrapper maps pending starts the same way as new starts and
 forwards the recovery signal and blocked launch keys. Both recovery hooks
 are required at startup. Relay recovery needs the original report directory,
 signing key, and bridge stores.
+
+## Accepted report credential risks
+
+- The relay and agent share an OS user. Other processes under that user can reach the
+  reporter socket or read the reporter's environment while it sends.
+- The report credential with late-receipt scope has no expiry. If the run has no stored
+  report, that credential can store one late report and its audit entry after closure.
+- Revoking an issued report credential requires rotating `APP_REPORT_SIGNING_KEY`.
+  Rotation invalidates credentials already issued to open runs as well.
+
+See the [report intake ADR](../adr/0003-agent-reports.md) for the credential scopes.
 
 ## Run the batch
 
@@ -162,7 +188,8 @@ instance wrapper with its recovery hooks. Use the instance checkout and the
 same user unit. The agents' checkout is separate.
 
 Set `INSTANCE_DIR`, `UNIT`, `START`, `DB_FILE`, and `PORT` to the live
-instance's paths, unit, and port. Set `STORE_DIR` and `RELAY_DIR` from
+instance's paths, unit, and port. Set `PRIVATE_DIR` to a separate mode-0700
+directory for rollback configuration. Set `STORE_DIR` and `RELAY_DIR` from
 `storeDirectory` and `reportDirectory` in its private runtime JSON. Set
 `PREVIOUS_REF` to the commit that supplied the running build's static assets
 and transport wrapper. Set `WIRING_REF` to the commit in main that integrates
@@ -183,8 +210,9 @@ git merge-base --is-ancestor "$WIRING_REF" origin/main
 git cat-file -e "$PREVIOUS_REF:config/first-batch-runtime.mjs"
 BACKUP=$(mktemp -d "$INSTANCE_DIR/bridge-upgrade.XXXXXXXX")
 cp -a dist "$BACKUP/dist"
-cp -a "$INSTANCE_DIR/config" "$BACKUP/config"
-cp -p "$START" "$BACKUP/start"
+PRIVATE_ROLLBACK=$(mktemp -d "$PRIVATE_DIR/bridge-upgrade.XXXXXXXX")
+cp -a "$INSTANCE_DIR/config" "$PRIVATE_ROLLBACK/config"
+cp -p "$START" "$PRIVATE_ROLLBACK/start"
 
 backup_databases() {
   mkdir -p "$1/bridge"
@@ -253,9 +281,9 @@ done
 cp -p "$BACKUP/stopped/app.db" "$DB_FILE"
 mv "$STORE_DIR" "$BACKUP/failed/bridge"
 cp -a "$BACKUP/stopped/bridge" "$STORE_DIR"
-mv "$INSTANCE_DIR/config" "$BACKUP/failed/config"
-cp -a "$BACKUP/config" "$INSTANCE_DIR/config"
-cp -p "$BACKUP/start" "$START"
+mv "$INSTANCE_DIR/config" "$PRIVATE_ROLLBACK/failed-config"
+cp -a "$PRIVATE_ROLLBACK/config" "$INSTANCE_DIR/config"
+cp -p "$PRIVATE_ROLLBACK/start" "$START"
 "$START"
 ```
 

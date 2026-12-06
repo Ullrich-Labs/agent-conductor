@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, assign, due, want } from "../../src/engine/index.ts";
+import { apply, assign, due, want } from "../support/engine-contract.ts";
 import { CLOSED_RUN_STATES } from "../../src/db/index.ts";
 import {
   DEFAULT_POLICY,

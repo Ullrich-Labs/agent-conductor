@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, assign, due, want } from "../../src/engine/index.ts";
+import { apply, assign, due, want } from "../support/engine-contract.ts";
 import {
   CARD_HOLDS,
   CARD_STAGES,
@@ -387,7 +387,7 @@ function runPassWithDb(
   }
 }
 
-test("E20: full card lifecycle (work -> review changes -> fix -> review approve -> merge -> done) accepted by task-3 DB", { skip: "test defect: writes commit names like sha-1 into columns the database requires as 40/64 hex, see docs/design/engine-notes.md, Independent rule tests D2" }, () => {
+test("E20: full card lifecycle (work -> review changes -> fix -> review approve -> merge -> done) accepted by task-3 DB", () => {
   const setup: WorldSetup = {
     cardCount: 1,
     hosts: [
@@ -489,7 +489,7 @@ test("E20: full card lifecycle (work -> review changes -> fix -> review approve 
   }
 });
 
-test("E20: backwards clock, replayed facts, unknown->confirm, and adding card to done batch are accepted cleanly by task-3 DB", { skip: "test defect: writes commit names like sha-1 into columns the database requires as 40/64 hex, see docs/design/engine-notes.md, Independent rule tests D2" }, () => {
+test("E20: backwards clock, replayed facts, unknown->confirm, and adding card to done batch are accepted cleanly by task-3 DB", () => {
   const setup: WorldSetup = {
     cardCount: 2,
     hosts: [{ name: "alpha", workerSlots: 1, reviewerSlots: 1 }],
@@ -536,7 +536,7 @@ test("E20: backwards clock, replayed facts, unknown->confirm, and adding card to
   }
 });
 
-test("E20 (property): seeded random sequences commit every change list to real task-3 SQLite DB and verify rules 7, 13, 19, 20", { skip: "test defect: writes commit names like sha-1 into columns the database requires as 40/64 hex, see docs/design/engine-notes.md, Independent rule tests D2" }, () => {
+test("E20 (property): seeded random sequences commit every change list to real task-3 SQLite DB and verify rules 7, 13, 19, 20", () => {
   runSeededProperty("E20", { baseSeed: 2020, runs: 20 }, (rng) => {
     const setup: WorldSetup = {
       cardCount: 3,
