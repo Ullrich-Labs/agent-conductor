@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SCENARIOS } from "./fixtures/now/scenarios.ts";
-import { mountBrowser } from "./support/mount-browser.mjs";
+import { activeTags, mountBrowser } from "./support/mount-browser.mjs";
 import { dispatch, ORIGIN, session } from "./support/server-http.ts";
 import { databaseNowWorld, seedNow } from "./support/server-worlds.ts";
 
@@ -38,27 +38,33 @@ function build(t) {
   };
 }
 
-function signInBrowser(ctx, options) {
-  const login = { value: "" };
-  const password = { value: "", focus() {} };
-  const error = { textContent: "" };
-  const button = { disabled: true };
-  let submit;
-  const page = mountBrowser(ctx, {
-    ...options,
-    elements: {
-      "sign-in-form": { addEventListener: (_, handler) => { submit = handler; } },
-      "login-name": login, "login-password": password, "sign-in-submit": button, "sign-in-error": error,
-    },
-  });
+async function signInBrowser(ctx, html, request, options) {
+  const page = mountBrowser(ctx, { ...options, html });
+  const moduleTag = [...activeTags(html)].find(([tag, attrs]) =>
+    tag === "script" && attrs.get("type") === "module" && attrs.has("src"));
+  const modulePath = moduleTag?.[1].get("src");
+  assert.ok(modulePath, "the sign-in page declares a module script");
+  const button = page.document.getElementById("sign-in-submit");
+  assert.ok(button?.tagName === "BUTTON", "the sign-in page has a submit button");
+  const script = await request(modulePath);
+  assert.equal(script.statusCode, 200, modulePath);
+  const source = encodeURIComponent(script.chunks.join(""));
+  // Import the served module separately for each document so it binds to the current DOM.
+  await import(`data:text/javascript,${source}#${encodeURIComponent(ctx.name)}`);
+  const form = page.document.getElementById("sign-in-form");
+  const login = page.document.getElementById("login-name");
+  const passwordInput = page.document.getElementById("login-password");
+  const error = page.document.getElementById("sign-in-error");
   return {
     page,
     async signIn(name, value) {
       assert.equal(button.disabled, false);
       login.value = name;
-      password.value = value;
-      await submit({ preventDefault() {} });
-      assert.equal(password.value, "");
+      passwordInput.value = value;
+      const event = new Event("submit", { cancelable: true });
+      await form.dispatchEvent(event);
+      assert.equal(event.defaultPrevented, true);
+      assert.equal(passwordInput.value, "");
       return error.textContent;
     },
   };
@@ -245,11 +251,12 @@ test("production screens render SQLite snapshots and live changes from the compi
     const path = String(settingsEntry.headers.get("location"));
     const html = await request(path);
     assert.equal(html.statusCode, 200);
-    assert.match(html.chunks.join(""), /<form id="sign-in-form" method="post" action="\/api\/auth\/session"/);
-    assert.match(html.chunks.join(""), /<script type="module" src="\/app\/web\/sign-in.js"/);
-    assert.match(html.chunks.join(""), /type="password"[^>]+autocomplete="current-password"/);
-    assert.equal(html.chunks.join("").includes(passphrase), false);
-    assert.equal(html.chunks.join("").includes(login), false);
+    const markup = html.chunks.join("");
+    assert.match(markup, /<form id="sign-in-form" method="post" action="\/api\/auth\/session"/);
+    assert.match(markup, /<script type="module" src="\/app\/web\/sign-in.js"/);
+    assert.match(markup, /type="password"[^>]+autocomplete="current-password"/);
+    assert.equal(markup.includes(passphrase), false);
+    assert.equal(markup.includes(login), false);
     assert.equal(html.headers.get("set-cookie"), undefined);
     assert.equal(html.headers.get("cache-control"), "no-store");
     assert.equal(html.headers.get("x-frame-options"), "DENY");
@@ -273,8 +280,9 @@ test("production screens render SQLite snapshots and live changes from the compi
     })).statusCode, 415);
 
     const replies = [];
-    const browser = signInBrowser(ctx, { ...browserOptions(request, replies), search: "?next=/settings" });
-    await compiled.load("web/sign-in.js");
+    const browser = await signInBrowser(ctx, markup, request, {
+      ...browserOptions(request, replies), search: new URL(path, origin).search,
+    });
     const wrongPassword = randomBytes(24).toString("base64url");
     const incorrect = await browser.signIn(login, wrongPassword);
     assert.equal(incorrect, "The login name or password is incorrect.");
@@ -307,12 +315,42 @@ test("production screens render SQLite snapshots and live changes from the compi
     }
   });
 
+  const submitButton = /<button\b[^>]*\bid="sign-in-submit"[^>]*>.*?<\/button>/s;
+  const moduleScript = /<script type="module"[^>]*><\/script>/;
+  const missingButton = "the sign-in page has a submit button";
+  const missingScript = "the sign-in page declares a module script";
+  const signInMutations = [
+    ["the submit button ID changes", 'id="sign-in-submit"', 'id="renamed-submit"', missingButton],
+    ["the submit button is commented out", submitButton, "<!--\n$&\n-->", missingButton],
+    ["the submit button is inside nested templates", submitButton, "<template><template>$&</template></template>", missingButton],
+    ["the module script is commented out", moduleScript, "<!--\n$&\n-->", missingScript],
+    ["the module script is inside a template", moduleScript, "<template>$&</template>", missingScript],
+  ];
+  for (const [mutation, target, replacement, message] of signInMutations) {
+    await t.test("sign-in fails when " + mutation, async (ctx) => {
+      const { app } = openApp(ctx, mutation.replaceAll(" ", "-"));
+      const request = (path) => dispatch(app.handler, path);
+      const html = await request("/sign-in");
+      assert.equal(html.statusCode, 200);
+      const markup = html.chunks.join("");
+      const mutated = markup.replace(target, replacement);
+      assert.notEqual(mutated, markup);
+      await assert.rejects(signInBrowser(ctx, mutated, request, browserOptions(request)), {
+        name: "AssertionError",
+        message,
+      });
+    });
+  }
+
   await t.test("sign-in uses Now for unrecognized return paths", async (ctx) => {
-    const browser = signInBrowser(ctx, {
+    const { app } = openApp(ctx, "login-fallback");
+    const request = (path) => dispatch(app.handler, path);
+    const html = await request("/sign-in");
+    assert.equal(html.statusCode, 200);
+    const browser = await signInBrowser(ctx, html.chunks.join(""), request, {
       search: "?next=//other.invalid/settings",
       fetch: async () => new Response(null, { status: 204 }),
     });
-    await compiled.load("web/sign-in.js", "?unrecognized");
     await browser.signIn("first-admin", "placeholder");
     assert.deepEqual(browser.page.navigations, ["/"]);
   });

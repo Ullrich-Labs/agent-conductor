@@ -4,11 +4,14 @@ class Element {
   constructor(tagName, dataset = {}) {
     this.tagName = tagName;
     this.dataset = dataset;
+    this.listeners = new Map();
   }
 
   closest(selector) { return selector === "[data-drawer]" ? null : this; }
   getAttribute() { return null; }
   focus() {}
+  addEventListener(type, listener) { this.listeners.set(type, listener); }
+  dispatchEvent(event) { return this.listeners.get(event.type)?.(event); }
 }
 
 class Input extends Element {
@@ -39,12 +42,61 @@ class Form extends Element {
   querySelectorAll() { return [...this.inputs, ...this.selects]; }
 }
 
-export function mountBrowser(t, { fetch, search = "", hash = "", meta = {}, elements = {} }) {
+const RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title"]);
+
+export function* activeTags(html) {
+  // Tokenize the server's test markup so comment and template contents stay outside the document.
+  const markupPattern = /<!--.*?(?:--!?>|$)|<(\/?)([a-z][\w-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*)>/gis;
+  let templateDepth = 0;
+  for (let match = markupPattern.exec(html); match; match = markupPattern.exec(html)) {
+    const [, closing, name, attributes] = match;
+    if (name === undefined) continue;
+    const tag = name.toLowerCase();
+    const insideTemplate = templateDepth > 0;
+    if (tag === "template") {
+      templateDepth = closing ? Math.max(0, templateDepth - 1) : templateDepth + 1;
+    }
+    if (closing) continue;
+    if (RAW_TEXT_TAGS.has(tag)) {
+      const end = new RegExp("</" + tag + "\\s*>", "gi");
+      end.lastIndex = markupPattern.lastIndex;
+      markupPattern.lastIndex = end.exec(html) ? end.lastIndex : html.length;
+    }
+    if (insideTemplate) continue;
+
+    const attrs = new Map();
+    for (const [, name, doubleQuoted, singleQuoted, unquoted] of attributes.matchAll(
+      /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g,
+    )) {
+      attrs.set(name.toLowerCase(), doubleQuoted ?? singleQuoted ?? unquoted ?? "");
+    }
+    yield [tag, attrs];
+  }
+}
+
+function elementsById(html) {
+  const elements = new Map();
+  for (const [tag, attrs] of activeTags(html)) {
+    const id = attrs.get("id");
+    if (!id || elements.has(id)) continue;
+    const tagName = tag.toUpperCase();
+    const element = tagName === "INPUT"
+      ? new Input(attrs.get("name"), attrs.get("type") ?? "text")
+      : new Element(tagName);
+    element.disabled = attrs.has("disabled");
+    element.textContent = "";
+    elements.set(id, element);
+  }
+  return elements;
+}
+
+export function mountBrowser(t, { fetch, search = "", hash = "", meta = {}, html = "" }) {
   const streams = [];
   const nextStream = new Map();
   const requests = [];
   const navigations = [];
   const events = new Map();
+  const elements = elementsById(html);
   const root = {
     html: "", form: null, textarea: null,
     addEventListener(name, fn) { events.set(name, fn); },
@@ -93,7 +145,7 @@ export function mountBrowser(t, { fetch, search = "", hash = "", meta = {}, elem
     },
     location: { origin: ["http:", "", "127.0.0.1"].join("/"), hash, search, replace: (path) => navigations.push(path) },
     document: {
-      getElementById: (id) => id === "app" ? root : elements[id] ?? null,
+      getElementById: (id) => id === "app" ? root : elements.get(id) ?? null,
       querySelector: (query) => query in meta ? { getAttribute: () => meta[query] } : null,
       activeElement: null,
       addEventListener() {},
@@ -111,7 +163,7 @@ export function mountBrowser(t, { fetch, search = "", hash = "", meta = {}, elem
   }
   const settled = () => new Promise((resolve) => setImmediate(resolve));
   return {
-    root, settled, requests, streams, navigations,
+    root, settled, requests, streams, navigations, document: globals.document,
     stream(index) {
       return streams[index] ?? new Promise((resolve) => { nextStream.set(index, resolve); });
     },
