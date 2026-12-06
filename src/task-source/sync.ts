@@ -112,7 +112,14 @@ function syncIssue(
   const sourceKey = String(issue.number);
   const card = findCardBySource(db, projectId, sourceKey);
   const before = card === undefined ? null : storedIssue(card);
-  if (before?.id === issue.id && before.updatedAt !== null && before.updatedAt > issue.updatedAt) return false;
+  if (card !== undefined && before?.id === issue.id && before.updatedAt !== null && before.updatedAt > issue.updatedAt) {
+    // Even a stale snapshot confirms access. Keep the newer metadata and clear only the access failure.
+    const { missing, ...known } = before;
+    if (missing === undefined) return false;
+    updateCardTaskIssue(db, card.id, known);
+    if (missing.reported) report({ kind: "TaskIssueAccessChanged", cardId: card.id, status: "restored" });
+    return true;
+  }
 
   const bodyDigest = issue.body === undefined ? before?.bodyDigest ?? null
     : issue.body === null ? null : createHash("sha256").update(issue.body).digest("hex");

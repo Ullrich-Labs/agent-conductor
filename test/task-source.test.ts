@@ -354,7 +354,7 @@ test("ambiguous issue access is retried, recovers, and escalates once without cl
   let issueStatus = 404;
   let directChecks = 0;
   const { source } = fakeGitHub((url) => {
-    if (url.pathname === issuesPath) return Response.json(listed ? [issue(1)] : []);
+    if (url.pathname === issuesPath) return Response.json(listed ? [issue(1, { title: "Current title", updated_at: at(1) })] : []);
     assert.equal(url.pathname, `${issuesPath}/1`);
     directChecks += 1;
     return issueStatus === 200 ? Response.json(issue(1)) : Response.json({}, { status: issueStatus });
@@ -378,7 +378,8 @@ test("ambiguous issue access is retried, recovers, and escalates once without cl
   assert.deepEqual(await sync(2), []);
   assert.equal(directChecks, 3, "the issue was checked again after an ambiguous 404");
   const stored = () => JSON.parse(getCard(db, card.id)?.task_issue ?? "null");
-  assert.equal(stored()?.missing, undefined, "recovery clears the earlier uncertainty");
+  assert.equal(stored()?.missing, undefined, "even an older snapshot clears the earlier uncertainty");
+  assert.equal(getCard(db, card.id)?.title, "Current title");
 
   issueStatus = 404;
   assert.deepEqual(await sync(3), []);
@@ -398,6 +399,8 @@ test("ambiguous issue access is retried, recovers, and escalates once without cl
   assert.deepEqual((await sync(11)).map(({ fact }) => fact), [
     { kind: "TaskIssueAccessChanged", cardId: card.id, status: "restored" },
   ]);
+  assert.equal(stored()?.missing, undefined);
+  assert.equal(getCard(db, card.id)?.title, "Current title");
   issueStatus = 410;
   assert.equal((await sync(12))[0]?.fact.kind, "TaskChanged");
   assert.equal(getCard(db, card.id)?.stage, "dropped", "definite removal is a closed task");
@@ -420,9 +423,12 @@ test("finds a hidden comment marker on a later page after an uncertain write", a
 
   assert.equal(await source.findComment(repo, 1, "comment-action"), null);
   await assert.rejects(source.postComment(repo, 1, "Ready for review", "comment-action"));
+  const tag = stored[0].body.split("\n\n")[1];
+  stored[0].body = `A later edit ${tag} and some appended text.`;
+  stored.unshift({ id: 398, body: `A lookalike ${tag.replace(" -->", "0 -->")}` });
   assert.equal(await source.findComment(repo, 1, "comment-action"), 400);
   await source.postComment(repo, 1, "Ready for review", "comment-action");
-  assert.equal(stored.length, 1);
+  assert.equal(stored.length, 2, "only the delivered comment and the lookalike remain");
   assert.equal(requests.filter(({ request }) => request.method === "POST").length, 1);
 });
 

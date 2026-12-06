@@ -68,6 +68,7 @@ an outbox row, change a batch or a batch membership. The loop writes the log row
 | `DeadlinePassed` | `due` | Run, the deadline it was computed for |
 | `PullRequestObserved` | Task source (task 8) | Card, number, state (`open`, `merged`, `closed`), head commit |
 | `TaskChanged` | Task source (task 8) | Card, closed, new dependencies |
+| `TaskIssueAccessChanged` | Task source (task 8) | Card, status (`needs_owner`, `restored`, `removed`). `needs_owner` opens a task access entry and carries the reason, observation count and first-seen time. `restored` and `removed` resolve that entry. |
 | `OwnerDecision` | UI | "Needs you" entry, the chosen option |
 | `BatchCommand` | UI | Batch: start, pause, resume, stop, add or remove a card |
 | `HostChanged` | Settings or health check | Server, enabled or not |

@@ -187,7 +187,7 @@ export class GitHubTaskSource implements TaskSource {
         if (!isRecord(row) || !isId(row.id) || typeof row.body !== "string") {
           throw new Error("Invalid GitHub comments response");
         }
-        if (row.body.trimEnd().endsWith(`\n\n${tag}`) || row.body.trimEnd() === tag) return row.id;
+        if (row.body.includes(tag)) return row.id;
       }
       page = nextPage(response, first, numericRepoPath);
     }
