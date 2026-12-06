@@ -44,6 +44,13 @@ export type TaskStatus =
   | { kind: "label"; label: string; present: boolean };
 
 type DeliveryResult = Delivery<string | void>;
+type Refusal = Extract<DeliveryResult, { state: "refused" }>["error_class"];
+type LookupResult = Lookup<RuntimeRun | void> | { state: "not_found"; refusal: Refusal };
+
+function runtimeRefusal(error: RuntimeError): Refusal {
+  if (error.kind === "refused") return "transient";
+  return error.reason === "resume-unavailable" ? "resume_unavailable" : "permanent";
+}
 
 function startsRun(row: db.OutboxRow, run: db.RunRow): boolean {
   return row.kind === "launch" || (row.kind === "send" && row.dedupe_key === `send:${run.launch_key}`);
@@ -263,16 +270,12 @@ export class Outbox {
   }
 
   async #deliver(row: db.OutboxRow, action: Action): Promise<DeliveryResult> {
-    const { call, runtime, notifier, taskSource, reporting } = this.#options;
+    const { call, runtime, notifier, taskSource } = this.#options;
     const marker = row.dedupe_key;
     try {
       switch (action.kind) {
         case "start": {
-          const capability = reporting?.credential(action.run.id);
-          const request = reporting === undefined || capability === undefined ? action.request : {
-            ...action.request, reporting: { url: reporting.url, token: capability },
-          };
-          return { state: "sent", value: await runtime.start(action.run, request) };
+          return { state: "sent", value: await runtime.start(action.run, this.#startRequest(action)) };
         }
         case "nudge":
           await runtime.send(action.run, "Send the terminal report for this run to the app.", marker);
@@ -297,7 +300,7 @@ export class Outbox {
       return { state: "sent", value: undefined };
     } catch (error) {
       if (error instanceof RuntimeError && error.kind !== "unclear") {
-        return { state: "refused", error_class: error.kind === "refused" ? "transient" : "permanent" };
+        return { state: "refused", error_class: runtimeRefusal(error) };
       }
       if ((action.kind === "comment" || action.kind === "label") && error instanceof GitHubRequestError) {
         if (error instanceof GitHubRateLimitError || error.status === 429) return { state: "refused", error_class: "transient" };
@@ -380,8 +383,9 @@ export class Outbox {
         this.#deferLookup(current, action, at);
         return;
       }
-      if (start) apply({ type: "LookupNotFound", run_id: run!.id }, at);
-      this.#retry(current, "unknown", at, current.attempts, start, "not_found");
+      const refusal = "refusal" in lookup ? lookup.refusal : undefined;
+      if (start) apply({ type: "LookupNotFound", run_id: run!.id, refusal }, at);
+      this.#retry(current, "unknown", at, current.attempts, start, refusal ?? "not_found");
     });
   }
 
@@ -406,7 +410,14 @@ export class Outbox {
     }
   }
 
-  async #lookup(row: db.OutboxRow, action: Exclude<Action, { kind: "cancel" }>): Promise<Lookup<RuntimeRun | void>> {
+  #startRequest(action: StartAction): RuntimeStart {
+    const { reporting } = this.#options;
+    if (reporting === undefined) return action.request;
+    const bearer = reporting.credential(action.run.id);
+    return { ...action.request, reporting: { url: reporting.url, token: bearer } };
+  }
+
+  async #lookup(row: db.OutboxRow, action: Exclude<Action, { kind: "cancel" }>): Promise<LookupResult> {
     const { call, runtime, notifier, taskSource } = this.#options;
     const marker = row.dedupe_key;
     try {
@@ -419,11 +430,19 @@ export class Outbox {
       // An issue snapshot cannot prove an older label write completed, even when the label already matches.
       if (action.kind === "label") return { state: "unclear" };
       if (action.kind === "start") {
-        const found = await runtime.lookup(action.run);
+        const found = await runtime.lookup(action.run).catch(async (error) => {
+          if (!(error instanceof RuntimeError) || error.kind !== "unclear") throw error;
+          const recovered = await runtime.recoverPendingStart(action.run, this.#startRequest(action));
+          if (recovered === undefined) throw error;
+          return recovered;
+        });
         return found === undefined ? { state: "not_found" } : { state: "found", value: found };
       }
       return await runtime.wasSent(action.run, marker) ? { state: "found", value: undefined } : { state: "not_found" };
-    } catch {
+    } catch (error) {
+      if (isStart(action) && error instanceof RuntimeError && error.retainedStartRefusal) {
+        return { state: "not_found", refusal: runtimeRefusal(error) };
+      }
       return { state: "unclear" };
     }
   }

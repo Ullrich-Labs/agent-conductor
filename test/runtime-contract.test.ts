@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { inspect } from "node:util";
 import test from "node:test";
 import {
@@ -14,6 +15,7 @@ interface Fixture {
   failNextStart(error: RuntimeFailure | "lost-reply"): void;
   failNextSend(error: RuntimeFailure | "lost-reply"): void;
   setStatus(handle: RuntimeHandle, status: RuntimeStatus): void;
+  archiveThread(handle: RuntimeHandle): void;
 }
 
 const implementations: Record<string, (readReport: ReportReader) => Fixture> = {
@@ -24,6 +26,7 @@ const implementations: Record<string, (readReport: ReportReader) => Fixture> = {
       failNextStart: (failure) => fake.failNextStart(failure),
       failNextSend: (failure) => fake.failNextSend(failure),
       setStatus: (handle, status) => fake.setStatus(handle, status),
+      archiveThread: (handle) => fake.archiveThread(handle),
     };
   },
   "T3 Code bridge": (readReport) => {
@@ -35,6 +38,7 @@ const implementations: Record<string, (readReport: ReportReader) => Fixture> = {
       failNextStart: (failure) => transport.failNextStart(failure),
       failNextSend: (failure) => transport.failNextSend(failure),
       setStatus: (handle, status) => transport.setStatus(handle, status),
+      archiveThread: (handle) => transport.archiveThread(handle),
     };
   },
 };
@@ -80,6 +84,36 @@ for (const [name, fixture] of Object.entries(implementations)) {
     assert.equal(found.observation.status, "running");
     assert.deepEqual(await client.start(start), found.handle);
     assert.equal(starts(), 1);
+  });
+
+  test(`${name}: a fix has its own launch, recovers a lost reply and rejects invalid resumes`, async () => {
+    const { runtime, reconnect, starts, failNextStart, setStatus, archiveThread } = fixture(() => undefined);
+    const reporting = { url: "https://api.github.com", token: `bridge.1.${randomBytes(32).toString("base64url")}` };
+    const parent = await runtime.start({ ...start, reporting });
+    setStatus(parent, "idle");
+    const fix = {
+      ...start, launchKey: "fix-1", resume: parent,
+      reporting: { ...reporting, token: `bridge.2.${randomBytes(32).toString("base64url")}` },
+    };
+    await assert.rejects(runtime.start({ ...fix, project: "another-project" }), failure("permanent"));
+    await assert.rejects(runtime.start({ ...fix, resume: { ...parent, launchKey: "unknown" } }), failure("permanent"));
+    await assert.rejects(runtime.start({ ...fix, resume: { ...parent, reference: "unknown" } }), failure("permanent"));
+    await assert.rejects(runtime.start({ ...fix, reporting }), failure("refused"));
+    assert.deepEqual(await runtime.list(fix.launchKey), []);
+    assert.equal(starts(), 1);
+
+    failNextStart("lost-reply");
+    await assert.rejects(runtime.start(fix), failure("unclear"));
+    const recovered = await reconnect().start(fix);
+    assert.notEqual(recovered.reference, parent.reference);
+    assert.equal(starts(), 2);
+    assert.equal((await runtime.cancel(recovered)).workerProcess, "stopped");
+    assert.equal((await runtime.status(parent)).status, "idle");
+    archiveThread(parent);
+    await assert.rejects(runtime.start({ ...fix, launchKey: "fix-2", reporting: undefined }),
+      (error) => error instanceof RuntimeError && error.kind === "permanent" && error.reason === "resume-unavailable");
+    assert.deepEqual(await runtime.list("fix-2"), []);
+    assert.deepEqual(await reconnect().start(fix), recovered);
   });
 
   test(`${name}: retry after a lost reply also deduplicates without a previous successful lookup`, async () => {

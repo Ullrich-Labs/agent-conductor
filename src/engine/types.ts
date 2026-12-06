@@ -110,6 +110,8 @@ export interface RunInfo {
   cancel_requested_at: Ms | null;
   /** A valid persisted report proves the run started. */
   start_report_received?: boolean;
+  /** A permanently refused fix was an outbox send to its parent thread. */
+  start_was_send?: boolean;
   nudges: number;
   last_observation_id: string | null;
   /**
@@ -252,7 +254,7 @@ export type ObservedStatus = "active" | "idle" | "errored" | "gone";
 
 export interface StartSending { type: "StartSending"; run_id: Id }
 export interface StartConfirmed { type: "StartConfirmed"; run_id: Id; external_ref: string }
-export interface StartRefused { type: "StartRefused"; run_id: Id; error_class: "transient" | "permanent" }
+export interface StartRefused { type: "StartRefused"; run_id: Id; error_class: "transient" | "permanent" | "resume_unavailable" }
 export interface StartUnclear { type: "StartUnclear"; run_id: Id }
 export interface LookupFound { type: "LookupFound"; run_id: Id; external_ref: string; status: ObservedStatus }
 export interface LookupNotFound {

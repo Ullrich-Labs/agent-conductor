@@ -1,16 +1,24 @@
 import { writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { loadMasterKeys } from "./auth/index.ts";
-import { getHost, openDatabase, type Db, type HostRow } from "./db/index.ts";
-import { createAgentReports, REPORT_PATH, T3CodeRuntime, type T3CodeTransport } from "./runtime/index.ts";
+import { getHost, getRunByLaunchKey, isOpenRunState, listHosts, listOpenRuns, openDatabase, type Db, type HostRow } from "./db/index.ts";
+import {
+  createAgentReports, REPORT_PATH, REPORT_RELAY_RECOVERY_MS, T3CodeConfigurationError, T3CodeRuntime,
+  type ReportRelayRecovery, type T3CodeTransport,
+} from "./runtime/index.ts";
+import { systemClock } from "./loop/index.ts";
+import { callPort } from "./loop/call.ts";
+import { isReportRole } from "./runtime/report-schema.ts";
 import { createApp, type AppOptions } from "./server/app.ts";
 import { loadAssets } from "./server/assets.ts";
 import { SHUTDOWN_TIMEOUT_MS, stopServing } from "./server/shutdown.ts";
 import { createSettingsChecks } from "./server/settings-checks.ts";
 
 type TransportFactory = (host: HostRow) => T3CodeTransport;
+const RELAY_STARTUP_WAIT_MS = 250;
 type ConfiguredOptions = Omit<AppOptions, "bearerPost" | "masterKeys" | "settingsChecks"> & {
   createTransport?: TransportFactory;
 };
@@ -52,8 +60,19 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   });
   if (bridge === undefined) return app;
   let closing: Promise<void> | undefined;
+  let relayRecovery: Promise<void> | undefined;
   return {
     ...app,
+    async start() {
+      bridge.validateTransports();
+      await app.start();
+      if (reporting) {
+        relayRecovery ??= bridge.restoreReportRelays(reporting).then((blocked) => {
+          if (!closing) app.setReportRelayWarnings(blocked);
+        }).catch(() => console.error("The app could not publish T3 Code report relay recovery status."));
+        await Promise.race([relayRecovery, delay(RELAY_STARTUP_WAIT_MS, undefined, { ref: false })]);
+      }
+    },
     close() {
       return closing ??= Promise.allSettled([
         Promise.resolve().then(app.close),
@@ -67,21 +86,60 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
 
 function runtimeProvider(db: Db, createTransport: TransportFactory, reports: ReturnType<typeof createAgentReports>) {
   const hosts = new Map<number, { runtime: T3CodeRuntime; transport: T3CodeTransport }>();
+  const transports = new Set<T3CodeTransport>();
+  const shutdown = new AbortController();
+  function adapterForHost(hostId: number) {
+    const existing = hosts.get(hostId);
+    if (existing !== undefined) return existing;
+    const host = getHost(db, hostId);
+    if (host === undefined) throw new Error("Runtime host unavailable.");
+    const transport = createTransport(host);
+    transports.add(transport);
+    const runtime = new T3CodeRuntime(transport, reports.result);
+    const adapter = { runtime, transport };
+    hosts.set(hostId, adapter);
+    return adapter;
+  }
   return {
-    forHost(hostId: number) {
-      const existing = hosts.get(hostId);
-      if (existing !== undefined) return existing.runtime;
-      const host = getHost(db, hostId);
-      if (host === undefined) throw new Error("Runtime host unavailable.");
-      const transport = createTransport(host);
-      const runtime = new T3CodeRuntime(transport, reports.result);
-      hosts.set(hostId, { runtime, transport });
-      return runtime;
+    forHost: (hostId: number) => adapterForHost(hostId).runtime,
+    validateTransports() {
+      for (const host of listHosts(db)) adapterForHost(host.id);
+    },
+    async restoreReportRelays(reporting: { url: string; credential(runId: number): string }) {
+      const open = new Map(listOpenRuns(db).map((run) => [run.launch_key, run]));
+      const hostIds = new Set([...open.values()].flatMap((run) => run.host_id === null ? [] : [run.host_id]));
+      const results = await Promise.all([...hostIds].map(async (hostId) => {
+        const { transport } = adapterForHost(hostId);
+        const recover: ReportRelayRecovery = (key) => {
+          const run = open.get(key);
+          if (!run || run.host_id !== hostId || !isReportRole(run.kind)) return;
+          const current = getRunByLaunchKey(db, key);
+          if (!current || !isOpenRunState(current.state)) return;
+          const bearer = reporting.credential(run.id);
+          return { url: reporting.url, token: bearer };
+        };
+        try {
+          const blocked = await callPort(systemClock, REPORT_RELAY_RECOVERY_MS + 1_000, shutdown.signal,
+            (signal) => transport.restoreReportRelays(recover, signal));
+          if (!Array.isArray(blocked)) throw new Error("Missing relay recovery result.");
+          return blocked.flatMap((key) => {
+            const run = open.get(key);
+            return run?.host_id === hostId ? [run.id] : [];
+          });
+        } catch {
+          if (shutdown.signal.aborted) return [];
+          console.error("T3 Code transport could not confirm report relay recovery.");
+          return [...open.values()].filter((run) => run.host_id === hostId && isReportRole(run.kind)).map((run) => run.id);
+        }
+      }));
+      return results.flat();
     },
     async close() {
-      const transports = new Set([...hosts.values()].map((host) => host.transport));
+      shutdown.abort();
+      const closing = [...transports];
+      transports.clear();
       hosts.clear();
-      const closed = await Promise.allSettled([...transports].map(async (transport) => transport.close?.()));
+      const closed = await Promise.allSettled(closing.map(async (transport) => transport.close?.()));
       if (closed.some((result) => result.status === "rejected")) throw new Error("A transport could not close.");
     },
   };
@@ -122,9 +180,9 @@ export function serve(db: Db, app: ReturnType<typeof createConfiguredApp>, host:
     if (stopping) return;
     void app.start().then(() => {
       if (!stopping) console.log(`The app is listening on port ${port}.`);
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (stopping) return;
-      console.error("The engine loop could not start.");
+      console.error(error instanceof T3CodeConfigurationError ? error.message : "The engine loop could not start.");
       process.exitCode = 1;
       stop();
     });

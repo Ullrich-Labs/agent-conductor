@@ -17,22 +17,23 @@ export function createLiveData(db: Db, options: {
   choices: Choices;
   agentLink?: AgentLink;
 }) {
+  type Publication = PublishedState & { blockedReportRelays: ReadonlySet<number> };
   const { now, timezone } = options;
   const board = createFeed(personalizeOps);
   const settings = createFeed(personalizeSettingsOps);
-  let published: PublishedState = { timezone, dayStart: dayStartAt(now(), timezone), runtimes: [] };
+  let published: Publication = { timezone, dayStart: dayStartAt(now(), timezone), runtimes: [], blockedReportRelays: new Set() };
   let commandId: string | undefined;
 
-  function read(state: PublishedState) {
+  function read(state: Publication) {
     const rows = readBoardRows(db);
     return {
       board: readNow(db, rows, state, options.agentLink),
-      settings: readSettings(db, rows, state.timezone, options.choices),
+      settings: readSettings(db, rows, state.timezone, options.choices, state.blockedReportRelays),
     };
   }
 
   let previous = readTransaction(db, () => read(published));
-  function prepare(state: PublishedState, at: number) {
+  function prepare(state: Publication, at: number) {
     const next = read(state);
     const boardChange = board.prepare(storeOps(diffSnapshots(previous.board, next.board)), at);
     const settingsChange = settings.prepare(diffSettings(previous.settings, next.settings), at, commandId);
@@ -81,7 +82,8 @@ export function createLiveData(db: Db, options: {
     },
     settingsSnapshot(viewer: Identity) {
       return snapshot(settings, viewer, () =>
-        personalizeSettingsSnapshot(readSettings(db, readBoardRows(db), timezone, options.choices), viewer.role));
+        personalizeSettingsSnapshot(
+          readSettings(db, readBoardRows(db), timezone, options.choices, published.blockedReportRelays), viewer.role));
     },
     write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
       if (db.isTransaction) throw new Error("The publication must own the outer transaction.");
@@ -99,6 +101,10 @@ export function createLiveData(db: Db, options: {
     setRuntimeHealth(runtimes: LiveStatus["runtimes"]) {
       if (db.isTransaction) throw new Error("Health updates must be published outside write transactions.");
       publishTime(now(), runtimes.map((item) => ({ ...item })), published.dayStart);
+    },
+    setReportRelayWarnings(runIds: readonly number[]) {
+      const next = { ...published, blockedReportRelays: new Set(runIds) };
+      readTransaction(db, () => prepare(next, now()))();
     },
     settingsState: () => previous.settings,
     close() {

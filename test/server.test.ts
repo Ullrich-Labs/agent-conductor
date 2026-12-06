@@ -1,16 +1,23 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, get } from "node:http";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
 import {
-  acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getNeedsOwner, getOpenRun, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOpenNeedsOwner, listOutboxInState,
+  acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getInstallationId, getNeedsOwner, getOpenRun, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOpenNeedsOwner, listOutboxInState,
   listOwnerActions, moveOutbox, openDatabase, putSecret, readTransaction, reserveRun, setCardWaitingOn, transitionRun, writeSettingValue, type Db,
 } from "../src/db/index.ts";
 import { acquireLoopOwner } from "../src/db/loop-owner.ts";
 import { createConfiguredApp } from "../src/index.ts";
-import { createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, type RuntimeStart } from "../src/runtime/index.ts";
+import {
+  createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, T3CodeBridge, type ReportRelayRecovery, type RuntimeStart,
+} from "../src/runtime/index.ts";
 import { applyOps } from "../src/now/apply.ts";
 import type { NowSnapshot, StreamMessage } from "../src/now/contract.ts";
 import { checkSnapshot } from "./fixtures/now/rules.ts";
@@ -98,6 +105,41 @@ test("the real auth boundary surrounds every app route, and checks Host, Origin 
   assert.deepEqual((await f.request("/api/settings/command", {
     ...f.admin, method: "POST", raw: "{",
   })).json(), { error: "Send a JSON object.", field: null });
+});
+
+test("unauthenticated screen redirects honor the client's HTML preference", async (t) => {
+  const f = fixture(t, FIXED_CLOCK, undefined, {
+    asset: (path) => path === "/sign-in" ? { type: "text/html", body: "Sign in" } : undefined,
+  });
+  for (const [path, location] of [["/", "/sign-in"], ["/settings", "/sign-in?next=/settings"]]) {
+    for (const accept of [
+      "text/html;q=0",
+      "application/json, text/html;q=0.000, */*;q=1",
+      'text/html;profile="a,b";q=0',
+      String.raw`text/html;profile="a\",b";q=0`,
+    ]) {
+      const response = await f.request(path, { headers: { accept } });
+      assert.equal(response.statusCode, 401, `${path} with ${accept}`);
+      assert.equal(response.headers.has("location"), false);
+      assert.deepEqual(response.chunks, []);
+    }
+    for (const accept of [
+      "text/html",
+      "application/json, text/html;q=0.5",
+      'text/html;profile="a;q=0;b";q=0.5',
+      String.raw`application/json;profile="a\\", text/html;q=0.5`,
+    ]) {
+      const response = await f.request(path, { headers: { accept } });
+      assert.equal(response.statusCode, 302, `${path} with ${accept}`);
+      assert.equal(response.headers.get("location"), location);
+    }
+  }
+  for (const path of ["/api/now", "/api/settings"]) {
+    const response = await f.request(path, { headers: { accept: "text/html" } });
+    assert.equal(response.statusCode, 401, path);
+    assert.equal(response.headers.has("location"), false);
+    assert.deepEqual(response.chunks, []);
+  }
 });
 
 test("offline bootstrap creates the only first admin and that account can sign in", async (t) => {
@@ -665,6 +707,151 @@ test("the configured server starts the engine and consumes scoped reports throug
     });
   }
 });
+
+test("configured startup re-derives report capabilities only for the transport's open runs", async (t) => {
+  const db = openDatabase(":memory:");
+  insertProject(db, { name: "work", repo: "example/work" }, FIXED_CLOCK);
+  const host = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+  const otherHost = insertHost(db, { name: "second worker" }, FIXED_CLOCK, null);
+  const makeRun = (number: number, hostId: number) => {
+    const card = newCard(db, FIXED_CLOCK, number);
+    const run = reserveRun(db, { card_id: card, kind: "work", host_id: hostId, deadline_at: FIXED_CLOCK + 60_000 },
+      FIXED_CLOCK);
+    transitionRun(db, run.id, "starting", FIXED_CLOCK, "test");
+    return run;
+  };
+  const open = makeRun(1, host);
+  const closed = makeRun(2, host);
+  const other = makeRun(3, otherHost);
+  transitionRun(db, closed.id, "failed", FIXED_CLOCK, "test");
+  const signing = randomBytes(32);
+  const encoded = signing.toString("base64");
+  const reports = createAgentReports(db, signing);
+  const transports: number[] = [];
+  class RestorableTransport extends FakeT3CodeTransport {
+    constructor(run: typeof open) {
+      super();
+      this.run = run;
+    }
+
+    readonly run: typeof open;
+
+    async restoreReportRelays(recover: ReportRelayRecovery) {
+      transports.push(this.run.host_id!);
+      const reporting = recover(this.run.launch_key);
+      assert.equal(reporting?.url, ORIGIN + REPORT_PATH);
+      assert.ok(reporting?.token === reports.bridgeCredential(this.run.id));
+      assert.equal(recover(closed.launch_key), undefined);
+      assert.equal(recover((this.run.id === open.id ? other : open).launch_key), undefined);
+      return [];
+    }
+  }
+  const app = createConfiguredApp(db, {
+    origins: [ORIGIN], now: () => FIXED_CLOCK,
+    createTransport: (target) => new RestorableTransport(target.id === host ? open : other),
+  }, { APP_REPORT_SIGNING_KEY: encoded });
+  t.after(async () => { await app.close(); db.close(); });
+  await app.start();
+  assert.deepEqual(transports, [host, otherHost]);
+});
+
+test("startup serves while report relays are pending and Settings warns about an open unverified turn", async (t) => {
+  const db = openDatabase(":memory:");
+  const at = FIXED_CLOCK;
+  const admin = session(db, "engine-admin", "admin", at);
+  insertProject(db, { name: "work", repo: "example/work" }, at);
+  const host = insertHost(db, { name: "worker" }, at, null);
+  const card = newCard(db, at, 1);
+  const run = reserveRun(db, { card_id: card, kind: "work", host_id: host, deadline_at: at + 60_000 }, at);
+  transitionRun(db, run.id, "starting", at, "test");
+  const material = randomBytes(32).toString("base64");
+  let finish!: (blocked: readonly string[]) => void;
+  const pending = new Promise<readonly string[]>((resolve) => { finish = resolve; });
+  class SlowTransport extends FakeT3CodeTransport {
+    async restoreReportRelays() { return pending; }
+  }
+  const app = createConfiguredApp(db, { origins: [ORIGIN], now: () => at, createTransport: () => new SlowTransport() },
+    { APP_REPORT_SIGNING_KEY: material });
+  const watchdog = new AbortController();
+  t.after(async () => {
+    finish([]);
+    watchdog.abort();
+    await app.close();
+    db.close();
+  });
+  await Promise.race([
+    app.start(),
+    delay(1_000, undefined, { signal: watchdog.signal }).then(() => assert.fail("Startup waited for relay verification")),
+  ]);
+  watchdog.abort();
+  const settings = async () => (await dispatch(app.handler, "/api/settings", admin))
+    .json<SettingsSnapshot>().servers[0]!.line;
+  assert.doesNotMatch(await settings(), /Report relay recovery could not verify/);
+  finish([run.launch_key]);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(await settings(), /Report relay recovery could not verify an open run/);
+  app.write(() => transitionRun(db, run.id, "failed", at, "test"));
+  assert.doesNotMatch(await settings(), /Report relay recovery could not verify/);
+});
+
+test("restarting with a new signing key warns in Settings and leaves the open relay closed", async (t) => {
+  const db = openDatabase(":memory:");
+  const store = new DatabaseSync(":memory:");
+  const reportDirectory = mkdtempSync(join(tmpdir(), "report-key-rotation-"));
+  const at = FIXED_CLOCK;
+  const admin = session(db, "engine-admin", "admin", at);
+  insertProject(db, { name: "work", repo: "example/work" }, at);
+  const host = insertHost(db, { name: "worker" }, at, null);
+  const card = newCard(db, at, 1);
+  const run = reserveRun(db, { card_id: card, kind: "work", host_id: host, deadline_at: at + 60_000 }, at);
+  transitionRun(db, run.id, "starting", at, "test");
+  const originalKey = randomBytes(32);
+  const originalBearer = createAgentReports(db, originalKey).bridgeCredential(run.id);
+  const replacement = randomBytes(32).toString("base64");
+  const installationId = getInstallationId(db);
+  const options = { endpoint: new URL("https://api.github.com"), bearer: "test-session", reportDirectory, store, installationId };
+  const bridge = new T3CodeBridge(options);
+  const reference = createHash("sha256").update(JSON.stringify([installationId, run.launch_key])).digest("hex");
+  store.prepare(`INSERT INTO t3_bridge_launch
+    (launch_key, reference, project, report_digest, delivery) VALUES (?, ?, 'project', ?, 'accepted')`)
+    .run(run.launch_key, reference, createHash("sha256").update(originalBearer).digest("hex"));
+  let projectionFetches = 0;
+  t.mock.method(globalThis, "fetch", async (input: URL) => {
+    if (input.pathname !== "/api/orchestration/shell") projectionFetches++;
+    return Response.json({});
+  });
+  const log = t.mock.method(console, "error", () => {});
+  const app = createConfiguredApp(db, { origins: [ORIGIN], now: () => at, createTransport: () => bridge },
+    { APP_REPORT_SIGNING_KEY: replacement });
+  t.after(async () => { await app.close(); db.close(); store.close(); rmSync(reportDirectory, { recursive: true, force: true }); });
+  await app.start();
+
+  const snapshot = (await dispatch(app.handler, "/api/settings", admin)).json<SettingsSnapshot>();
+  assert.match(snapshot.servers[0]!.line, /Report relay recovery could not verify an open run/);
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments),
+    [["T3 Code report relay recovery could not verify stored credentials. Affected relays remain closed."]]);
+  assert.equal(projectionFetches, 0);
+  assert.deepEqual(readdirSync(reportDirectory), []);
+});
+
+for (const hook of ["restoreReportRelays", "recoverPendingStart"] as const) {
+  test(`configured startup fails when the T3 Code transport is missing ${hook}`, async (t) => {
+    const db = openDatabase(":memory:");
+    const host = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+    const material = randomBytes(32).toString("base64");
+    const transport = new FakeT3CodeTransport();
+    Object.defineProperty(transport, hook, { value: undefined });
+    const app = createConfiguredApp(db, {
+      origins: [ORIGIN], now: () => FIXED_CLOCK,
+      createTransport: (target) => {
+        assert.equal(target.id, host);
+        return transport;
+      },
+    }, { APP_REPORT_SIGNING_KEY: material });
+    t.after(async () => { await app.close(); db.close(); });
+    await assert.rejects(app.start(), { message: `T3 Code transport is missing required hook ${hook}.` });
+  });
+}
 
 function engineServer(t: TestContext, options: { now?: () => number; startupWaitMs?: number } = {}) {
   const db = openDatabase(":memory:");
