@@ -28,8 +28,9 @@ const BINARY = /\.(png|jpe?g|gif|webp|ico|pdf|woff2?)$/i;
 
 function walk(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    // In a Git worktree ".git" is a file that holds a local path, so skip the name whatever it is.
-    if (SKIP_DIRS.has(entry.name)) continue;
+    // In a Git worktree ".git" is a file that holds a local path, so skip that name whatever it is.
+    if (entry.name === ".git") continue;
+    if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) continue;
     if (entry.isDirectory()) {
       walk(path.join(dir, entry.name), out);
     } else {

@@ -98,7 +98,7 @@ Rules for facts:
 | State | Meaning | Leaves on | When the deadline passes |
 |---|---|---|---|
 | `reserved` | The run row, its slot and the start request are stored. Nothing was sent. | `StartSending` → `starting` | → `cancelled`. Safe, because nothing was sent. The card wants again. |
-| `starting` | The request is being sent. | `StartConfirmed` → `running`. `StartRefused` → `failed`. `StartUnclear` → `unknown`. | → `unknown` |
+| `starting` | The request is being sent. | `StartConfirmed` → `running`. `StartRefused` → `failed`. `StartUnclear` → `unknown`. | → `unknown`, opens the `start_unclear` entry and sets the lookup deadline, all in the same list of changes |
 | `unknown` | Sent, answer unclear. Keeps its slot. | `LookupFound` → `running`, or closed if it has ended. `LookupNotFound` → `failed`. | "Needs you" entry and a new deadline. **Never a second start.** |
 | `running` | The agent works. | `RunReported` → `succeeded`. `RunObserved` `errored` or `gone` → `failed`. `CancelConfirmed` → `cancelled`. | "Needs you" entry and a new deadline. |
 | `succeeded`, `failed`, `cancelled` | Closed. | Nothing. | No deadline. |
@@ -112,6 +112,8 @@ Rules for facts:
 - **Automatic retry** only for a start that definitely did not happen (`StartRefused` with `transient`,
   `LookupNotFound`, a `reserved` run that ran out of time) and for a run that is `gone`, up to `max_attempts` for
   that kind. A retry prefers another server. Every other failure opens a `run_failed` entry.
+- **Observations carry a stable id.** The core stores the id of the last `RunObserved` it consumed on the run, so a
+  replayed observation changes nothing (E9). The reminder count below moves only on a new id.
 - **No report.** When a running agent is observed `idle` without a report, the core sends one reminder and counts it
   on the run. At `max_nudges`, the next `idle` closes the run as `failed` with the class `no_report` and opens a
   `run_failed` entry. The work may exist, so there is no automatic retry.
@@ -151,7 +153,7 @@ back only on the two negative facts named in the table.
   and closes the "ready to merge" entry.
 - **Task closed.** With a pull request: no change, the pull request decides. Without one: `dropped`, and open runs
   get a cancel request. A `merged` fact and a `closed` task therefore end in `done` in either order.
-- **A dependency that is `dropped`** gives the waiting card the hold `blocked` and a "needs you" entry.
+- **A dependency that is `dropped`** gives the waiting card the hold `owner` and a "needs you" entry of kind `blocked`.
 
 Holds and "needs you":
 
@@ -209,7 +211,9 @@ Results:
   get a cancel request and the remaining cards leave the batch.
 - A membership goes from `queued` to `active` with the card's first grant, and to `finished` when the card is
   `done` or `dropped`.
-- A `running` batch becomes `done` in the same list of changes that finishes or removes its last card.
+- A card whose pull request is `merged` stays `active` in its batch until its open runs have closed (cancel
+  confirmed or ended). The membership then finishes, and the batch becomes `done` in the same list of changes as
+  the last membership (E15). A `running` batch also becomes `done` when its last card is removed.
 - **Stuck.** `assign` reports a `running` batch as stuck when it has an unfinished card, no open run, no grant in
   this pass and no open "needs you" entry on itself or on any of its cards. It then gets one `batch_stuck` entry
   that lists why each card waits.
@@ -260,7 +264,8 @@ every step of a random sequence of facts and passes.
 | E20 | Every list of changes is accepted by the database of task 3, with its log rows (rules 7, 19 and 20 there). |
 
 The walk: two cards, two servers with one worker and one reviewer slot each, a batch limit of 1 and of 2. Visit
-every state reachable by the facts of section 3 and check E1 to E6 and E11 to E17 in each.
+every state reachable by the facts of section 3, with deadlines classified as current, expired or superseded (so
+repeated `unknown` timeouts add no new states), and check E1 to E6 and E11 to E17 in each.
 
 ## 10. Acceptance checks
 

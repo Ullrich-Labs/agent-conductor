@@ -75,11 +75,11 @@ settles it.
 | Table | Columns | Notes |
 |---|---|---|
 | `host` | `name`, `enabled`, `state` | A server that can run agents. |
-| `host_slot` | `host_id`, `role`, `slot_no` | One row per existing slot. `role` is `worker`, `reviewer` or `gate`. |
+| `host_slot` | `host_id`, `role`, `slot_no`, `retired_at` | One row per slot ever created. `role` is `worker`, `reviewer` or `gate`. |
 | `slot_lease` | `host_slot_id`, `run_id`, `acquired_at`, `released_at` | Which run holds which slot. |
 
-Capacity is the number of `host_slot` rows. Lowering capacity deletes a slot row, which the database refuses while a
-lease on it is open. This is how "never more runs than slots" becomes a database rule instead of a count in code.
+Capacity is the number of `host_slot` rows that are not retired. Lowering capacity marks the slot row retired (`retired_at`) and keeps it, because released leases still
+reference it. The database refuses to retire a slot while a lease on it is open, and a retired slot is not granted. This is how "never more runs than slots" becomes a database rule instead of a count in code.
 
 ### 3.4 Outside actions and people
 
@@ -120,14 +120,14 @@ functions of task 4, which are the only writers of that field.
 | 3 | An open run always has a deadline. | Database: `CHECK` that `deadline_at` is set while the state is open |
 | 4 | A closed run has an end time, not before its start. | Database: `CHECK` |
 | 5 | A slot holds at most one run; a run holds at most one slot. | Database: unique index on `slot_lease(host_slot_id)` where `released_at` is null, and on `slot_lease(run_id)` where `released_at` is null |
-| 6 | Capacity cannot drop below what is in use. | Database: foreign key from `slot_lease` to `host_slot` with `RESTRICT` |
+| 6 | Capacity cannot drop below what is in use. | Database: trigger refuses setting `retired_at` while a lease on the slot is open, and refuses a lease on a retired slot |
 | 7 | An open run of kind work, review, fix or gate holds a slot. | Function, checked by a test that walks all states |
 | 8 | One card per task, and one card per pull request, within a project. | Database: unique index on `card(project_id, source, source_key)`, and on `card(project_id, pr_number)` where it is set |
 | 9 | A card is in at most one batch that is not finished. | Database: unique index on `batch_card(card_id)` where the state is `queued` or `active` |
 | 10 | Positions in a batch are unique. | Database: unique index on `batch_card(batch_id, position)` where the state is not `removed` |
 | 11 | A batch only holds cards of its own project. | Database: `batch_card` carries `project_id` and references both `batch(id, project_id)` and `card(id, project_id)` |
 | 12 | A card does not depend on itself. | Database: `CHECK`; longer cycles are refused by the function |
-| 13 | A card has exactly one open stage interval. | Database: unique index on `stage_interval(card_id)` where `left_at` is null |
+| 13 | A card has exactly one open stage interval. | Database: unique index allows at most one. The function creates and replaces it in the transaction that writes the card, and a test checks that one exists |
 | 14 | Log tables are never changed or deleted. | Database: triggers on `event` and `run_transition` |
 | 15 | An outside action is recorded once. | Database: unique index on `outbox(dedupe_key)` |
 | 16 | One "needs you" entry per cause, and one open entry per kind for a card or a batch. An entry names a card or a batch, not both. | Database: unique index on `needs_owner(cause_event_id)`; unique indexes on `needs_owner(card_id, kind)` and on `needs_owner(batch_id, kind)` where `resolved_at` is null; a `CHECK` |
@@ -149,7 +149,7 @@ Only what the Now screen and the engine need in slice 1:
 ## 6. Acceptance checks
 
 1. A fresh database is created by the migrations alone, and created again from an exported copy.
-2. For each rule 1 to 18 and the trigger of rule 20: a test performs the forbidden write through raw SQL and the
+2. For each rule 1 to 18 enforced in the database (not rule 7, which the function enforces) and the trigger of rule 20: a test performs the forbidden write through raw SQL and the
    database refuses it.
 3. A test inserts 10,000 random valid changes through the data-access layer and then verifies rules 7, 19 and 20.
 4. No query in the data-access layer reads `event` or `run_transition` except the two that list history for display.
