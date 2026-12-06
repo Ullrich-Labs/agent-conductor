@@ -33,6 +33,7 @@ export interface RunRow {
   report_hash: Uint8Array | null;
   report_applied_at: number | null;
   report_failed_at: number | null;
+  report_apply_failures: number;
   late_report_result: string | null;
   error_class: string | null;
   tokens_in: number | null;
@@ -264,6 +265,12 @@ export function markRunReportApplied(db: Db, reportId: string, at: number): bool
   return run(db, `UPDATE run SET report_applied_at = :at WHERE report_id = :report_id AND report_applied_at IS NULL
       AND report_failed_at IS NULL`,
     { report_id: reportId, at }) === 1;
+}
+
+/** Record a failed application after its savepoint has rolled back. */
+export function recordRunReportApplyFailure(db: Db, reportId: string): boolean {
+  return run(db, `UPDATE run SET report_apply_failures = report_apply_failures + 1
+    WHERE report_id = :reportId AND report_applied_at IS NULL AND report_failed_at IS NULL`, { reportId }) === 1;
 }
 
 /** Call in the same transaction that opens the owner entry for an exhausted report. */

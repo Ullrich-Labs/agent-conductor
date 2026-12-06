@@ -1,5 +1,6 @@
 import * as db from "../db/index.ts";
 import type { BatchInfo, BatchLoad, NeedInfo, NeedKind, RunInfo, SlotInfo, View } from "../engine/index.ts";
+import { hasStartReport } from "../runtime/reports.ts";
 
 function need(row: db.NeedsOwnerRow): NeedInfo {
   const options: unknown = JSON.parse(row.options ?? "null");
@@ -48,6 +49,7 @@ export function buildView(
     host_name: r.cancel_requested_at === null || r.host_id === null ? undefined : db.getHost(conn, r.host_id)?.name,
     slot_id: db.getOpenLease(conn, r.id)?.host_slot_id ?? null,
     observation_ids: db.listRunObservations(conn, r.id),
+    start_report_received: hasStartReport(r),
     result: JSON.parse(r.result ?? "null") as RunInfo["result"],
   }));
   const owner = card !== undefined && prNumber !== undefined

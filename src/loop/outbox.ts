@@ -348,8 +348,15 @@ export class Outbox {
         run = db.getRun(conn, run.id);
       }
       const current = db.getOutbox(conn, row.id);
-      if (current?.state !== "unknown") return;
       const start = isStart(action);
+      if (current?.state !== "unknown") {
+        // A report can settle delivery while the keyed lookup is still returning the handle.
+        if (start && current?.state === "sent" && found !== undefined && run?.state === "running" && run.external_ref === null) {
+          apply({ type: "LookupFound", run_id: run.id, external_ref: found.handle.reference,
+            status: observedStatus(found.observation) }, at);
+        }
+        return;
+      }
       if (start && run !== undefined && db.settleClosedStart(conn, run, at)) return;
 
       if (lookup.state === "found") {

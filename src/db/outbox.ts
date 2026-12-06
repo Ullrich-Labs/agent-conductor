@@ -108,14 +108,21 @@ export function moveOutbox(
 /** A closed run no longer needs start lookup. A persisted report proves delivery. */
 export function settleClosedStart(db: Db, row: RunRow, at: number): boolean {
   if (isOpenRunState(row.state)) return false;
-  const reported = row.result !== null;
+  settleStart(db, row, at, row.result !== null);
+  return true;
+}
+
+export function settleReportedStart(db: Db, row: RunRow, at: number): void {
+  settleStart(db, row, at, true);
+}
+
+function settleStart(db: Db, row: RunRow, at: number, reported: boolean): void {
   run(db, `UPDATE outbox SET state = :state, sent_at = :sentAt, next_attempt_at = NULL, last_error = :error
-    WHERE run_id = :id AND state IN ('sending', 'unknown')
+    WHERE run_id = :id AND (state IN ('sending', 'unknown') OR (:reported AND state = 'failed'))
       AND dedupe_key IN (:launch, :fix)`, {
-    id: row.id, launch: `launch:${row.launch_key}`, fix: `send:${row.launch_key}`,
+    id: row.id, launch: `launch:${row.launch_key}`, fix: `send:${row.launch_key}`, reported: reported ? 1 : 0,
     state: reported ? "sent" : "cancelled", sentAt: reported ? at : null, error: reported ? null : "run_closed",
   });
-  return true;
 }
 
 export function getOutbox(db: Db, id: number): OutboxRow | undefined {

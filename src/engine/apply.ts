@@ -249,6 +249,11 @@ class Draft {
     this.openNeed("cancel_unclear", `Cancellation unconfirmed for ${target}. Its worker may still be running.`, runScope(run));
   }
 
+  cancelReportedStart(run: DraftRun, externalRef: string | null): void {
+    this.confirmRunning(run, externalRef);
+    this.cancelUnclear(run);
+  }
+
   cancelRequest(run: DraftRun): void {
     const { launch_key } = run;
     this.outbox("cancel", `cancel:${launch_key}`, { launch_key, external_ref: run.external_ref ?? null },
@@ -265,6 +270,7 @@ class Draft {
       this.cancelRequest(run);
     } else {
       this.runSet(run, { cancel_requested_at: this.now });
+      if (run.start_report_received) this.cancelReportedStart(run, run.external_ref ?? null);
     }
   }
 
@@ -500,6 +506,7 @@ function handle(d: Draft, fact: Fact): Outcome {
   switch (fact.type) {
     case "StartSending":
     case "StartConfirmed":
+    case "ReportConfirmedStart":
     case "StartRefused":
     case "StartUnclear":
     case "LookupFound":
@@ -606,7 +613,7 @@ function handle(d: Draft, fact: Fact): Outcome {
 
 type RunFact = Extract<
   Fact,
-  { type: "StartSending" | "StartConfirmed" | "StartRefused" | "StartUnclear" | "LookupFound" | "LookupNotFound" | "RunObserved" | "CancelConfirmed" | "DeadlinePassed" }
+  { type: "StartSending" | "StartConfirmed" | "ReportConfirmedStart" | "StartRefused" | "StartUnclear" | "LookupFound" | "LookupNotFound" | "RunObserved" | "CancelConfirmed" | "DeadlinePassed" }
 >;
 
 const OBSERVED = ["active", "idle", "errored", "gone"];
@@ -628,10 +635,16 @@ function runFact(d: Draft, fact: RunFact): Outcome {
       if (run.state === "running") return rememberHandle(d, run, fact.external_ref);
       d.confirmRunning(run, fact.external_ref);
       return null;
+    case "ReportConfirmedStart":
+      if (!run.start_report_received || run.cancel_requested_at === null || (run.state !== "starting" && run.state !== "unknown")) {
+        return "wrong_state";
+      }
+      d.cancelReportedStart(run, run.external_ref ?? (isText(fact.external_ref) ? fact.external_ref : null));
+      return null;
     case "StartRefused":
       if (fact.error_class !== "transient" && fact.error_class !== "permanent") return "invalid";
       if (run.state === "reserved") return "not_sent";
-      if (run.state !== "starting") return "wrong_state";
+      if (run.state !== "starting" || run.start_report_received) return "wrong_state";
       d.failRun(run, `refused_${fact.error_class}`, fact.error_class === "permanent");
       return null;
     case "StartUnclear":
@@ -651,7 +664,7 @@ function runFact(d: Draft, fact: RunFact): Outcome {
       return null;
     case "LookupNotFound":
       if (run.state === "reserved") return "not_sent";
-      if (run.state !== "unknown") return "wrong_state";
+      if (run.state !== "unknown" || run.start_report_received) return "wrong_state";
       if (fact.refusal !== undefined && fact.refusal !== "transient" && fact.refusal !== "permanent") return "invalid";
       d.failRun(run, fact.refusal === undefined ? "not_found" : `refused_${fact.refusal}`, fact.refusal === "permanent");
       return null;
@@ -904,6 +917,7 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
   const by = fact.user_id ?? null;
   const open = openRunOf(d.runs);
   const option = fact.option;
+  if (need.kind === "start_unclear" && option === "confirm_missing" && open?.start_report_received) return "invalid_option";
   if (need.kind === "cancel_unclear") {
     if (open === undefined || open.cancel_requested_at === null || (need.run_id != null && need.run_id !== open.id)) {
       return "no_cancel_requested";

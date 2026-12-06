@@ -1,7 +1,7 @@
 import {
-  acquireLease, addCardToBatch, addDependency, addFinding, alertDedupeKey, enqueueOutbox, getNeedsOwner, getRun, getRunByLaunchKey, isOpenRunState,
+  acquireLease, addCardToBatch, addDependency, addFinding, alertDedupeKey, enqueueOutbox, getNeedsOwner, getRunByLaunchKey, isOpenRunState,
   markFindingFixed, openNeedsOwner, rearmCancel, recordEvent, recordNudge, reserveRun, resolveLabelDelivery, resolveNeedsOwner, setBatchCardState,
-  setBatchState, settleClosedStart, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, transitionRun, updateRun,
+  setBatchState, settleClosedStart, settleReportedStart, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, transitionRun, updateRun,
   waiveDependency, type Db,
 } from "../db/index.ts";
 import type { Change } from "../engine/index.ts";
@@ -16,12 +16,15 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
         acquireLease(db, change.slot_id, run.id, change.at);
         break;
       }
-      case "run_state":
-        transitionRun(db, change.run_id, change.to, change.at, change.cause, change.patch);
-        if (!isOpenRunState(change.to) && (change.cause === "OwnerDecision" || change.cause === "RunReported")) {
-          settleClosedStart(db, getRun(db, change.run_id)!, at);
+      case "run_state": {
+        const run = transitionRun(db, change.run_id, change.to, change.at, change.cause, change.patch);
+        if (change.to === "running" && run.cancel_requested_at !== null && run.report_id !== null) {
+          settleReportedStart(db, run, at);
+        } else if (!isOpenRunState(change.to) && (change.cause === "OwnerDecision" || change.cause === "RunReported")) {
+          settleClosedStart(db, run, at);
         }
         break;
+      }
       case "run_set": updateRun(db, change.run_id, change.patch, at); break;
       case "run_nudge": recordNudge(db, change.run_id, change.observation_id, at); break;
       case "cancel_retry": rearmCancel(db, change.run_id, at); break;

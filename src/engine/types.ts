@@ -108,6 +108,8 @@ export interface RunInfo {
   head_sha: string | null;
   deadline_at: Ms | null;
   cancel_requested_at: Ms | null;
+  /** A valid persisted report has established the start before its reply or lookup settled. */
+  start_report_received?: boolean;
   nudges: number;
   last_observation_id: string | null;
   /**
@@ -349,6 +351,7 @@ export type ProcessingFailed = {
 export type Fact =
   | ProcessingFailed
   | { type: "ReportApplicationFailed"; run_id: Id }
+  | { type: "ReportConfirmedStart"; run_id: Id; external_ref?: string }
   | StartSending
   | StartConfirmed
   | StartRefused

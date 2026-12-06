@@ -152,11 +152,16 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
         orderKey: (BigInt(card.order_key) - BigInt(Number.MIN_SAFE_INTEGER)).toString().padStart(17, "0"),
       } satisfies WCard;
     }),
-    needs: rows.needs.filter(needIsOpen).map((n) => ({
-      id: n.id, kind: n.kind, cardId: n.card_id, batchId: n.batch_id, openedAt: n.opened_at,
-      summary: n.reason, options: n.options,
-      optionLabels: n.kind === "run_overdue" ? { wait_longer: "Wait longer" } : undefined,
-    })),
+    needs: rows.needs.filter(needIsOpen).map((n) => {
+      const startReported = n.kind === "start_unclear" && n.card_id !== null && views.get(n.card_id)?.runs.some((run) =>
+        run.start_report_received && (n.run_id == null || n.run_id === run.id));
+      return {
+        id: n.id, kind: n.kind, cardId: n.card_id, batchId: n.batch_id, openedAt: n.opened_at,
+        summary: startReported ? "A report confirms this run started. Its worker may still be running." : n.reason,
+        options: startReported ? n.options.filter((option) => option !== "confirm_missing") : n.options,
+        optionLabels: n.kind === "run_overdue" ? { wait_longer: "Wait longer" } : undefined,
+      };
+    }),
     servers: rows.hosts.map((host) => ({
       id: host.id, name: host.name, enabled: Boolean(host.enabled),
       state: !host.enabled ? "disabled" : host.state === "online" ? "ok" : "unreachable",

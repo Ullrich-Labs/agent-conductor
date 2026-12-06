@@ -82,6 +82,18 @@ export function readStoredAgentReport(run: RunRow): AgentReport {
   return report;
 }
 
+/** A validated receipt proves existence while the start reply is still unresolved. */
+export function hasStartReport(run: RunRow): boolean {
+  if (run.report_id === null || (run.state !== "starting" && run.state !== "unknown")) return false;
+  try {
+    readStoredAgentReport(run);
+    return true;
+  } catch (error) {
+    if (error instanceof InvalidStoredReport) return false;
+    throw error;
+  }
+}
+
 /** Mount route as the bearerPost of createAuthenticatedHandler. Keep the signing key outside SQLite. */
 export function createAgentReports(db: Db, key: Uint8Array, now: () => number = Date.now) {
   const tokens = createScopedTokenSigner(key, "agent-report-v1");

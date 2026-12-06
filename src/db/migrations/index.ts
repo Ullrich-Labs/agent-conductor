@@ -10,6 +10,7 @@ import { sql as engineLoopOwner } from "./0009-engine-loop-owner.ts";
 import { sql as labelDeliveryReview } from "./0010-label-delivery-review.ts";
 import { sql as reportApplicationFailure } from "./0011-report-application-failure.ts";
 import { sql as cancelAndReportReview } from "./0012-cancel-and-report-review.ts";
+import { sql as reportApplicationAttempts } from "./0013-report-application-attempts.ts";
 
 export interface Migration {
   readonly version: number;
@@ -31,4 +32,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 10, name: "label-delivery-review", sql: labelDeliveryReview },
   { version: 11, name: "report-application-failure", sql: reportApplicationFailure },
   { version: 12, name: "cancel-and-report-review", sql: cancelAndReportReview },
+  { version: 13, name: "report-application-attempts", sql: reportApplicationAttempts },
 ];

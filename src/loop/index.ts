@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { acquireLoopOwner, ownsLoop, releaseLoopOwner, renewLoopOwner } from "../db/loop-owner.ts";
 import * as db from "../db/index.ts";
 import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy, type ProcessingFailed } from "../engine/index.ts";
-import { InvalidStoredReport, readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
+import { hasStartReport, InvalidStoredReport, readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
 import { syncProjectTasks } from "../task-source/sync.ts";
 import { callPort, type PortCall } from "./call.ts";
 import { applyFact, applyTaskFact } from "./facts.ts";
@@ -65,7 +65,7 @@ export class EngineLoop {
   #runtime: RunRuntime;
   #safetyInterval: number;
   #retryBaseMs: number;
-  #reportRetries = new Map<number, { attempts: number; retryAt: number }>();
+  #reportRetries = new Map<number, number>();
   #nextSafety = 0;
   #scheduleRetryAt = 0;
   #failedDeadlines = new Map<number, { deadline: number; retryAt: number }>();
@@ -260,7 +260,7 @@ export class EngineLoop {
           ? Math.max(retryAt, db.nextOutboxTime(this.#db, at, lane) ?? (retryAt || Infinity)) : Infinity;
       }));
       const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
-      const nextReport = Math.min(...Array.from(this.#reportRetries.values(), (retry) => retry.retryAt));
+      const nextReport = Math.min(...this.#reportRetries.values());
       const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport), nextSafety, nextSend, this.#renewAt);
       if (this.#active && Number.isFinite(next)) this.#arm(next);
     } catch (error) {
@@ -364,19 +364,24 @@ export class EngineLoop {
   #consumeReport(run: db.RunRow, at: number, externalRef?: string): boolean {
     const { report_id } = run;
     if (report_id === null || run.report_applied_at !== null || run.report_failed_at !== null) return true;
-    // Intake preserves the receipt, but its task outcome cannot release a cancelling worker's slot.
-    if (run.cancel_requested_at !== null && db.isOpenRunState(run.state)) {
+    const cancelling = run.cancel_requested_at !== null && db.isOpenRunState(run.state);
+    const establishesStart = cancelling && hasStartReport(run);
+    // A receipt can establish the start, but its task outcome cannot release a cancelling worker's slot.
+    if (cancelling && !establishesStart) {
       this.#reportRetries.delete(run.id);
       return true;
     }
-    const prior = this.#reportRetries.get(run.id);
-    if (prior !== undefined && prior.retryAt > at) return false;
-    const attempts = prior?.attempts ?? 0;
-    if (attempts === MAX_REPORT_ATTEMPTS) return this.#reviewReportFailure(run, report_id, at);
+    if ((this.#reportRetries.get(run.id) ?? 0) > at) return false;
+    if (run.report_apply_failures >= MAX_REPORT_ATTEMPTS) return this.#reviewReportFailure(run, report_id, at);
 
     this.#processDeadlines([run], at);
     try {
       db.transaction(this.#db, () => {
+        if (establishesStart) {
+          const result = this.#apply({ type: "ReportConfirmedStart", run_id: run.id, external_ref: externalRef }, at, "inbox");
+          if (result.reason !== "applied") throw new Error("Stored report could not confirm the start.");
+          return;
+        }
         const current = db.getRun(this.#db, run.id)!;
         let fact: ReturnType<typeof reportedFact> | undefined;
         try {
@@ -397,8 +402,11 @@ export class EngineLoop {
     } catch (error) {
       this.#reportError(error);
       if (!this.#active) throw error;
-      if (attempts + 1 === MAX_REPORT_ATTEMPTS) return this.#reviewReportFailure(run, report_id, at);
-      this.#reportRetries.set(run.id, { attempts: attempts + 1, retryAt: at + this.#retryBaseMs });
+      if (!db.recordRunReportApplyFailure(this.#db, report_id)) {
+        throw new Error("Could not count the report application failure.", { cause: error });
+      }
+      if (run.report_apply_failures + 1 >= MAX_REPORT_ATTEMPTS) return this.#reviewReportFailure(run, report_id, at);
+      this.#reportRetries.set(run.id, at + this.#retryBaseMs);
       return false;
     }
     this.#reportRetries.delete(run.id);
@@ -419,7 +427,7 @@ export class EngineLoop {
       this.#reportError(error);
       if (!this.#active) throw error;
     }
-    this.#reportRetries.set(run.id, { attempts: MAX_REPORT_ATTEMPTS, retryAt: at + this.#safetyInterval });
+    this.#reportRetries.set(run.id, at + this.#safetyInterval);
     return false;
   }
 

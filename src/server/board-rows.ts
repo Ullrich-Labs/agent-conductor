@@ -4,6 +4,7 @@ import {
   type RunRow, type StageIntervalRow,
 } from "../db/index.ts";
 import { defaultPolicy, NEED_OPTIONS, type BatchInfo, type NeedInfo, type NeedKind, type Policy, type SlotInfo, type View } from "../engine/index.ts";
+import { hasStartReport } from "../runtime/reports.ts";
 
 interface Dependency {
   card_id: number;
@@ -112,6 +113,7 @@ export function readBoardRows(db: Db) {
       card: card ? { ...card, waiting_on: intervals.get(card.id)?.find((row) => row.left_at === null)?.waiting_on ?? null } : null,
       runs: cardRuns.map((r) => ({
         ...r, slot_id: leaseByRun.get(r.id)?.host_slot_id ?? null,
+        start_report_received: hasStartReport(r),
         result: r.result === null ? null : JSON.parse(r.result) as unknown,
       })),
       findings: cardRuns.flatMap((r) => findings.get(r.id) ?? []),

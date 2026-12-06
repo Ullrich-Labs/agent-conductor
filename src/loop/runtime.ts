@@ -63,7 +63,10 @@ export class RunRuntime {
   }
 
   async cancel(run: RunRow): Promise<void> {
-    const handle = await this.#target(run);
+    const handle = await this.#target(run).catch(() => {
+      // Failure to find the target gives no evidence that the worker stopped. Retry the keyed lookup.
+      throw new RuntimeError("unclear");
+    });
     const confirmation = await this.#invoke(run.host_id, (runtime, signal) => runtime.cancel(handle, signal));
     if (confirmation?.workerProcess !== "stopped") {
       throw new RuntimeError("unclear");

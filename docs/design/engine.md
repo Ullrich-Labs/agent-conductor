@@ -97,6 +97,7 @@ Rules for facts:
 - **Closed is closed.** A fact about a closed run changes nothing and is logged as late.
 - **A report needs the launch key of the run.** A report with an unknown key, or for another card, is refused.
 - **A report proves the run exists.** A valid report for a run in `starting` or `unknown` is accepted.
+  Its receipt rules out **It did not start: start again**, even before the loop processes the report.
 - **A verdict counts only for the commit it names.** A review of an older commit closes the review run but does not
   move the card; the card wants a new review.
 - A `DeadlinePassed` fact for a deadline that has since been replaced changes nothing.
@@ -134,9 +135,10 @@ Rules for facts:
   to the attempt limit. Exhaustion or a passed deadline opens one `cancel_unclear` entry identifying the worker
   by run and host. The initial alert is sent once for this entry. **Look again** gives an exhausted action one
   more capped round with the same entry. After checking the worker, the owner can release the slot with an audited
-  decision. A `reserved` run closes at once. For a run in `starting` or `unknown`, the cancel is sent when the
-  run turns out to exist. A report received during cancellation stays in the inbox until the run closes and is
-  then handled as a late report.
+  decision. A `reserved` run closes at once. A valid report moves a cancelling `starting` or `unknown` run to
+  `running`, settles its start delivery, and opens the cancellation entry even if runtime lookup is unavailable.
+  The sender resolves the exact run by launch key when it has no handle. The report stays in the inbox until
+  the run closes and is then handled as a late report.
 
 Slice 1 answers every passed deadline of a sent run with a "needs you" entry. Slice 2 adds automatic answers
 (extend while the agent is active, cancel and retry) and deadlines on waits that have no run.

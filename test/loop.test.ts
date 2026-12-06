@@ -1058,6 +1058,93 @@ test("an unavailable T3 lookup raises a start entry without replacing a run acce
   conn.close();
 });
 
+test("a stored report proves a cancelling lost start even while keyed lookup is unavailable", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const owner = db.insertUser(conn, "owner", clock.now());
+  const runtime = new FakeRuntime();
+  runtime.onStart = (_request, key) => {
+    runtime.create(key);
+    return { state: "unclear" };
+  };
+  runtime.onLookup = () => { throw new RuntimeError("permanent"); };
+  const { loop } = setup(conn, clock, runtime, { maxOutboxAttempts: 2 });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = db.getOpenRun(conn, first)!;
+  assert.equal(run.state, "unknown");
+  assert.equal(run.external_ref, null);
+  assert.equal(runtime.agents.size, 1);
+  loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA1 });
+  clock.advance(100);
+  await drain();
+  const oldNeed = db.listOpenNeedsOwner(conn).find((need) => need.kind === "start_unclear")!;
+  assert.ok(oldNeed);
+  assert.equal(typeof db.getRun(conn, run.id)?.cancel_requested_at, "number");
+
+  const result = { pr_number: 1, head_sha: SHA2, summary: "Reported before the worker stopped" };
+  persistReport(conn, run, result);
+  const snapshot = () => readNow(conn, readBoardRows(conn), { timezone: "UTC", dayStart: 0, runtimes: [] });
+  const canStartAgain = () => snapshot().needs.some((need) => need.options.some((option) => option.id === "confirm_missing"));
+  assert.equal(canStartAgain(), false, "the stored receipt hides the stale choice before the loop wakes");
+  const stale = loop.accept({ type: "OwnerDecision", need_id: oldNeed.id, option: "confirm_missing", user_id: owner });
+  assert.equal(stale.reason, "invalid_option");
+  assert.ok(db.getOpenLease(conn, run.id));
+  await drain();
+
+  const cancel = `cancel:${run.launch_key}`;
+  assert.equal(db.getRun(conn, run.id)?.state, "running");
+  assert.ok(db.getOpenLease(conn, run.id));
+  assert.equal(db.getRun(conn, run.id)?.report_applied_at, null);
+  assert.equal(db.getOutboxByKey(conn, `launch:${run.launch_key}`)?.state, "sent");
+  assert.equal(db.getOutboxByKey(conn, cancel)?.state, "pending");
+  const need = db.listOpenNeedsOwner(conn).find((entry) => entry.kind === "cancel_unclear")!;
+  assert.equal(need.run_id, run.id);
+  assert.match(need.reason, /worker may still be running/i);
+  assert.equal(canStartAgain(), false);
+  clock.advance(10);
+  await drain();
+  assert.equal(db.getOutboxByKey(conn, cancel)?.state, "failed");
+  assert.equal(db.getOutboxByKey(conn, cancel)?.attempts, 2);
+  assert.equal(runtime.calls.filter((call) => call === cancel).length, 0, "no stop call uses a guessed handle");
+  assert.ok(db.getOpenLease(conn, run.id));
+
+  runtime.onLookup = undefined;
+  assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option: "look_again", user_id: owner }).reason, "applied");
+  await drain();
+  assert.equal(runtime.calls.filter((call) => call === cancel).length, 1);
+  assert.equal(db.getOutboxByKey(conn, cancel)?.state, "sent");
+  assert.equal(db.getRun(conn, run.id)?.state, "cancelled");
+  assert.equal(db.getRun(conn, run.id)?.report_applied_at, clock.now());
+  assert.equal(db.getOpenLease(conn, run.id), undefined);
+  assert.equal(db.getCard(conn, first)?.head_sha, SHA1);
+  assert.equal(db.listCardHistory(conn, first).filter((event) => event.kind === "RunReportedLate").length, 1);
+  assert.equal(runtime.agents.size, 1);
+});
+
+test("a cancel request uses report evidence already stored for an unknown start", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  const { first, batchId } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  runtime.onStart = () => ({ state: "unclear" });
+  runtime.onLookup = () => { throw new RuntimeError("unclear"); };
+  const { loop } = setup(conn, clock, runtime);
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = db.getOpenRun(conn, first)!;
+  assert.equal(run.state, "unknown");
+  persistReport(conn, run, { pr_number: 1, head_sha: SHA1, summary: "Already reported" });
+  loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA1 });
+  assert.equal(db.getRun(conn, run.id)?.state, "running");
+  assert.equal(db.getRun(conn, run.id)?.report_applied_at, null);
+  assert.ok(db.getOpenLease(conn, run.id));
+  assert.equal(db.getOutboxByKey(conn, `cancel:${run.launch_key}`)?.state, "pending");
+});
+
 test("a reminder with a lost reply is reconciled by its original dedupe key", async () => {
   const clock = new FakeClock();
   const conn = db.openDatabase(":memory:");
@@ -1471,46 +1558,49 @@ test("a valid stored report applies without rewriting its original JSON field or
   assert.deepEqual(errors, []);
 });
 
-test("persistent report application failure is escalated once for its run, even across loop restarts", async (t) => {
+test("persistent report application failure reaches its cap when restarting after each attempt", async (t) => {
   const clock = new FakeClock();
-  const conn = db.openDatabase(":memory:");
+  const directory = mkdtempSync(join(tmpdir(), "report-restarts-"));
+  const file = join(directory, "app.db");
+  let conn = db.openDatabase(file);
   const { batchId, first } = fixture(conn, clock);
   const runtime = new FakeRuntime();
-  const { loop, errors } = setup(conn, clock, runtime);
-  const restarted = setup(conn, clock, runtime);
-  t.after(async () => { await loop.stop(); await restarted.loop.stop(); conn.close(); });
-  startBatch(loop, batchId);
+  let current = setup(conn, clock, runtime);
+  t.after(async () => { await current.loop.stop(); conn.close(); rmSync(directory, { recursive: true, force: true }); });
+  startBatch(current.loop, batchId);
   await drain();
   const run = running(conn, first);
   const payload = { summary: "A valid report", head_sha: SHA1, pr_number: 4 };
-  conn.exec(`CREATE TEMP TRIGGER persistent_report_fault BEFORE INSERT ON event
+  conn.exec(`CREATE TRIGGER persistent_report_fault BEFORE INSERT ON event
     WHEN NEW.kind = 'RunReported' AND NEW.actor = 'inbox' AND NEW.run_id = ${run.id}
     BEGIN SELECT RAISE(ABORT, 'persistent report fixture'); END;`);
   persistReport(conn, run, payload);
   const reviews = () => db.listNeedsOwnerFor(conn, { card_id: first }).filter((need) => need.kind === "report_application_failed");
-  loop.wake();
-  await drain();
-  assert.equal(errors.length, 1);
-  assert.equal(reviews().length, 0);
-  for (let attempt = 2; attempt <= 4; attempt++) {
+  const restart = async () => {
+    await current.loop.stop();
+    conn.close();
     clock.advance(10);
+    conn = db.openDatabase(file);
+    current = setup(conn, clock, runtime);
+    current.loop.start();
     await drain();
-    assert.equal(errors.length, attempt);
+  };
+  current.loop.wake();
+  await drain();
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    assert.equal(current.errors.length, 1);
+    assert.equal(reviews().length, attempt === 4 ? 1 : 0);
+    assert.equal(db.getRun(conn, run.id)?.report_apply_failures, attempt);
+    if (attempt < 4) await restart();
   }
   assert.equal(db.getRun(conn, run.id)?.report_applied_at, null);
   assert.equal(db.getRun(conn, run.id)?.result, JSON.stringify(payload));
   assert.equal(db.getRun(conn, run.id)?.state, "running");
   assert.equal(reviews().length, 1);
   assert.equal(reviews()[0]?.run_id, run.id);
-  assert.equal(loop.accept({ type: "OwnerDecision", need_id: reviews()[0]!.id, option: "acknowledge", user_id: null }).reason, "applied");
-  clock.advance(20);
-  await drain();
-  assert.equal(errors.length, 4);
-  await loop.stop();
-  restarted.loop.start();
-  clock.advance(20);
-  await drain();
-  assert.deepEqual(restarted.errors, []);
+  assert.equal(current.loop.accept({ type: "OwnerDecision", need_id: reviews()[0]!.id, option: "acknowledge", user_id: null }).reason, "applied");
+  await restart();
+  assert.deepEqual(current.errors, []);
   assert.equal(reviews().length, 1);
 });
 
