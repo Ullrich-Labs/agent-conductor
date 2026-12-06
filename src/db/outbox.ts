@@ -122,3 +122,15 @@ export function listDueOutbox(db: Db, at: number, limit = 100): OutboxRow[] {
 export function listOutboxInState(db: Db, state: OutboxState): OutboxRow[] {
   return all<OutboxRow>(db, "SELECT * FROM outbox WHERE state = :state ORDER BY id", { state });
 }
+
+/** Earliest pending send or reconciliation that the sender can take. */
+export function nextOutboxTime(db: Db, at: number): number | null {
+  return one<{ next: number | null }>(db, `SELECT min(coalesce(next_attempt_at, :at)) AS next
+    FROM outbox WHERE state IN ('pending', 'unknown')`, { at })!.next;
+}
+
+/** Keep older actions ahead of newer ones when both are due, including actions that need reconciliation. */
+export function nextDueOutbox(db: Db, at: number): OutboxRow | undefined {
+  return one<OutboxRow>(db, `SELECT * FROM outbox WHERE state IN ('pending', 'unknown')
+    AND (next_attempt_at IS NULL OR next_attempt_at <= :at) ORDER BY id LIMIT 1`, { at });
+}

@@ -1,0 +1,541 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import * as db from "../src/db/index.ts";
+import { defaultPolicy } from "../src/engine/index.ts";
+import {
+  buildView, EngineLoop, type AgentRuntime, type AgentSend, type AgentStart, type AgentStatus, type AgentTarget,
+  type Clock, type Delivery, type LoopOptions, type Notifier, type TaskSource,
+} from "../src/loop/index.ts";
+import type { Checkpoint } from "../src/loop/outbox.ts";
+import type { TaskSourceBatch } from "../src/task-source/index.ts";
+
+const SHA1 = "1".repeat(40);
+const SHA2 = "2".repeat(40);
+
+class FakeClock implements Clock {
+  time = 1_000;
+  timers = new Map<() => void, number>();
+  now = () => this.time;
+
+  at(time: number, wake: () => void) {
+    this.timers.set(wake, time);
+    return () => { this.timers.delete(wake); };
+  }
+
+  advance(ms: number) {
+    this.time += ms;
+    for (const [wake, time] of this.timers) {
+      if (time > this.time) continue;
+      this.timers.delete(wake);
+      wake();
+    }
+  }
+}
+
+const sent = <T>(value: T): Delivery<T> => ({ state: "sent", value });
+const emptyTasks = (): TaskSourceBatch => ({
+  cursor: { since: null, validators: {} }, issues: [], unavailable: [], pullRequests: [],
+});
+
+class FakeRuntime implements AgentRuntime {
+  calls: string[] = [];
+  agents = new Map<string, string>();
+  reports = new Map<string, unknown>();
+  statusCalls = 0;
+  unclearFix = false;
+  onStart?: (request: AgentStart, key: string) => Delivery<string> | Promise<Delivery<string>>;
+  onStatus?: (target: AgentTarget, key: string) => AgentStatus | Promise<AgentStatus>;
+  onCancel?: () => Promise<Delivery>;
+
+  async start(request: AgentStart, key: string): Promise<Delivery<string>> {
+    this.calls.push(`start:${key}`);
+    if (this.onStart !== undefined) return this.onStart(request, key);
+    return this.create(key);
+  }
+
+  create(key: string): Delivery<string> {
+    assert.equal(this.agents.has(key), false, "the runtime received a second start for one run");
+    const ref = `agent-${this.agents.size + 1}`;
+    this.agents.set(key, ref);
+    return sent(ref);
+  }
+
+  async send(message: AgentSend, key: string): Promise<Delivery<string>> {
+    this.calls.push(`${message.kind}:${key}`);
+    const ref = message.request.external_ref ?? "agent";
+    if (message.kind === "fix") {
+      this.agents.set(key, ref);
+      if (this.unclearFix) return { state: "unclear" };
+    }
+    return sent(ref);
+  }
+
+  async status(target: AgentTarget, action?: { key: string }): Promise<AgentStatus> {
+    this.statusCalls++;
+    const key = action?.key ?? target.launch_key;
+    if (action !== undefined) this.calls.push(`lookup:${key}`);
+    if (this.onStatus !== undefined) return this.onStatus(target, key);
+    const external_ref = this.agents.get(key);
+    return external_ref === undefined ? { state: "not_found" }
+      : { state: "found", value: { external_ref, status: "active", observation_id: `active:${key}` } };
+  }
+
+  async result(target: AgentTarget) { return this.reports.get(target.launch_key) ?? null; }
+  async list() { return []; }
+  async health() { return "online" as const; }
+  async cancel(target: AgentTarget): Promise<Delivery> {
+    this.calls.push(`cancel:${target.launch_key}`);
+    return this.onCancel === undefined ? sent(undefined) : this.onCancel();
+  }
+}
+
+function fixture(conn: db.Db, clock: FakeClock, limit = 1) {
+  const at = clock.now();
+  const projectId = db.insertProject(conn, { name: "Example", repo: "example/tasks" }, at);
+  const worker = db.insertHost(conn, { name: "worker" }, at, null);
+  const review = db.insertHost(conn, { name: "reviewer" }, at, null);
+  db.addSlot(conn, worker, "worker", at, null);
+  db.addSlot(conn, review, "reviewer", at, null);
+  const batchId = db.insertBatch(conn, { project_id: projectId, name: "Batch", parallel_limit: limit }, at);
+  const card = (number: number) => db.insertCard(conn, {
+    project_id: projectId, source_key: `${number}`, title: `Task ${number}`, url: `https://github.com/example/tasks/issues/${number}`,
+  }, at, "test");
+  const first = card(1);
+  db.addCardToBatch(conn, { batch_id: batchId, card_id: first, position: 0 }, at);
+  return { batchId, first, card, worker };
+}
+
+function setup(conn: db.Db, clock: FakeClock, runtime: FakeRuntime, options: Partial<LoopOptions> = {}) {
+  const errors: unknown[] = [];
+  const taskSource: TaskSource = {
+    readChanges: async () => emptyTasks(),
+    findComment: async () => null,
+    postComment: async () => {},
+    setLabel: async () => {},
+    setState: async () => {},
+  };
+  const notifier: Notifier = { send: async () => sent(undefined), lookup: async () => ({ state: "not_found" }) };
+  const loop = new EngineLoop({
+    db: conn, clock, runtime, taskSource, notifier, safetyIntervalMs: 100, retryBaseMs: 10,
+    policy: (id) => ({
+      ...defaultPolicy(id),
+      deadlines: { reserved: 30, starting: 20, unknown: 30, cancel: 25, running: { work: 50, review: 50, fix: 50 } },
+    }),
+    onError: (error) => { errors.push(error); },
+    ...options,
+  });
+  return { loop, errors, taskSource, notifier };
+}
+
+// All port calls settle through promises. Only the fake clock runs timers.
+async function drain() {
+  for (let step = 0; step < 100; step++) await Promise.resolve();
+}
+
+function startBatch(loop: EngineLoop, batchId: number) {
+  assert.equal(loop.accept({ type: "BatchCommand", batch_id: batchId, command: "start" }).reason, "applied");
+  loop.start();
+}
+
+function running(conn: db.Db, card: number) {
+  const run = db.getOpenRun(conn, card);
+  assert.equal(run?.state, "running");
+  return run!;
+}
+
+function report(loop: EngineLoop, run: db.RunRow, result: unknown) {
+  const { card_id, launch_key } = run;
+  return loop.accept({ type: "RunReported", card_id, launch_key, result });
+}
+
+test("start survives a crash at each persistence and delivery boundary", async (t) => {
+  const states: Record<Checkpoint, [db.OutboxState, db.RunState, number]> = {
+    before_claim: ["pending", "reserved", 0],
+    claim_written: ["pending", "reserved", 0],
+    claim_committed: ["sending", "starting", 0],
+    delivery_returned: ["sending", "starting", 1],
+    settlement_written: ["sending", "starting", 1],
+    settlement_committed: ["sent", "running", 1],
+  };
+  for (const [failure, [state, runState, started]] of Object.entries(states)) {
+    await t.test(failure, async () => {
+      const directory = mkdtempSync(join(tmpdir(), "loop-"));
+      const file = join(directory, "state.db");
+      const clock = new FakeClock();
+      let conn = db.openDatabase(file, { now: clock.now });
+      const runtime = new FakeRuntime();
+      try {
+        const { batchId, first } = fixture(conn, clock);
+        const { loop, errors } = setup(conn, clock, runtime, {
+          checkpoint: (point, row) => {
+            if (point === failure && row.kind === "launch") throw new Error(failure);
+          },
+        });
+        startBatch(loop, batchId);
+        await drain();
+        await loop.stop();
+        assert.equal(errors.length, 1);
+        const original = db.getOpenRun(conn, first)!;
+        assert.equal(original.state, runState);
+        assert.equal(db.getOutboxByKey(conn, `launch:${original.launch_key}`)?.state, state);
+        assert.equal(runtime.agents.size, started);
+        conn.close();
+
+        conn = db.openDatabase(file, { now: clock.now });
+        const restarted = setup(conn, clock, runtime);
+        restarted.loop.start();
+        await drain();
+        await restarted.loop.stop();
+
+        const recovered = running(conn, first);
+        assert.equal(runtime.agents.size, 1);
+        assert.equal(runtime.calls.filter((call) => call.startsWith("start:")).length, 1);
+        assert.equal(db.listOpenLeases(conn).length, 1);
+        assert.equal(db.getOutboxByKey(conn, `launch:${recovered.launch_key}`)?.state, "sent");
+        assert.equal(db.listCardRuns(conn, first).length, failure === "claim_committed" ? 2 : 1);
+        assert.equal(runtime.calls.includes(`lookup:${original.launch_key}`), state === "sending");
+        assert.deepEqual(db.listRunHistory(conn, recovered.id).map((r) => r.to_state),
+          failure === "delivery_returned" || failure === "settlement_written"
+            ? ["reserved", "starting", "unknown", "running"] : ["reserved", "starting", "running"]);
+        assert.deepEqual(restarted.errors, []);
+      } finally {
+        conn.close();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("an unclear start holds its slot through uncertain lookups and creates a new run only after authoritative absence", async (t) => {
+  for (const found of [true, false]) {
+    await t.test(found ? "lookup finds the agent" : "lookup confirms absence", async () => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:", { now: clock.now });
+      const { batchId, first } = fixture(conn, clock);
+      const runtime = new FakeRuntime();
+      let firstStart = true;
+      let uncertain = true;
+      runtime.onStart = (_request, key) => {
+        if (!firstStart) return runtime.create(key);
+        firstStart = false;
+        if (found) runtime.create(key);
+        throw new Error("lost reply");
+      };
+      runtime.onStatus = (_target, key) => {
+        if (uncertain) return { state: "unclear" };
+        return found ? { state: "found", value: { external_ref: runtime.agents.get(key)!, status: "active", observation_id: "found" } }
+          : { state: "not_found" };
+      };
+      const { loop, errors } = setup(conn, clock, runtime);
+      startBatch(loop, batchId);
+      await drain();
+      const original = db.getOpenRun(conn, first)!;
+      assert.equal(original.state, "unknown");
+      assert.deepEqual(runtime.calls, [`start:${original.launch_key}`, `lookup:${original.launch_key}`]);
+      assert.equal(db.listOpenLeases(conn).length, 1);
+      clock.advance(30);
+      await drain();
+      assert.equal(db.listOpenNeedsOwner(conn)[0]?.kind, "start_unclear");
+      assert.equal(db.listCardRuns(conn, first).length, 1);
+      uncertain = false;
+      clock.advance(70);
+      await drain();
+      assert.equal(running(conn, first).id === original.id, found);
+      assert.equal(db.getRun(conn, original.id)?.error_class, found ? null : "not_found");
+      assert.equal(db.getOutboxByKey(conn, `launch:${original.launch_key}`)?.state, found ? "sent" : "failed");
+      assert.equal(runtime.agents.size, 1);
+      assert.equal(runtime.calls.filter((call) => call === `start:${original.launch_key}`).length, 1);
+      assert.deepEqual(errors, []);
+      await loop.stop();
+      conn.close();
+    });
+  }
+});
+
+test("event and deadline wakes run before the safety interval, which recovers a missed report", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const { loop, errors } = setup(conn, clock, runtime);
+  loop.start();
+  await drain();
+  assert.equal(runtime.calls.length, 0);
+  loop.accept({ type: "BatchCommand", batch_id: batchId, command: "start" });
+  await drain();
+  const work = running(conn, first);
+  assert.equal(runtime.statusCalls, 0);
+  assert.equal(Math.min(...clock.timers.values()), work.deadline_at);
+  clock.advance(50);
+  await drain();
+  assert.equal(db.listOpenNeedsOwner(conn)[0]?.kind, "run_overdue");
+  assert.equal(runtime.statusCalls, 0);
+  runtime.reports.set(work.launch_key, { pr_number: 2, head_sha: SHA1, summary: "Work finished" });
+  clock.advance(50);
+  await drain();
+  assert.equal(db.getRun(conn, work.id)?.state, "succeeded");
+  assert.equal(db.getOpenRun(conn, first)?.kind, "review");
+  assert.equal(db.listOpenNeedsOwner(conn).length, 0);
+  assert.deepEqual(errors, []);
+  await loop.stop();
+  assert.equal(clock.timers.size, 0);
+  conn.close();
+});
+
+test("a fix round takes the last place before a new card; batch completion waits for the last run to close", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first, card } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const { loop, errors } = setup(conn, clock, runtime);
+  startBatch(loop, batchId);
+  await drain();
+  report(loop, running(conn, first), { pr_number: 1, head_sha: SHA1, summary: "First version" });
+  await drain();
+  const review = running(conn, first);
+  assert.equal(review.kind, "review");
+  const second = card(2);
+  runtime.unclearFix = true;
+  loop.accept({ type: "BatchCommand", batch_id: batchId, command: "add", card_id: second });
+  report(loop, review, {
+    reviewed_sha: SHA1, verdict: "changes", findings: [{ severity: "major", title: "Handle the empty list" }],
+  });
+  await drain();
+  const fix = running(conn, first);
+  assert.equal(fix.kind, "fix");
+  assert.ok(runtime.calls.includes(`fix:${fix.launch_key}`));
+  assert.equal(runtime.calls.filter((call) => call === `fix:${fix.launch_key}`).length, 1);
+  assert.ok(runtime.calls.includes(`lookup:${fix.launch_key}`));
+  assert.equal(db.listCardRuns(conn, second).length, 0);
+  assert.equal(db.listOpenLeases(conn).length, 1);
+
+  report(loop, fix, { head_sha: SHA2, addressed: [db.listFindings(conn, review.id)[0]!.id] });
+  await drain();
+  report(loop, running(conn, first), { reviewed_sha: SHA2, verdict: "approve", findings: [] });
+  await drain();
+  assert.equal(db.getCard(conn, first)?.stage, "merge");
+  const work = running(conn, second);
+  assert.equal(db.listOpenLeases(conn).length, 1);
+  loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA2 });
+  assert.equal(db.getBatch(conn, batchId)?.state, "running");
+
+  let confirm!: (result: Delivery) => void;
+  runtime.onCancel = () => new Promise((resolve) => { confirm = resolve; });
+  loop.accept({ type: "PullRequestObserved", card_id: second, state: "merged", number: 2, head_sha: SHA1 });
+  await drain();
+  assert.ok(runtime.calls.includes(`cancel:${work.launch_key}`));
+  assert.deepEqual(db.listBatchCards(conn, batchId).map((m) => m.state), ["finished", "active"]);
+  assert.equal(db.getBatch(conn, batchId)?.state, "running");
+  assert.equal(db.listOpenLeases(conn).length, 1);
+
+  let stopped = false;
+  const stop = loop.stop().then(() => { stopped = true; });
+  await drain();
+  assert.equal(stopped, false, "shutdown waits for the in-flight cancel");
+  confirm(sent(undefined));
+  await stop;
+  assert.deepEqual(db.listBatchCards(conn, batchId).map((m) => m.state), ["finished", "finished"]);
+  assert.equal(db.getBatch(conn, batchId)?.state, "done");
+  assert.equal(db.listOpenLeases(conn).length, 0);
+  assert.deepEqual(errors, []);
+  conn.close();
+});
+
+test("two batches share one worker slot and a replayed older observation does not nudge again", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first, card } = fixture(conn, clock, 2);
+  const second = card(2);
+  const otherBatch = db.insertBatch(conn, {
+    name: "Other", project_id: db.getCard(conn, first)!.project_id, parallel_limit: 2,
+  }, clock.now());
+  db.addCardToBatch(conn, { batch_id: otherBatch, card_id: second, position: 0 }, clock.now());
+  const runtime = new FakeRuntime();
+  const { loop, errors } = setup(conn, clock, runtime);
+  loop.accept({ type: "BatchCommand", batch_id: otherBatch, command: "start" });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  assert.equal(db.getOpenRun(conn, second), undefined);
+  assert.equal(db.listOpenNeedsOwner(conn).length, 0);
+
+  const idle = { type: "RunObserved", run_id: run.id, observation_id: "idle", status: "idle" } as const;
+  loop.accept(idle);
+  loop.accept({ ...idle, observation_id: "active", status: "active" });
+  assert.equal(loop.accept(idle).reason, "duplicate");
+  await drain();
+  assert.equal(db.getRun(conn, run.id)?.nudges, 1);
+  assert.equal(runtime.calls.filter((call) => call.startsWith("report:")).length, 1);
+  assert.deepEqual(buildView(conn, { cardId: first }).runs[0]!.observation_ids, ["idle", "active"]);
+  assert.equal(reviewReportConflict(), "pr_conflict");
+  assert.equal(db.getRun(conn, run.id)?.error_class, "pr_conflict");
+  assert.equal(db.getCard(conn, first)?.pr_number, null);
+  assert.equal(db.getCard(conn, second)?.pr_number, 7);
+  await drain();
+  assert.equal(db.listOpenLeases(conn).length, 1);
+  assert.deepEqual(errors, []);
+  await loop.stop();
+  conn.close();
+
+  function reviewReportConflict() {
+    loop.accept({ type: "PullRequestObserved", card_id: second, state: "open", number: 7, head_sha: SHA1 });
+    report(loop, run, { pr_number: 7, head_sha: SHA1, summary: "Conflicting branch" });
+    return loop.accept({ type: "PullRequestObserved", card_id: first, state: "open", number: 7, head_sha: SHA1 }).reason;
+  }
+});
+
+test("status actions look up unclear delivery, back off, and stop at the delivery limit", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const { loop, errors, taskSource } = setup(conn, clock, runtime, { maxOutboxAttempts: 2 });
+  const calls: string[] = [];
+  taskSource.postComment = async (_repo, _issue, _body, key) => {
+    assert.equal(db.getOutboxByKey(conn, key)?.state, "sending");
+    calls.push(`post:${key}`);
+    throw new Error("lost response");
+  };
+  taskSource.findComment = async (_repo, _issue, key) => {
+    calls.push(`lookup:${key}`);
+    return key.endsWith(":found") ? 42 : null;
+  };
+  const found = loop.enqueueStatus(first, "found", { kind: "comment", body: "Work started" })!;
+  const missing = loop.enqueueStatus(first, "missing", { kind: "comment", body: "Review started" })!;
+  assert.equal(loop.enqueueStatus(first, "missing", { kind: "comment", body: "Different text" }), null);
+  loop.start();
+  await drain();
+  assert.equal(db.getOutbox(conn, found)?.state, "sent");
+  assert.equal(db.getOutbox(conn, missing)?.state, "pending");
+  assert.equal(calls.length, 4);
+  clock.advance(9);
+  await drain();
+  assert.equal(calls.length, 4);
+  clock.advance(1);
+  await drain();
+  const key = `task:${first}:missing`;
+  assert.deepEqual(calls.slice(-4), [`post:${key}`, `lookup:${key}`, `post:${key}`, `lookup:${key}`]);
+  assert.equal(db.getOutbox(conn, missing)?.state, "failed");
+  assert.equal(db.getOutbox(conn, missing)?.attempts, 2);
+  assert.deepEqual(errors, []);
+  await loop.stop();
+  conn.close();
+});
+
+test("the task-source safety check supplies the awaiting-PR hook and commits its fact with the cursor", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const { loop, errors, taskSource } = setup(conn, clock, runtime);
+  startBatch(loop, batchId);
+  await drain();
+  report(loop, running(conn, first), { pr_number: 1, head_sha: SHA1, summary: "Work finished" });
+  await drain();
+  report(loop, running(conn, first), { reviewed_sha: SHA1, verdict: "approve", findings: [] });
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "closed", head_sha: SHA1 });
+  const closed = db.listOpenNeedsOwner(conn).find((need) => need.kind === "pr_closed")!;
+  loop.accept({ type: "OwnerDecision", need_id: closed.id, option: "continue_new_pr", user_id: null });
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwner(conn).map((need) => need.kind), ["awaiting_pr"]);
+
+  const batches: string[][] = [];
+  taskSource.readChanges = async (_repo, _cursor, targets) => {
+    batches.push([...(targets.headCommits ?? [])]);
+    return { ...emptyTasks(), replacements: [{ commit: SHA1, number: 3, state: "open", headSha: SHA1 }] };
+  };
+  clock.advance(100);
+  await drain();
+  assert.deepEqual(batches, [[SHA1]]);
+  assert.equal(db.getCard(conn, first)?.pr_number, 3);
+  assert.deepEqual(db.listOpenNeedsOwner(conn).map((need) => need.kind), ["ready_to_merge"]);
+  assert.equal(db.listCardHistory(conn, first).filter((e) => e.kind === "PullRequestObserved" && e.actor === "github").length, 1);
+  assert.deepEqual(errors, []);
+  await loop.stop();
+  conn.close();
+});
+
+test("a definite late refusal keeps its error class and does not start again", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let refuse!: (delivery: Delivery<string>) => void;
+  runtime.onStart = () => new Promise((resolve) => { refuse = resolve; });
+  const { loop, errors } = setup(conn, clock, runtime);
+  startBatch(loop, batchId);
+  await drain();
+  const starting = db.getOpenRun(conn, first)!;
+  clock.advance(20);
+  await drain();
+  assert.equal(db.getRun(conn, starting.id)?.state, "unknown");
+  assert.equal(db.listOpenNeedsOwner(conn)[0]?.kind, "start_unclear");
+  refuse({ state: "refused", error_class: "permanent" });
+  await drain();
+  assert.equal(db.getRun(conn, starting.id)?.error_class, "refused_permanent");
+  assert.equal(db.listOpenNeedsOwner(conn)[0]?.kind, "run_failed");
+  assert.equal(runtime.calls.length, 1);
+  assert.deepEqual(errors, []);
+  await loop.stop();
+  conn.close();
+});
+
+test("a reserved run that expires before the sender can take it is never delivered", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const notifier: Notifier = {
+    send: () => new Promise((resolve) => { unblock = resolve; }),
+    lookup: async () => ({ state: "not_found" }),
+  };
+  let unblock!: (result: Delivery) => void;
+  const { loop, errors } = setup(conn, clock, runtime, { notifier });
+  const alert = db.recordEvent(conn, { kind: "test", at: clock.now(), actor: "test" });
+  const need = db.openNeedsOwner(conn, { batch_id: batchId, kind: "batch_stuck", reason: "Test alert", cause_event_id: alert }, clock.now());
+  const marker = db.alertDedupeKey(need);
+  db.enqueueOutbox(conn, { kind: "alert", dedupe_key: marker, payload: { need } }, clock.now());
+  startBatch(loop, batchId);
+  await drain();
+  const reserved = db.getOpenRun(conn, first)!;
+  assert.equal(reserved.state, "reserved");
+  assert.throws(() => setup(conn, clock, runtime).loop.start(), /already has a running engine loop/);
+  clock.advance(30);
+  await drain();
+  assert.equal(db.getRun(conn, reserved.id)?.error_class, "not_sent");
+  unblock(sent(undefined));
+  await drain();
+  const retried = running(conn, first);
+  assert.notEqual(retried.id, reserved.id);
+  assert.deepEqual(runtime.calls, [`start:${retried.launch_key}`]);
+  assert.equal(db.getOutboxByKey(conn, `launch:${reserved.launch_key}`)?.state, "cancelled");
+  assert.deepEqual(errors, []);
+  await loop.stop();
+  conn.close();
+});
+
+test("a status can be recorded in its caller's transaction and wakes only after commit", async () => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { first } = fixture(conn, clock);
+  const { loop, errors, taskSource } = setup(conn, clock, new FakeRuntime());
+  const sentBodies: string[] = [];
+  taskSource.postComment = async (_repo, _issue, body) => { sentBodies.push(body); };
+  loop.start();
+  await drain();
+  assert.throws(() => db.transaction(conn, () => {
+    loop.enqueueStatus(first, "discarded", { kind: "comment", body: "Discarded" });
+    throw new Error("roll back");
+  }), /roll back/);
+  const id = db.transaction(conn, () => loop.enqueueStatus(first, "committed", { kind: "comment", body: "Committed" }))!;
+  assert.deepEqual(sentBodies, []);
+  await drain();
+  assert.deepEqual(sentBodies, ["Committed"]);
+  assert.equal(db.getOutbox(conn, id)?.state, "sent");
+  assert.deepEqual(errors, []);
+  await loop.stop();
+  conn.close();
+});

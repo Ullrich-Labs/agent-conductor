@@ -69,7 +69,8 @@ export type NeedKind =
   | "cannot_place"
   | "batch_stuck"
   | "awaiting_pr"
-  | "task_closed";
+  | "task_closed"
+  | "task_issue_access";
 
 // The card view ------------------------------------------------------------------------------------------------
 
@@ -246,7 +247,12 @@ export interface StartConfirmed { type: "StartConfirmed"; run_id: Id; external_r
 export interface StartRefused { type: "StartRefused"; run_id: Id; error_class: "transient" | "permanent" }
 export interface StartUnclear { type: "StartUnclear"; run_id: Id }
 export interface LookupFound { type: "LookupFound"; run_id: Id; external_ref: string; status: ObservedStatus }
-export interface LookupNotFound { type: "LookupNotFound"; run_id: Id }
+export interface LookupNotFound {
+  type: "LookupNotFound";
+  run_id: Id;
+  /** A definitive refusal arrived after the start deadline. Preserve its retry classification. */
+  refusal?: StartRefused["error_class"];
+}
 export interface RunReported { type: "RunReported"; card_id: Id; launch_key: string; result: unknown }
 export interface RunObserved { type: "RunObserved"; run_id: Id; observation_id: string; status: ObservedStatus }
 export interface CancelConfirmed { type: "CancelConfirmed"; run_id: Id }
@@ -275,6 +281,10 @@ export interface OwnerDecision {
   note?: string | null;
   user_id: Id | null;
 }
+export type TaskIssueAccessChanged = { type: "TaskIssueAccessChanged"; card_id: Id } & (
+  | { status: "needs_owner"; reason: "not_found" | "forbidden"; observations: number; first_seen_at: Ms }
+  | { status: "restored" | "removed" }
+);
 export interface BatchCommand {
   type: "BatchCommand";
   batch_id: Id;
@@ -324,6 +334,7 @@ export type Fact =
   | DeadlinePassed
   | PullRequestObserved
   | TaskChanged
+  | TaskIssueAccessChanged
   | OwnerDecision
   | BatchCommand
   | HostChanged

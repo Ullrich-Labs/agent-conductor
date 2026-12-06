@@ -1,0 +1,87 @@
+import * as db from "../db/index.ts";
+import { apply, type ApplyResult, type Fact, type Policy } from "../engine/index.ts";
+import type { TaskFact } from "../task-source/sync.ts";
+import { writeChanges } from "./changes.ts";
+import { buildView } from "./view.ts";
+
+/** In a write transaction, so audit, view, and changes all see the same state. */
+export function applyFact(conn: db.Db, fact: Fact, at: number, policy: Policy, actor: string): ApplyResult {
+  if (fact.type !== "HostChanged") return applyToSubject(conn, fact, at, policy, actor);
+  const entries = db.listOpenNeedsOwner(conn).filter((need) => need.kind === "cannot_place" && need.card_id !== null);
+  const results = fact.enabled ? entries.map((need) => applyToSubject(conn, fact, at, policy, actor, need.card_id!)) : [];
+  const changes = results.flatMap((result) => result.changes);
+  if (results.length === 0) db.recordEvent(conn, { kind: fact.type, at, actor, data: fact });
+  return { changes, reason: changes.length ? "applied" : "unchanged" };
+}
+
+function subject(conn: db.Db, fact: Fact) {
+  if ("run_id" in fact) {
+    const run = db.getRun(conn, fact.run_id);
+    return { cardId: run?.card_id, runId: run?.id };
+  }
+  if (fact.type === "OwnerDecision") {
+    const need = db.getNeedsOwner(conn, fact.need_id);
+    return { cardId: need?.card_id ?? undefined, batchId: need?.batch_id ?? undefined, runId: need?.run_id ?? undefined };
+  }
+  if (fact.type === "RunReported") {
+    const run = db.getRunByLaunchKey(conn, fact.launch_key);
+    const number = (fact.result as { pr_number?: unknown } | null)?.pr_number;
+    return {
+      cardId: fact.card_id, runId: run?.id,
+      prNumber: typeof number === "number" && Number.isSafeInteger(number) && number > 0 ? number : undefined,
+    };
+  }
+  if (fact.type === "PullRequestObserved") return { cardId: fact.card_id, prNumber: fact.number };
+  if (fact.type === "BatchCommand" || fact.type === "BatchStuck") {
+    return { batchId: fact.batch_id, cardId: fact.type === "BatchCommand" ? fact.card_id : undefined };
+  }
+  return { cardId: "card_id" in fact ? fact.card_id : undefined };
+}
+
+function applyToSubject(
+  conn: db.Db, fact: Fact, at: number, policy: Policy, actor: string, cardIdOverride?: number, recorded = false,
+): ApplyResult {
+  const target = subject(conn, fact);
+  const view = buildView(conn, { ...target, cardId: cardIdOverride ?? target.cardId });
+  const result = apply(view, fact, at, policy);
+  if (!recorded) {
+    // Reports are stored on their run when accepted. The audit keeps the key and disposition even for invalid reports.
+    const detail = fact.type === "RunReported" ? { launch: fact.launch_key } : fact;
+    db.recordEvent(conn, {
+      at, kind: fact.type, card_id: view.card?.id, run_id: target.runId, actor,
+      data: { fact: detail, outcome: result.reason },
+    });
+  }
+  writeChanges(conn, result.changes, at);
+  for (const change of result.changes) {
+    if (change.type !== "card_stage") continue;
+    if (change.to !== "dropped" && change.to !== "done") continue;
+    const dependents = db.all<{ card_id: number }>(conn, `SELECT card_id FROM card_dependency
+      WHERE depends_on_card_id = :id AND waived_at IS NULL ORDER BY card_id`, { id: change.card_id });
+    for (const { card_id } of dependents) {
+      applyToSubject(conn, { type: "TaskChanged", card_id, closed: false }, at, policy, "engine");
+    }
+  }
+  return result;
+}
+
+/** syncProjectTasks already wrote the source observation and its event in this transaction. */
+export function applyTaskFact(conn: db.Db, fact: TaskFact, at: number, policy: Policy): undefined {
+  const card_id = fact.cardId;
+  let engineFact: Fact;
+  switch (fact.kind) {
+    case "TaskChanged":
+      // The source passes known dependencies. The view already carries their current stages and waivers.
+      engineFact = { type: fact.kind, card_id, closed: fact.closed };
+      break;
+    case "PullRequestObserved":
+      engineFact = { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: fact.headSha };
+      break;
+    case "TaskIssueAccessChanged":
+      engineFact = fact.status === "needs_owner"
+        ? { type: fact.kind, card_id, status: fact.status, reason: fact.reason, observations: fact.observations, first_seen_at: fact.firstSeenAt }
+        : { type: fact.kind, card_id, status: fact.status };
+      break;
+  }
+  applyToSubject(conn, engineFact, at, policy, "github", undefined, true);
+}

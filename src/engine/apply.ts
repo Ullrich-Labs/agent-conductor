@@ -510,6 +510,22 @@ function handle(d: Draft, fact: Fact): Outcome {
       return pullRequest(d, fact);
     case "TaskChanged":
       return taskChanged(d, fact);
+    case "TaskIssueAccessChanged": {
+      if (d.card === null) return "no_card";
+      if (d.card.id !== fact.card_id) return "wrong_card";
+      if (fact.status === "needs_owner") {
+        if (!["not_found", "forbidden"].includes(fact.reason) || !isId(fact.observations)) return "invalid";
+        if (isFinalStage(d.card.stage)) return "card_final";
+        d.openNeed("task_issue_access", `Issue access failed: ${fact.reason} (${fact.observations} observations)`);
+      } else if (fact.status === "restored" || fact.status === "removed") {
+        for (const need of openNeedsOf(d.needs)) {
+          if (need.kind === "task_issue_access") d.resolveNeed(need, fact.status, null);
+        }
+      } else {
+        return "invalid";
+      }
+      return null;
+    }
     case "OwnerDecision":
       return decision(d, fact);
     case "BatchCommand":
@@ -592,7 +608,8 @@ function runFact(d: Draft, fact: RunFact): Outcome {
     case "LookupNotFound":
       if (run.state === "reserved") return "not_sent";
       if (run.state !== "unknown") return "wrong_state";
-      d.failRun(run, "not_found", false);
+      if (fact.refusal !== undefined && fact.refusal !== "transient" && fact.refusal !== "permanent") return "invalid";
+      d.failRun(run, fact.refusal === undefined ? "not_found" : `refused_${fact.refusal}`, fact.refusal === "permanent");
       return null;
     case "RunObserved": {
       if (!isText(fact.observation_id) || !OBSERVED.includes(fact.status)) return "invalid";

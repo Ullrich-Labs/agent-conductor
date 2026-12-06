@@ -41,6 +41,7 @@ export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
   batch_stuck: [],
   awaiting_pr: ["open_pr_on_github", "drop"],
   task_closed: ["wait_for_pr", "drop"],
+  task_issue_access: [],
 };
 
 /** Options that are links in the screen; deciding them is refused. */

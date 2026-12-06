@@ -1,5 +1,5 @@
 // Engine rule E19: every combination of card stage, hold, run state, and fact type returns a well-formed result
-// without throwing. Covers all 8 stages x 3 holds x 8 run states (none + 7 RunStates) x 18 fact types (3,456
+// without throwing. Covers all 8 stages x 3 holds x 8 run states (none + 7 RunStates) x 19 fact types (3,648
 // combinations) plus batch/null-card views and invalid payloads.
 
 import assert from "node:assert/strict";
@@ -42,6 +42,9 @@ function sampleFacts(runId: number, key: string, needId: number): { type: FactTy
     { type: "DeadlinePassed", fact: { type: "DeadlinePassed", run_id: runId, deadline_at: T0 } },
     { type: "PullRequestObserved", fact: { type: "PullRequestObserved", card_id: 1, number: 10, state: "open", head_sha: SHA1 } },
     { type: "TaskChanged", fact: { type: "TaskChanged", card_id: 1, closed: true } },
+    { type: "TaskIssueAccessChanged", fact: {
+      type: "TaskIssueAccessChanged", card_id: 1, status: "needs_owner", reason: "forbidden", observations: 3, first_seen_at: T0,
+    } },
     { type: "OwnerDecision", fact: { type: "OwnerDecision", need_id: needId, option: "drop", note: "note", user_id: 1 } },
     { type: "BatchCommand", fact: { type: "BatchCommand", batch_id: 1, command: "pause" } },
     { type: "HostChanged", fact: { type: "HostChanged", host_id: 1, enabled: true } },
@@ -148,7 +151,7 @@ test("E19: every combination of stage x hold x run state x fact type returns a d
         const w = want(view, POLICY);
         assert.ok(w !== null && typeof w.need === "string");
         const facts = sampleFacts(runId, key, needId);
-        assert.equal(facts.length, 18, "expected all 18 fact types");
+        assert.equal(facts.length, 19, "expected all 19 fact types");
         for (const { fact } of facts) {
           const res = apply(view, fact, T0, POLICY);
           assert.ok(Array.isArray(res.changes));
@@ -158,7 +161,7 @@ test("E19: every combination of stage x hold x run state x fact type returns a d
       }
     }
   }
-  assert.equal(combinations, 8 * 3 * 8 * 18);
+  assert.equal(combinations, 8 * 3 * 8 * 19);
 });
 
 test("E19: null-card views and malformed fact payloads return defined no-change results without throwing", () => {

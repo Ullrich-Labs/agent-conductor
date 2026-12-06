@@ -28,7 +28,8 @@ export function openDatabase(file: string, options: OpenOptions = {}): Db {
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     if (file !== ":memory:" && file !== "") {
       enableWal(db);
-      db.exec("PRAGMA synchronous = NORMAL");
+      // An outbox claim must survive loss of power before its outside action is sent.
+      db.exec("PRAGMA synchronous = FULL");
     }
     migrate(db, options.migrations ?? MIGRATIONS, options.now ?? Date.now);
     return guarded(db);

@@ -305,6 +305,7 @@ export class World {
       case "RunReported":
       case "PullRequestObserved":
       case "TaskChanged":
+      case "TaskIssueAccessChanged":
       case "Granted":
       case "CannotPlace":
         return this.cardView(fact.card_id);
