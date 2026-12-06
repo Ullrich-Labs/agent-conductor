@@ -134,14 +134,17 @@ export interface NeedInfo {
   options: readonly string[];
   resolved_at: Ms | null;
   resolution: string | null;
-  /** `needs_owner.opened_at`. "Remove the dependency" waives the dependencies dropped by then. Absent: all dropped. */
-  opened_at?: Ms;
   /**
    * `needs_owner.run_id` (data-model.md rule 22): the run the entry is about. An owner grant ("retry", "one more",
    * "cancel and retry") counts for that run's kind, in that run's step only (E14). Null or absent: for every kind
    * and step.
    */
   run_id?: Id | null;
+  /**
+   * `needs_owner.dependency_ids` (data-model.md rule 21): for a `blocked` entry, the dropped dependencies it asks
+   * about. "Remove the dependency" waives exactly these; one dropped later asks again. Absent: none.
+   */
+  dependency_ids?: readonly Id[] | null;
 }
 
 export interface DependencyInfo {
@@ -150,8 +153,6 @@ export interface DependencyInfo {
   stage: CardStage;
   /** `card_dependency.waived_at` is set (data-model.md rule 21): the owner removed it, it blocks nothing. */
   waived?: boolean;
-  /** `closed_at` of the card depended on: when it reached `done` or `dropped`. */
-  closed_at?: Ms | null;
 }
 
 export interface MemberInfo {
@@ -400,6 +401,8 @@ export type Change =
       options: string[];
       /** `needs_owner.run_id`: the run the entry is about (see `NeedInfo`). */
       run_id?: Id;
+      /** `needs_owner.dependency_ids`: the dropped dependencies a `blocked` entry asks about (see `NeedInfo`). */
+      dependency_ids?: Id[];
       at: Ms;
     }
   | { type: "need_resolve"; need_id: Id; resolution: string; resolved_by: Id | null; at: Ms }

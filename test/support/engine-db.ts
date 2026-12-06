@@ -145,6 +145,7 @@ export class DbMirror implements Mirror {
                 options: c.options,
                 cause_event_id: cause,
                 run_id: c.run_id ?? null,
+                dependency_ids: c.dependency_ids ?? null,
               },
               c.at,
             );
@@ -279,8 +280,8 @@ export function cardViewFromDb(conn: db.Db, cardId: Id): View {
     options: n.options === null ? [] : (JSON.parse(n.options) as string[]),
     resolved_at: n.resolved_at,
     resolution: n.resolution,
-    opened_at: n.opened_at,
     run_id: n.run_id,
+    dependency_ids: n.dependency_ids === null ? null : (JSON.parse(n.dependency_ids) as number[]),
   });
   const member = db.getOpenMembership(conn, cardId);
   const membership: MemberInfo | null =
@@ -313,7 +314,6 @@ export function cardViewFromDb(conn: db.Db, cardId: Id): View {
       card_id: d.depends_on_card_id,
       stage: d.stage,
       waived: d.waived_at !== null,
-      closed_at: d.closed_at,
     })),
     membership,
     batch,
@@ -324,7 +324,7 @@ export function cardViewFromDb(conn: db.Db, cardId: Id): View {
 export function engineInputs(view: View): unknown {
   return {
     runs: [...view.runs].sort((a, b) => a.id - b.id).map((r) => [r.id, r.last_observation_id, [...(r.observation_ids ?? [])].sort()]),
-    needs: [...view.needs].sort((a, b) => a.id - b.id).map((n) => [n.id, n.kind, n.resolution, n.run_id ?? null, n.opened_at ?? null]),
-    dependencies: [...view.dependencies].sort((a, b) => a.card_id - b.card_id).map((d) => [d.card_id, d.stage, d.waived === true, d.closed_at ?? null]),
+    needs: [...view.needs].sort((a, b) => a.id - b.id).map((n) => [n.id, n.kind, n.resolution, n.run_id ?? null, n.dependency_ids ?? null]),
+    dependencies: [...view.dependencies].sort((a, b) => a.card_id - b.card_id).map((d) => [d.card_id, d.stage, d.waived === true]),
   };
 }

@@ -62,6 +62,9 @@ export function checkState(w: World): void {
     if ((c.hold === "owner") !== (open.length > 0)) fail("E16", `card ${c.id} hold ${c.hold} with ${open.length} open entries`);
     const kinds = new Set(open.map((n) => n.kind));
     if (kinds.size !== open.length) fail("E16", `card ${c.id} has two open entries of one kind`);
+    // Section 5: ready_to_merge only with a pull request number; in merge without one, the card waits for it.
+    if (kinds.has("ready_to_merge") && c.pr_number === null) fail("section 5", `card ${c.id} is ready to merge without a pull request`);
+    if (c.stage === "merge" && c.pr_number === null && !kinds.has("awaiting_pr")) fail("section 5", `card ${c.id} is in merge without a pull request and waits for none`);
 
     // E14: without an owner decision, fix runs <= max_fix_rounds and tries of a kind in the current step (since
     // the last succeeded run that moved the card) <= max_attempts. Each granting decision about a try of that kind

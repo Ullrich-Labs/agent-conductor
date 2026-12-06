@@ -62,7 +62,7 @@ test("holds, pull requests and dependencies", () => {
   assert.equal(db.findCardBySource(conn, project, "1")!.id, card);
   const other = db.insertCard(conn, { project_id: project, source_key: "2", title: "Second", url: "u" }, 13, "test");
   db.addDependency(conn, other, card, 14);
-  assert.deepEqual(db.listDependencies(conn, other).map((d) => ({ ...d })), [{ depends_on_card_id: card, stage: "up_next", waived_at: null, closed_at: null }]);
+  assert.deepEqual(db.listDependencies(conn, other).map((d) => ({ ...d })), [{ depends_on_card_id: card, stage: "up_next", waived_at: null }]);
   assert.throws(() => db.addDependency(conn, other, card, 15), /UNIQUE/);
 });
 

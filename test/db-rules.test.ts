@@ -412,6 +412,22 @@ test("rule 21: a waived dependency stays waived, and is not waived before it exi
   refuses(db, "UPDATE card_dependency SET waived_at = NULL WHERE id = 1", /a waived dependency stays waived/);
 });
 
+test("rule 21: a blocked entry names dependencies of its own card, and keeps them", () => {
+  const db = rawFixture();
+  db.exec("INSERT INTO card_dependency (id, card_id, depends_on_card_id, created_at) VALUES (1, 1, 2, 0)");
+  db.exec("INSERT INTO event (id, at, kind, actor) VALUES (2, 0, 'test', 'test'), (3, 0, 'test', 'test'), (4, 0, 'test', 'test'), (5, 0, 'test', 'test')");
+  const insert = (event: number, kind: string, ids: string) =>
+    `INSERT INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at, dependency_ids)
+     VALUES (1, '${kind}', 'r', ${event}, 0, 0, '${ids}')`;
+  refuses(db, insert(2, "blocked", "[3]"), /a blocked entry names dependencies of its own card/);
+  refuses(db, insert(2, "blocked", "[\"2\"]"), /a blocked entry names dependencies of its own card/);
+  refuses(db, insert(2, "run_failed", "[2]"), /a blocked entry names dependencies of its own card/);
+  refuses(db, insert(2, "blocked", "{}"), CHECK);
+  db.exec(insert(2, "blocked", "[2]"));
+  refuses(db, "UPDATE needs_owner SET dependency_ids = '[]' WHERE cause_event_id = 2", /an entry keeps its dependencies/);
+  db.exec("UPDATE needs_owner SET resolved_at = 1, resolution = 'remove_dependency' WHERE cause_event_id = 2");
+});
+
 test("rule 22: an entry names a run of its own card, and keeps it", () => {
   const db = rawFixture();
   db.exec(`INSERT INTO run (id, card_id, kind, attempt, launch_key, state, ended_at, created_at)
@@ -425,6 +441,9 @@ test("rule 22: an entry names a run of its own card, and keeps it", () => {
                VALUES (1, 'batch_stuck', 'r', 3, 0, 0, 1)`, /an entry names a run of its own card/);
   db.exec(`INSERT INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at) VALUES (1, 'blocked', 'r', 4, 0, 0)`);
   refuses(db, "UPDATE needs_owner SET run_id = NULL WHERE id = 1", /an entry keeps its run/);
+  // Moving the entry to another card would leave it naming a run of a different card (M4 of the second re-check).
+  refuses(db, "UPDATE needs_owner SET card_id = 2 WHERE id = 1", /an entry names a run of its own card/);
+  refuses(db, "UPDATE needs_owner SET card_id = NULL, batch_id = 1 WHERE id = 1", /an entry names a run of its own card/);
   db.exec("UPDATE needs_owner SET resolved_at = 1, resolution = 'retry' WHERE id = 1");
 });
 

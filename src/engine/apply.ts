@@ -272,9 +272,11 @@ class Draft {
   openNeed(kind: NeedKind, reason: string, scope: NeedScope = {}): boolean {
     if (this.card === null) return false;
     if (openNeedsOf(this.needs).some((n) => n.kind === kind)) return false;
+    // Nothing to merge without a pull request number: `finish` asks for one (awaiting_pr) instead.
+    if (kind === "ready_to_merge" && this.card.pr_number === null) return false;
     const ref = this.newRef();
     const options = [...NEED_OPTIONS[kind]];
-    this.needs.push({ id: ref, card_id: this.card.id, batch_id: null, kind, options, resolved_at: null, resolution: null, opened_at: this.now, ...scope });
+    this.needs.push({ id: ref, card_id: this.card.id, batch_id: null, kind, options, resolved_at: null, resolution: null, ...scope });
     this.changes.push({ type: "need_open", ref, card_id: this.card.id, batch_id: null, kind, reason, options, ...scope, at: this.now });
     return true;
   }
@@ -372,20 +374,19 @@ class Draft {
   checkDroppedDependencies(): void {
     if (this.card === null || this.stage === null || needOfStage(this.stage) !== "work") return;
     const dropped = unwaivedDropped(this.view());
-    if (dropped.length > 0) this.openNeed("blocked", `dependency dropped: ${dropped.join(", ")}`);
+    if (dropped.length > 0) this.openNeed("blocked", `dependency dropped: ${dropped.join(", ")}`, { dependency_ids: dropped });
   }
 
   /**
-   * "Remove the dependency": waives the dropped dependencies the entry was about, those closed by the time it
-   * opened (rule 21). One dropped later is not covered and asks again.
+   * "Remove the dependency": waives exactly the dropped dependencies the entry names (`needs_owner.dependency_ids`,
+   * rule 21), never by time. One dropped later, even in the same millisecond, is not covered and asks again.
    */
   waiveDropped(need: NeedInfo): void {
     const card = this.card;
     if (card === null) return;
+    const named = new Set(need.dependency_ids ?? []);
     for (const dep of this.dependencies) {
-      if (dep.stage !== "dropped" || dep.waived === true) continue;
-      const closed = dep.closed_at ?? null;
-      if (closed !== null && need.opened_at !== undefined && closed > need.opened_at) continue;
+      if (!named.has(dep.card_id) || dep.stage !== "dropped" || dep.waived === true) continue;
       this.changes.push({ type: "dependency_waive", card_id: card.id, depends_on_card_id: dep.card_id, at: this.now });
       dep.waived = true;
     }
@@ -401,6 +402,13 @@ class Draft {
     const stage = this.stage!;
 
     this.checkDroppedDependencies();
+
+    // However the card entered `merge` (an approval, a replacement at the approved head, "continue with a new pull
+    // request"), without a pull request number it waits for one: never a ready_to_merge it cannot act on.
+    if (stage === "merge" && card.pr_number === null) {
+      for (const n of openNeedsOf(this.needs)) if (n.kind === "ready_to_merge") this.resolveNeed(n, "pr_replaced", null);
+      this.openNeed("awaiting_pr", "waiting for a pull request at the approved head");
+    }
 
     // Tries or fix rounds used up: the owner decides before another run.
     const willHold = this.holdChosen || card.hold === "blocked" || (card.hold === "owner" && this.heldByDecision());
@@ -467,7 +475,7 @@ class Draft {
 type Outcome = NoChangeReason | null;
 
 /** What a new entry is about (see `NeedInfo`). */
-type NeedScope = { run_id?: number };
+type NeedScope = { run_id?: number; dependency_ids?: number[] };
 
 /** The run an entry is about (`needs_owner.run_id`); a run reserved in the same list has no id yet. */
 function runScope(run: DraftRun): NeedScope {
@@ -849,16 +857,10 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
       break;
     case "pr_closed":
       // A new pull request from the same branch replaces the closed one: the number is freed, head and stage stay
-      // (E13 allows no move back to `working`). In `merge` the approval waits on an `awaiting_pr` entry; elsewhere
-      // the card goes on. The task source reports the pull request it finds for the card's head (engine.md 5).
-      if (option === "continue_new_pr" && d.card !== null && !isFinalStage(d.stage!)) {
-        d.setPr(null, d.card.head_sha);
-        if (d.stage === "merge") {
-          // Nothing to merge until the replacement exists: the owner opens it, the task source reports it.
-          for (const n of openNeedsOf(d.needs)) if (n.kind === "ready_to_merge") d.resolveNeed(n, "pr_replaced", null);
-          d.openNeed("awaiting_pr", "waiting for a new pull request from the same branch");
-        }
-      }
+      // (E13 allows no move back to `working`). In `merge`, and whenever the card reaches `merge` later, the final
+      // pass replaces ready_to_merge with awaiting_pr until the task source reports the pull request it finds for
+      // the card's head (engine.md section 5).
+      if (option === "continue_new_pr" && d.card !== null && !isFinalStage(d.stage!)) d.setPr(null, d.card.head_sha);
       break;
     case "blocked":
       if (option === "remove_dependency") d.waiveDropped(need);

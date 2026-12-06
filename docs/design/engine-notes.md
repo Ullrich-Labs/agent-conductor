@@ -16,8 +16,8 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   needs it to end the batch in the same list as its last membership. Batch facts (`BatchCommand`, `BatchStuck`)
   take a view with `card: null`, or with the card for add (remove works with either).
 - **The view comes from tables only** (data model rules 21-23, added by migration 5): `RunInfo.observation_ids`
-  from `run_observation`, `DependencyInfo.waived` from `card_dependency.waived_at` and `closed_at` from the card
-  depended on, `NeedInfo.run_id` and `opened_at` from `needs_owner`. `test/support/engine-db.ts`
+  from `run_observation`, `DependencyInfo.waived` from `card_dependency.waived_at`, `NeedInfo.run_id` and
+  `dependency_ids` from `needs_owner`. No rule reads a time to decide what an entry covered. `test/support/engine-db.ts`
   (`cardViewFromDb`) builds a view that way; the random test compares it with the model's view.
 - **Three change types beyond the closed list:** `card_waiting` (a new `waiting_on` within a stage, rule 13 and
   now-screen-data.md section 4.4), `run_nudge` (a reminder counted on the run) and `dependency_waive` (sets
@@ -54,9 +54,10 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   run's kind while the run is newer than the step's start. An entry without a run counts for every kind and step.
 - **The "hold" options leave hold `blocked`** once no entry is open (now-screen open point 6). Nothing releases
   hold `blocked` in slice 1 except drop or removal from the batch. **Needs a release fact; owner decision.**
-- **`remove_dependency` waives the dropped dependencies its `blocked` entry was about**: those whose card closed
-  by the time the entry opened (`dependency_waive`, stored in `card_dependency.waived_at`, set once). A dependency
-  dropped later opens a new entry. Database rows are never deleted, so a dependency cannot be removed. A cycle
+- **`remove_dependency` waives exactly the dropped dependencies its `blocked` entry names** (`dependency_ids`,
+  stored with the entry and fixed; `dependency_waive` sets `card_dependency.waived_at` once). A dependency dropped
+  later, also in the same millisecond or after the clock went back, is not named and opens a new entry (second
+  re-check H2; the first version compared times). An entry from before migration 5 names none and is asked again. Database rows are never deleted, so a dependency cannot be removed. A cycle
   dependency is never stored. E4 is checked with waived dependencies counted as satisfied.
 - **`blocked` opens in every stage that waits for work** (`up_next`, and `working` when a retry is due), not only
   in `up_next` (review finding M5).
@@ -109,8 +110,10 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
 - **A pull request closed at a new head voids the approval** (`merge` → `review`), like a new head while open;
   observed `open` again, the `pr_closed` entry closes (`pr_reopened`).
 - **"Continue with a new pull request" frees the number and keeps head and stage** (E13 allows no move back to
-  `working`). In `merge` it closes `ready_to_merge` (`pr_replaced`) and opens `awaiting_pr` (options: open the pull
-  request on GitHub, a link; drop), so the card waits on the owner instead of on an entry it cannot act on. The task
+  `working`). **A card in `merge` without a number waits for one**: the final pass of `apply` closes any
+  `ready_to_merge` (`pr_replaced`) and opens `awaiting_pr` (options: open the pull request on GitHub, a link; drop),
+  and `ready_to_merge` never opens without a number. This covers the decision in `merge` and an approval after it
+  in `review` or `fix` (second re-check H1). The rule checker asserts it in every state. The task
   source (`src/task-source/sync.ts`, `github.ts`) looks up cards with a head, no number and a stage past `up_next`
   by their head commit (`GET /commits/{sha}/pulls`) and reports the newest open pull request as
   `PullRequestObserved`; storing a number resolves `awaiting_pr`, and in `merge` an open one at the same head opens
@@ -130,7 +133,8 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   `ENGINE_SEED=<seed>`. Planted defects (no reviewer exclusion, no hold sync, ignored dependencies, held card
   granted, fix after work, stale approval counts, batch never done, superseded deadline acts) are each caught.
 - **Check 4, the walk:** `test/engine-walk.test.ts` (limit 1), `test/engine-walk-limit2.test.ts` (limit 2) and
-  `test/engine-walk-more.test.ts` (three files so they run in parallel; the walk is in `test/support/engine-walk.ts`). To finish in seconds it uses limits of 1 try and 1 fix
+  `test/engine-walk-more.test.ts` (three files so they run in parallel; the walk is in
+  `test/support/engine-walk.ts`). To finish in seconds it uses limits of 1 try and 1 fix
   round (the owner's "one more" allows a second). It merges mirror states (swapped servers, swapped cards without a
   dependency); ties broken by server name make the server mirror an approximation. The state key holds the open
   run's base commit against the card's head and the tries left as the engine counts them. It walks the core facts,
@@ -138,14 +142,14 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   deadlines) as one-step probes from every visited state and in extra walks. Pull request closed (also at a new
   head), reopened and replaced are walked moves in a one-card walk (in the two-card walks they multiply the states
   by about four, about 40 s). States visited: 4,139 (limit 1), 8,351 (limit 2), 2,613 (limit 2 with a dependency),
-  1,152 (pull request follow-ups), 10,041 (outage and batch control).
+  1,128 (pull request follow-ups), 10,041 (outage and batch control).
 - **Review findings:** `test/engine-review-fixes.test.ts`, tests for the findings of the first independent review
-  and of the re-check (20 tests; three of them build the view from a real database). Each fails when its fix is
+  and of both re-checks (23 tests; four of them build the view from a real database). Each fails when its fix is
   undone (checked by undoing them one at a time).
 - **E19:** `test/engine-combinations.test.ts`, 8 stages × 3 holds × 8 run states × 18 fact types.
 - **Check 1:** `test/engine-purity.test.ts` scans `src/engine/` for I/O, clock and random use, including
   `Math["random"]`, `const { random } = Math` and aliases of `Math` (fixtures for each).
-- **Check 6:** all engine tests (own and independent, 129: 125 pass, 4 skipped) take 9.4 to 9.5 s together on the
+- **Check 6:** all engine tests (own and independent, 132: 128 pass, 4 skipped) take 8.8 to 9.6 s together on the
   development machine (Node 24, 6 cores, parallel test files, measured 2026-12-06 with other jobs running).
 
 ## Independent rule tests
@@ -166,9 +170,21 @@ Remaining disagreements (rule; what the test assumes; what the engine does; whic
   `run.head_sha` and `card.head_sha`, which the database requires as 40 or 64 hex digits (data model rule 13), so
   the database refuses them whatever the engine does. A test defect: with the names hex-encoded on the way into
   the database (tried locally, not committed), all three pass.
+- **D4, owner grants without their run** (no test skipped). The contract keeps grants as counters per kind
+  (`extraAttempts`); production ties each grant to the run it was given for (`needs_owner.run_id`), so it lapses
+  when the step moves on (E14). The adapter binds a grant only where the view makes the run certain: a grant is about
+  a failed run that asked the owner (not `gone`, `refused_transient`, `not_found`), a run whose cancel was
+  requested, or the latest try when its step's tries ran out (at least `maxAttempts` of the kind in that step up to
+  it). If the runs that may carry a grant all lie in the current step, every grant counts; if all lie before it,
+  every grant lapsed. Otherwise the adapter throws (`engine-notes.md, D4`) instead of guessing. No test of the
+  suite reaches that case (the 77 tests and 60 extra seeds of every property test). An earlier version tied every
+  grant to the latest run of its kind, which revived lapsed grants (second re-check M5). Fix-round grants count for
+  the whole card in both, so they map exactly.
 - **D3, contract gaps the adapter bridges** (no failing test; listed so nobody relies on them):
-  - Owner grants are counters (`extraAttempts`, `extraFixRounds`) instead of resolved entries; the adapter turns
-    them into resolved entries tied to the card's latest run of that kind, and emits `record_extra_allowance`.
+  - Owner grants are counters instead of resolved entries; the adapter turns them into resolved entries (see D4)
+    and emits `record_extra_allowance`.
+  - The contract has no column for the dependencies a `blocked` entry names; the engine writes them into the
+    reason (`dependency dropped: 3, 4`), which the contract keeps verbatim, and the adapter reads them back.
   - No change stores an observation id except a reminder, and none stores `waiting_on` within a stage
     (`card_waiting` is dropped). The engine's idle-observation rule above keeps E9 replays exact anyway.
   - A batch view has no runs: other members' open runs become stand-ins that count against the limit; a stop

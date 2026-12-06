@@ -89,8 +89,6 @@ export interface DependencyRow {
   stage: CardStage;
   /** Set when the owner waived the dependency (rule 21); a waived dependency no longer blocks the card. */
   waived_at: number | null;
-  /** When the card depended on reached done or dropped. */
-  closed_at: number | null;
 }
 
 // Projects ------------------------------------------------------------------------------------------------
@@ -380,7 +378,7 @@ export function addDependency(db: Db, cardId: number, dependsOnCardId: number, a
 export function listDependencies(db: Db, cardId: number): DependencyRow[] {
   return all<DependencyRow>(
     db,
-    `SELECT d.depends_on_card_id, c.stage, d.waived_at, c.closed_at
+    `SELECT d.depends_on_card_id, c.stage, d.waived_at
      FROM card_dependency d JOIN card c ON c.id = d.depends_on_card_id
      WHERE d.card_id = :id ORDER BY d.depends_on_card_id`,
     { id: cardId },

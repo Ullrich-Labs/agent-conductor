@@ -6,6 +6,8 @@ import type {
 
 const API = "https://api.github.com";
 const PAGE_SIZE = 100;
+/** Pull requests that contain one commit: a handful in practice; more pages than this is an error, not a guess. */
+const MAX_COMMIT_PULL_PAGES = 10;
 const CURSOR_OVERLAP_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_CREDENTIAL_LENGTH = 1024;
@@ -148,19 +150,30 @@ export class GitHubTaskSource implements TaskSource {
     const replacements: TaskPullRequestForCommit[] = [];
     for (const commit of new Set(targets.headCommits ?? [])) {
       if (!/^(?:[\da-f]{40}|[\da-f]{64})$/.test(commit)) continue;
-      const url = new URL(`${root}/commits/${commit}/pulls`, API);
-      const response = await this.#request(url, {});
-      if (response.status === 404 || response.status === 422) {
-        await discardBody(response);
-        continue;
+      const first = new URL(`${root}/commits/${commit}/pulls`, API);
+      first.searchParams.set("per_page", String(PAGE_SIZE));
+      const numericRepoPath = new RegExp(`^/repositories/\\d+/commits/${commit}/pulls$`, "i");
+      const open: TaskPullRequest[] = [];
+      const visited = new Set<string>();
+      // Every page, up to a bound: the replacement can be on any of them.
+      for (let page: URL | null = first; page !== null;) {
+        if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
+        if (visited.size >= MAX_COMMIT_PULL_PAGES) throw new Error("GitHub commit pull requests exceed the page limit");
+        visited.add(page.href);
+        const response = await this.#request(page, {});
+        if (page === first && (response.status === 404 || response.status === 422)) {
+          await discardBody(response);
+          break;
+        }
+        requireSuccess(response);
+        const rows = await readJson(response);
+        if (!Array.isArray(rows)) throw new Error("GitHub commit pull requests response must be an array");
+        for (const raw of rows) {
+          const pull = isRecord(raw) && typeof raw.number === "number" && raw.state === "open" ? parsePullRequest(raw, raw.number) : null;
+          if (pull !== null) open.push(pull);
+        }
+        page = nextPage(response, first, numericRepoPath);
       }
-      requireSuccess(response);
-      const rows = await readJson(response);
-      if (!Array.isArray(rows)) throw new Error("GitHub commit pull requests response must be an array");
-      const open = rows.flatMap((raw) => {
-        const pull = isRecord(raw) && typeof raw.number === "number" && raw.state === "open" ? parsePullRequest(raw, raw.number) : null;
-        return pull === null ? [] : [pull];
-      });
       // The newest open pull request wins when there are several.
       const newest = open.sort((a, b) => b.number - a.number)[0];
       if (newest !== undefined) replacements.push({ commit, ...newest });

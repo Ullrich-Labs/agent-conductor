@@ -19,6 +19,7 @@ import {
   type Want,
 } from "../src/engine/index.ts";
 import { allowedTries } from "../src/engine/want.ts";
+import { makeCard, makePolicy, makeRun, makeView } from "./engine-rules/support/contract.ts";
 import { cardViewFromDb, DbMirror } from "./support/engine-db.ts";
 import { checkState } from "./support/engine-rules.ts";
 import { isOpenState, sha, World } from "./support/engine-world.ts";
@@ -387,6 +388,28 @@ test("pr_closed / continue_new_pr: a replacement at a new head voids the approva
   checkState(w);
 });
 
+test("continue_new_pr during review, then an approval: the card waits for a pull request, never ready_to_merge", () => {
+  const mirror = new DbMirror();
+  const { w } = world(1, 1, defaultPolicy(mirror.installationId()), mirror);
+  start(w, 1);
+  report(w, 1, { pr_number: 101, head_sha: HEAD_A, summary: "done" });
+  assert.equal(w.cards.get(1)!.stage, "review");
+  w.deliver({ type: "PullRequestObserved", card_id: 1, number: 101, state: "closed", head_sha: HEAD_A });
+  decide(w, 1, "pr_closed", "continue_new_pr");
+  assert.equal(w.cards.get(1)!.pr_number, null);
+  w.pass();
+  start(w, 1);
+  report(w, 1, { verdict: "approve", reviewed_sha: HEAD_A, findings: [] });
+  const card = w.cards.get(1)!;
+  assert.equal(card.stage, "merge");
+  assert.deepEqual(openNeeds(w, 1).map((n) => n.kind), ["awaiting_pr"], "no ready_to_merge without a pull request number");
+  checkState(w);
+  w.deliver({ type: "PullRequestObserved", card_id: 1, number: 202, state: "open", head_sha: HEAD_A });
+  assert.deepEqual(openNeeds(w, 1).map((n) => n.kind), ["ready_to_merge"]);
+  checkState(w);
+  mirror.compare(w);
+});
+
 // 10. Retry on another server -----------------------------------------------------------------------------------
 
 test("section 4: an automatic retry prefers another server, and falls back to the same one", () => {
@@ -471,6 +494,28 @@ test("H2: a view built from the database knows which dropped dependencies the ow
   mirror.compare(w);
 });
 
+test("H2: a second dependency dropped in the same millisecond is not waived with the first (needs_owner.dependency_ids)", () => {
+  const mirror = new DbMirror();
+  const { w } = world(3, 3, defaultPolicy(mirror.installationId()), mirror);
+  w.addDependency(3, 1);
+  w.addDependency(3, 2);
+  const at = w.now;
+  drop(w, 1);
+  drop(w, 2);
+  assert.equal(w.now, at, "both drops in one millisecond");
+  let view = cardViewFromDb(mirror.conn, 3);
+  const asked = view.needs.find((n) => n.kind === "blocked" && n.resolved_at === null)!;
+  assert.deepEqual(asked.dependency_ids, [1], "the entry names the dependency it asked about");
+  w.deliverTo({ type: "OwnerDecision", need_id: asked.id, option: "remove_dependency", user_id: null }, view);
+  view = cardViewFromDb(mirror.conn, 3);
+  assert.deepEqual(view.dependencies.map((d) => [d.card_id, d.waived]), [[1, true], [2, false]], "only card 1 is waived");
+  const again = view.needs.find((n) => n.kind === "blocked" && n.resolved_at === null);
+  assert.deepEqual(again?.dependency_ids, [2], "card 2's drop asks again");
+  w.pass();
+  assert.ok(![...w.runs.values()].some((r) => r.card_id === 3), "card 3 was granted work with a dropped dependency");
+  mirror.compare(w);
+});
+
 test("H2: a view built from the database scopes an owner grant to its run's kind and step (needs_owner.run_id)", () => {
   const mirror = new DbMirror();
   const policy: Policy = { ...defaultPolicy(mirror.installationId()), max_attempts: { work: 1, review: 1, fix: 1 } };
@@ -512,4 +557,23 @@ test("M5: a card in working whose dependency is dropped asks the owner (blocked)
   assert.equal(openNeeds(w, 2, "blocked").length, 1);
   assert.equal(w.cards.get(2)!.hold, "owner");
   checkState(w);
+});
+
+// Third round: the independent suite's adapter binds owner grants like production does (needs_owner.run_id) ---------
+
+test("M5: the independent-suite adapter counts a grant of the current step, and never revives one of an earlier step", () => {
+  const policy = makePolicy();
+  const card = makeCard({ stage: "review", prNumber: 7, headSha: "head-1" });
+  const run = (id: number, kind: "work" | "review" | "fix", state: "succeeded" | "failed", errorClass: string | null = null) =>
+    makeRun({ id, kind, attempt: id, state, errorClass, headSha: "head-1" });
+  const firstReviews = [run(1, "work", "succeeded"), run(2, "review", "failed", "errored"), run(3, "review", "failed", "errored")];
+  // Two review tries used up and the owner granted one more: it counts in this step.
+  const current = want(makeView({ card, runs: firstReviews, extraAttempts: { review: 1 } }), policy);
+  assert.equal(current.kind, "run", "the grant of the current step allows a third review");
+  // The step moved on (review, then fix) and two more review tries are used up. The old grant was for run 3, but
+  // the contract keeps only a count: the adapter cannot tell it from a grant for run 7, and refuses rather than
+  // reuse it (before the fix, it allowed a fifth review without asking the owner).
+  const later = [...firstReviews, run(4, "review", "succeeded"), run(5, "fix", "succeeded"),
+    run(6, "review", "failed", "errored"), run(7, "review", "failed", "errored")];
+  assert.throws(() => want(makeView({ card, runs: later, extraAttempts: { review: 1 } }), policy), /engine-notes\.md, D4/);
 });

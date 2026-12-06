@@ -467,7 +467,7 @@ facts of the card.
 | `pr_closed` | `drop`, `continue_new_pr` | |
 | `blocked` | `remove_dependency`, `drop` | |
 | `cannot_place` | `change_settings` (link to Settings), `hold` | |
-| `awaiting_pr` | `open_pr_on_github` (link to the branch), `drop` | After `continue_new_pr` in `merge`; closes when the new pull request is observed |
+| `awaiting_pr` | `open_pr_on_github` (link to the branch), `drop` | A card in `merge` without a pull request number (after `continue_new_pr`); closes when the new pull request is observed |
 | `task_closed` | `wait_for_pr`, `drop` | Task closed with work in flight and no pull request seen; closes when one is |
 | `batch_stuck` | none in slice 1; `stuck` lists each card and why it waits | See open point 5 |
 

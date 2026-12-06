@@ -15,9 +15,12 @@ import {
   getProject,
   insertCard,
   insertProject,
+  listRunObservations,
   openDatabase,
+  updateRun,
   type Db,
 } from "../src/db/index.ts";
+import { rawFixture } from "./support/db.ts";
 
 const TABLES = [
   "audit", "batch", "batch_card", "card", "card_dependency", "event", "host", "host_slot", "needs_owner",
@@ -83,6 +86,22 @@ test("the task source migration preserves existing cards and local links", (t) =
   assert.equal(getCard(upgraded, card)?.task_issue, null);
   assert.equal(getCard(upgraded, card)?.task_pull_request, null);
   assert.equal(getCard(upgraded, card)?.external_url, "Ticket 9");
+  healthy(upgraded);
+});
+
+test("the engine state migration keeps the observation each run already consumed", (t) => {
+  const file = join(tempDir(t), "app.db");
+  const v4 = openDatabase(file, { migrations: MIGRATIONS.slice(0, 4) });
+  rawFixture(v4);
+  v4.exec("UPDATE run SET state = 'starting', started_at = 5 WHERE id = 1");
+  v4.exec("UPDATE run SET state = 'running', last_observation_id = 'obs-A' WHERE id = 1");
+  v4.close();
+
+  const upgraded = openDatabase(file);
+  t.after(() => upgraded.close());
+  assert.deepEqual(listRunObservations(upgraded, 1), ["obs-A"]);
+  updateRun(upgraded, 1, { last_observation_id: "obs-B" }, 10);
+  assert.deepEqual(listRunObservations(upgraded, 1).sort(), ["obs-A", "obs-B"]);
   healthy(upgraded);
 });
 

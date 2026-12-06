@@ -611,8 +611,12 @@ test("section 5: every 'needs you' entry kind opens with recommended option firs
   );
   assert.ok(cycleDep.changes.some((c) => c.type === "need_open" && c.kind === "blocked"));
   assert.ok(!cycleDep.changes.some((c) => c.type === "dependency_add"), "cycle dependency must not be stored");
-  const vBlocked = mkView({ card: mkCard({ stage: "up_next", hold: "owner" }), dependencies: [{ card_id: 2, stage: "dropped" }], needs: [mkNeed({ id: 9, kind: "blocked" })] });
+  const vBlocked = mkView({ card: mkCard({ stage: "up_next", hold: "owner" }), dependencies: [{ card_id: 2, stage: "dropped" }], needs: [mkNeed({ id: 9, kind: "blocked", dependency_ids: [2] })] });
   assert.ok(apply(vBlocked, { type: "OwnerDecision", need_id: 9, option: "remove_dependency", user_id: 1 }, T0, POLICY).changes.some((c) => c.type === "card_hold" && c.hold === "none"));
+  // An entry that names no dependency waives none: the dropped dependency asks again.
+  const vUnnamed = mkView({ ...vBlocked, needs: [mkNeed({ id: 9, kind: "blocked" })] });
+  const unnamed = apply(vUnnamed, { type: "OwnerDecision", need_id: 9, option: "remove_dependency", user_id: 1 }, T0, POLICY).changes;
+  assert.ok(!unnamed.some((c) => c.type === "dependency_waive") && unnamed.some((c) => c.type === "need_open" && c.kind === "blocked"));
 
   // 10. cannot_place
   assert.deepEqual(NEED_OPTIONS.cannot_place, ["change_settings", "hold"]);

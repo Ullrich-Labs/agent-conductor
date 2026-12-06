@@ -86,9 +86,6 @@ export class World {
   findings = new Map<Id, FindingInfo>();
   needs = new Map<Id, NeedInfo>();
   deps: DepRec[] = [];
-  /** `card.closed_at` of the cards that reached done or dropped, and when the open stage interval began. */
-  closedAt = new Map<Id, number>();
-  stageSince = new Map<Id, number>();
   batches = new Map<Id, BatchRec>();
   members = new Map<Id, MemberInfo>();
   hosts = new Map<Id, HostRec>();
@@ -115,8 +112,6 @@ export class World {
     for (const [k, v] of this.findings) w.findings.set(k, { ...v });
     for (const [k, v] of this.needs) w.needs.set(k, { ...v });
     w.deps = this.deps.map((d) => ({ ...d }));
-    w.closedAt = new Map(this.closedAt);
-    w.stageSince = new Map(this.stageSince);
     for (const [k, v] of this.batches) w.batches.set(k, { ...v });
     for (const [k, v] of this.members) w.members.set(k, { ...v });
     for (const [k, v] of this.hosts) w.hosts.set(k, { ...v });
@@ -161,7 +156,6 @@ export class World {
       waiting_on: "slot",
     };
     this.cards.set(card.id, card);
-    this.stageSince.set(card.id, this.now);
     this.mirror?.addCard(card);
     return card.id;
   }
@@ -261,7 +255,6 @@ export class World {
           card_id: d.depends_on,
           stage: this.cards.get(d.depends_on)!.stage,
           waived: d.waived === true,
-          closed_at: this.closedAt.get(d.depends_on) ?? null,
         })),
       membership,
       batch: batch === undefined ? null : this.batchInfo(batch),
@@ -461,16 +454,10 @@ export class World {
           if (card.stage !== c.from) throw new Error(`card ${c.card_id} is ${card.stage}, not ${c.from}`);
           card.stage = c.to;
           card.waiting_on = c.waiting_on;
-          // A clock earlier than the stage's start is raised to it (src/db/work.ts setCardStage).
-          const since = Math.max(c.at, this.stageSince.get(c.card_id) ?? c.at);
-          this.stageSince.set(c.card_id, since);
-          if (c.to === "done" || c.to === "dropped") this.closedAt.set(c.card_id, since);
           break;
         }
         case "card_waiting": {
           const card = this.cards.get(c.card_id)!;
-          // A new interval within the stage starts here, raised like the database does.
-          if (card.waiting_on !== c.waiting_on) this.stageSince.set(c.card_id, Math.max(c.at, this.stageSince.get(c.card_id) ?? c.at));
           card.waiting_on = c.waiting_on;
           break;
         }
@@ -512,8 +499,8 @@ export class World {
             options: c.options,
             resolved_at: null,
             resolution: null,
-            opened_at: c.at,
             run_id: c.run_id ?? null,
+            dependency_ids: c.dependency_ids ?? null,
           });
           break;
         case "need_resolve": {

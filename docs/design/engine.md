@@ -49,8 +49,9 @@ Rules for all four functions:
   code. The functions never throw on valid data.
 - The output never asks for a write that the database of task 3 would refuse.
 - The loop builds every view from tables, never from the event log (data model, "the log is a record"): the
-  consumed observations of a run (`run_observation`), the waived dependencies (`card_dependency.waived_at`), and
-  the run each "needs you" entry is about (`needs_owner.run_id`, which scopes an owner grant to a kind and step).
+  consumed observations of a run (`run_observation`), the waived dependencies (`card_dependency.waived_at`), the
+  dependencies a `blocked` entry names (`needs_owner.dependency_ids`), and the run each "needs you" entry is about
+  (`needs_owner.run_id`, which scopes an owner grant to a kind and step).
 
 `apply` returns changes from a closed list: move a run to a state, move a card to a stage, set or clear a hold, set
 card fields (pull request, head commit), add findings or mark them fixed, open or resolve a "needs you" entry, add
@@ -170,9 +171,10 @@ back only on the two negative facts named in the table.
   closes the run as `failed` with the class `pr_conflict` and opens a `run_failed` entry. The loop tells `apply`
   which card has the number (the database holds one card per number and project).
 - **Continue with a new pull request** (`pr_closed` entry) frees the closed pull request's number and keeps the
-  head commit and the stage: E13 allows no move back to `working`. In `merge` the "ready to merge" entry closes
-  (nothing to merge yet) and an `awaiting_pr` entry opens: the owner opens the new pull request on GitHub. In other
-  stages the card goes on. **What the task source produces:** for every card with a head commit, no pull request
+  head commit and the stage: E13 allows no move back to `working`. **A card in `merge` without a pull request
+  number never offers "ready to merge"**: however it got there (this decision in `merge`, or an approval after it
+  in `review` or `fix`), the "ready to merge" entry closes (nothing to merge yet) and an `awaiting_pr` entry opens:
+  the owner opens the new pull request on GitHub. In other stages the card goes on. **What the task source produces:** for every card with a head commit, no pull request
   number and a stage past `up_next` that is not final, it looks up the open pull requests that contain the head
   commit (GitHub: `GET /repos/{repo}/commits/{head}/pulls`) and reports
   `PullRequestObserved(card, number, state = open, head commit of that pull request)` for the newest one. `apply`
@@ -186,8 +188,9 @@ back only on the two negative facts named in the table.
   decides (a later `merged` ends in `done`); "wait" is not asked again; "drop" drops the card and cancels its runs.
 - **A dependency that is `dropped`** gives the waiting card the hold `owner` and a "needs you" entry of kind
   `blocked`, in every stage that waits for work (`up_next`, and `working` for a retry). "Remove the dependency"
-  waives the dependencies that were dropped when the entry opened (`card_dependency.waived_at`); a dependency
-  dropped later opens a new entry.
+  waives exactly the dependencies the entry names, stored when it opens (`needs_owner.dependency_ids`), never
+  inferred from times (`card_dependency.waived_at`); a dependency dropped later, even in the same millisecond,
+  opens a new entry.
 
 Holds and "needs you":
 
@@ -207,7 +210,7 @@ Holds and "needs you":
 | `fix_rounds_used` | `max_fix_rounds` reached | One more round; hold; drop |
 | `pr_closed` | Pull request closed without a merge | Drop; continue with a new pull request |
 | `blocked` | A dependency was dropped, or would form a cycle | Remove the dependency; drop |
-| `awaiting_pr` | "Continue with a new pull request" in `merge` | Open the pull request on GitHub (the entry closes when the task source reports it); drop |
+| `awaiting_pr` | A card in `merge` without a pull request number (after "continue with a new pull request") | Open the pull request on GitHub (the entry closes when the task source reports it); drop |
 | `task_closed` | The task was closed while work is in flight and no pull request is known | Wait for the pull request; drop |
 | `cannot_place` | No server can ever take this run | Change servers or rules; hold |
 | `batch_stuck` | A running batch cannot move (section 7) | Shows the reasons |

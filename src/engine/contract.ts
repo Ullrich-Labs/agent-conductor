@@ -8,7 +8,7 @@ import { apply as engineApply } from "./apply.ts";
 import { assign as engineAssign } from "./assign.ts";
 import { due as engineDue } from "./due.ts";
 import { ATTEMPT_GRANTS, launchKey, NEED_OPTIONS } from "./policy.ts";
-import { isOpen, needOfStage, want as engineWant } from "./want.ts";
+import { isOpen, needOfStage, NOT_COUNTED, stepStart, want as engineWant } from "./want.ts";
 import type * as C from "./contract-types.ts";
 import type * as E from "./types.ts";
 
@@ -112,9 +112,18 @@ function toEngineNeed(n: C.NeedsOwnerSnapshot): E.NeedInfo {
     options: n.options.map(toEngineOption),
     resolved_at: n.resolvedAt,
     resolution: null,
-    opened_at: n.openedAt,
     run_id: null,
+    dependency_ids: n.kind === "blocked" ? namedDependencies(n.reason) : null,
   };
+}
+
+/**
+ * The contract has no column for the dependencies a `blocked` entry names; the engine writes them into the reason
+ * (`dependency dropped: 3, 4`), and the contract keeps the reason verbatim. Another reason names none.
+ */
+function namedDependencies(reason: string): number[] | null {
+  const match = /^dependency dropped: (\d+(?:, \d+)*)$/.exec(reason);
+  return match === null ? null : match[1]!.split(", ").map(Number);
 }
 
 function toEngineRun(r: C.RunSnapshot): E.RunInfo {
@@ -143,20 +152,47 @@ function toEngineRun(r: C.RunSnapshot): E.RunInfo {
 
 /** Synthetic ids for rows the contract does not carry; far below any id the engine hands out within one list. */
 const SYNTHETIC_NEED = -1_000_000;
+/** Error classes of failed runs the engine retries without asking the owner (no `run_failed` entry, so no grant). */
+const AUTOMATIC_RETRY: readonly string[] = ["gone", "refused_transient", "not_found"];
 const SYNTHETIC_RUN = -2_000_000;
 const SYNTHETIC_LAUNCH = "synthetic:batch-run";
 
-function toEngineView(view: C.CardView): E.View {
+function toEngineView(view: C.CardView, policy: E.Policy): E.View {
   const card = view.card;
   const runs = view.runs.map(toEngineRun);
   const needs: E.NeedInfo[] = view.openNeedsOwner.map(toEngineNeed);
   if (card !== null) {
-    // The contract keeps owner grants as counters; the engine counts resolved entries. A grant of a kind is tied to
-    // the card's latest run of that kind, so it lapses when the step moves on, like needs_owner.run_id.
+    // The contract keeps owner grants as counters per kind, without the run each was granted for; production ties a
+    // grant to that run (needs_owner.run_id), so it lapses when the step moves on (E14). The adapter recovers the
+    // binding only where it is certain (docs/design/engine-notes.md, D4). A grant is about a run of its kind that
+    // failed and asked the owner ("retry"; not one retried automatically), was over time ("cancel and retry": its cancel was requested), or was the latest try when the
+    // tries of its step ran out ("one more": at least max_attempts tries of the kind in that step up to it). Other
+    // runs carry none. When the runs that may carry one lie on one side of the current step's start, every grant
+    // counts (after it) or every grant lapsed (before it), and the latest such run stands for them. Otherwise the
+    // adapter refuses rather than guess.
     let id = SYNTHETIC_NEED;
+    const start = stepStart(runs);
+    const movesStep = (r: E.RunInfo) => r.state === "succeeded" && (r.error_class === null || !NOT_COUNTED.includes(r.error_class));
+    const mayCarryGrant = (r: E.RunInfo): boolean => {
+      if ((r.state === "failed" && !AUTOMATIC_RETRY.includes(r.error_class ?? "")) || r.cancel_requested_at !== null) return true;
+      if (movesStep(r)) return false;
+      const stepOf = runs.reduce((max, x) => (x.id < r.id && movesStep(x) && x.id > max ? x.id : max), 0);
+      const triesUpTo = runs.filter((x) => x.kind === r.kind && x.id > stepOf && x.id <= r.id).length;
+      return triesUpTo >= policy.max_attempts[r.kind as E.AgentKind];
+    };
     for (const kind of AGENT_KINDS) {
-      const latest = runs.filter((r) => r.kind === kind).reduce((max, r) => Math.max(max, r.id), 0);
-      for (let i = 0; i < (view.extraAttempts?.[kind] ?? 0); i++) {
+      const grants = view.extraAttempts?.[kind] ?? 0;
+      if (grants === 0) continue;
+      const ofKind = runs.filter((r) => r.kind === kind && mayCarryGrant(r));
+      const before = ofKind.filter((r) => r.id <= start).length;
+      if (ofKind.length === 0 || (before > 0 && before < ofKind.length)) {
+        throw new Error(
+          `contract adapter: ${grants} ${kind} grant(s) of card ${card.id} cannot be bound to the run they were granted for ` +
+            "(the contract keeps no run per grant; see docs/design/engine-notes.md, D4)",
+        );
+      }
+      const latest = ofKind.reduce((max, r) => Math.max(max, r.id), 0);
+      for (let i = 0; i < grants; i++) {
         needs.push({
           id: id--,
           card_id: card.id,
@@ -165,7 +201,7 @@ function toEngineView(view: C.CardView): E.View {
           options: [...NEED_OPTIONS.attempts_used],
           resolved_at: 0,
           resolution: "one_more",
-          run_id: latest > 0 ? latest : null,
+          run_id: latest,
         });
       }
     }
@@ -495,7 +531,7 @@ function fromEngineChange(change: E.Change, ctx: ChangeContext): C.Change[] {
 
 export function apply(view: C.CardView, fact: C.Fact, now: number, policy: C.Policy): C.ApplyResult {
   const enginePolicy = toEnginePolicy(policy);
-  const engineView = toEngineView(view);
+  const engineView = toEngineView(view, enginePolicy);
   const needKinds = new Map<number, E.NeedKind>();
   for (const n of [...engineView.needs, ...(engineView.batch?.needs ?? [])]) needKinds.set(n.id, n.kind);
   const result = engineApply(engineView, toEngineFact(view, engineView, fact, enginePolicy), now, enginePolicy);
@@ -514,7 +550,8 @@ interface RunWantExtras {
 }
 
 export function want(view: C.CardView, policy: C.Policy): C.Want {
-  const w = engineWant(toEngineView(view), toEnginePolicy(policy));
+  const enginePolicy = toEnginePolicy(policy);
+  const w = engineWant(toEngineView(view, enginePolicy), enginePolicy);
   const cardId = w.card_id ?? view.card?.id ?? 0;
   const runKind = w.need;
   if (w.run !== null && (runKind === "work" || runKind === "review" || runKind === "fix") && (w.blocked === null || w.blocked === "batch_limit")) {
