@@ -60,3 +60,36 @@ One line each, with the reason.
 
 - The browser glue in `main.ts` (scroll and focus keeping, drafts, the live region) has no automated test; the
   first browser review found the issues fixed in fix round 1. The owner's visual review is still needed.
+
+## Real database server (task 9)
+
+Build once before creating the first account. Use the offline bootstrap procedure in
+[ADR 0002](../adr/0002-local-auth-and-keys.md), then start the app.
+
+```sh
+npm run build
+node dist/auth/bootstrap.js "$DB_FILE" "$ADMIN_LOGIN" < "$PASSWORD_FILE"
+APP_DB_FILE="$DB_FILE" PORT=4317 npm run start
+```
+
+The default database is `app.db` and the default listener is loopback. Set `APP_HOST` for the bind
+address and `APP_ORIGINS` to a comma-separated list of exact public origins when using a reverse proxy.
+Set `APP_TIMEZONE` to override `display_timezone`, which the server reads at startup and defaults to UTC.
+Sign in with a same-origin JSON POST to `/api/auth/session` to get the cookie before loading the screens.
+ADR 0002 keeps the HTML and assets behind authentication. This task supplies the sign-in API and the
+existing offline bootstrap. An interactive sign-in form is outside the screen work in this task.
+
+- The process owns the database connection. Future engine and runtime adapters should use
+  `app.write` for each transaction and `app.setRuntimeHealth` for published health. Maintenance
+  writes run with the HTTP process stopped.
+- The shared need-kind type now includes `awaiting_pr` and `task_closed`, which the design and engine
+  already specify. An open-PR link is disabled until the branch is known. Agent links also need a
+  runtime adapter that can turn an opaque reference into a safe URL.
+- The database has five size classes. The compact card view shows XS as S and XL as L. An imported
+  PR number with no recorded SHA carries an empty `headSha` until the task source supplies it.
+- The scheduler's wait reasons come from `want` and `assign`. A card currently eligible for a grant uses
+  the slot wait with “Waiting for scheduling.” until a run is reserved. The clock publishes a new
+  day at the next 15-second beat. A project's saved fix-round default supplies its card limit.
+- Batch commands accept `add` and `remove` with a card id, using the engine's membership rules.
+  Tests write the existing sample scenarios through SQLite constraints, including full commit SHAs,
+  unique pull requests and run attempts, and a start time for starting runs.

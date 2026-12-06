@@ -87,18 +87,23 @@ function settingAuditDetail(key: string, value: unknown) {
 
 /** Creates or replaces a setting and writes an audit row, in one transaction. */
 export function setSetting(db: Db, key: string, value: unknown, at: number, by: number | null): void {
-  if (key === INSTALLATION_ID_SETTING) throw new Error("the installation id is fixed");
   const detail = settingAuditDetail(key, value);
   transaction(db, () => {
-    insert(
-      db,
-      `INSERT INTO setting (key, value, updated_at, updated_by, created_at) VALUES (:key, :value, :at, :by, :at)
-       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at,
-                                       updated_by = excluded.updated_by`,
-      { key, value: json(value ?? null), at, by },
-    );
+    writeSettingValue(db, key, value, at, by);
     recordAudit(db, { at, user_id: by, action: "setting.set", target: `setting:${key}`, detail });
   });
+}
+
+/** Within a settings command that already writes its own audit row. */
+export function writeSettingValue(db: Db, key: string, value: unknown, at: number, by: number | null): void {
+  if (key === INSTALLATION_ID_SETTING) throw new Error("the installation id is fixed");
+  insert(
+    db,
+    `INSERT INTO setting (key, value, updated_at, updated_by, created_at) VALUES (:key, :value, :at, :by, :at)
+     ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at,
+                                     updated_by = excluded.updated_by`,
+    { key, value: json(value ?? null), at, by },
+  );
 }
 
 /** The installation's own id, created by the first migration. Part of every launch key. */
@@ -123,7 +128,8 @@ export function putSecret(
       `INSERT INTO secret (name, ciphertext, nonce, key_version, updated_at, updated_by, created_at)
        VALUES (:name, :ciphertext, :nonce, :key_version, :at, :by, :at)
        ON CONFLICT (name) DO UPDATE SET ciphertext = excluded.ciphertext, nonce = excluded.nonce,
-         key_version = excluded.key_version, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
+         key_version = excluded.key_version, updated_at = excluded.updated_at, updated_by = excluded.updated_by,
+         replacement_revision = secret.replacement_revision + 1`,
       { ...secret, at, by },
     );
     recordAudit(db, {
@@ -142,6 +148,12 @@ export function listSecrets(db: Db): SecretInfo[] {
     db,
     "SELECT id, name, key_version, updated_at, updated_by, created_at FROM secret ORDER BY name",
   );
+}
+
+/** The current replacement revision, for deciding whether a check verified the current key. */
+export function getSecretRevision(db: Db, name: string): number | undefined {
+  return one<{ replacement_revision: number }>(db, "SELECT replacement_revision FROM secret WHERE name = :name", { name })
+    ?.replacement_revision;
 }
 
 /** The encrypted secret, for the code that decrypts and uses it. Never use this for a UI response. */

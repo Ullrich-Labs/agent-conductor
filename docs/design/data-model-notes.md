@@ -92,3 +92,11 @@ section 7. Code: `src/db/` (migrations in `src/db/migrations/`). Tests: `test/db
   4,300 transitions and 120 finished batches. Five other seeds also pass.
 - The local Node 22 is a distribution build without TypeScript support. There, the tests ran from `tsc` output;
   official Node 22.18+ builds, as used by CI, run them directly.
+
+## Snapshot and live updates
+
+- Migration 7 adds the `settings_test` outbox kind. Queued tests use the existing outbox state and
+  identify a target by id. A key replacement advances a revision on the existing secret row so a test
+  can identify the key it checked even when replacements share a timestamp. Rotation preserves it.
+- The activity ticker uses the same display-only event reader as card history. Its filter includes
+  card events and the `batch.` and `host.` event families.

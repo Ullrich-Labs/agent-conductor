@@ -1,0 +1,220 @@
+import { randomUUID } from "node:crypto";
+import type { createKeyStore, RequestContext } from "../auth/index.ts";
+import {
+  addHostWithSlots, editHostSlots, editProject, enqueueOutbox, getHost, getOutbox, getProject, getSecretRevision, insertProject,
+  listActiveSlots, listHosts, listOpenLeases, listProjects, moveOutbox, recordEvent, setHostEnabled,
+  setHostState, writeSettingValue, type Db,
+} from "../db/index.ts";
+import { SLOT_ROLES, ROLE_COMMANDS, ROLE_DENIED, type Choices, type CommandName, type RulesDefaults, type SlotRole } from "../settings/contract.ts";
+import { projectName } from "../settings/projection.ts";
+import { isId, refuse } from "./command-error.ts";
+import { CONNECTIONS, projectRulesKey, readSettingsTests, type TestRequest } from "./settings-data.ts";
+
+type Body = Record<string, unknown>;
+const COMMAND_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
+const SERVER_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const COMMAND_NAMES = ROLE_COMMANDS.admin;
+const NOTHING = "Nothing changed.";
+
+export function settingsCommandId(body: Body): string | undefined {
+  if (body.commandId === undefined) return;
+  if (typeof body.commandId !== "string" || !COMMAND_ID.test(body.commandId)) {
+    refuse(400, "Use 1 to 64 letters, digits, dashes or underscores for the command id.", "commandId");
+  }
+  return body.commandId;
+}
+
+function object(value: unknown, field: string): Body {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) refuse(400, "Expected an object.", field);
+  return value as Body;
+}
+
+function string(body: Body, key: string): string {
+  if (body[key] === undefined) refuse(400, "This field is required.", key);
+  if (typeof body[key] !== "string") refuse(422, "Enter text.", key);
+  return body[key] as string;
+}
+
+function count(body: Body, key: string, field: string, min: number, max: number): number {
+  const value = body[key];
+  if (value === undefined) refuse(400, "This field is required.", field);
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    refuse(422, `Enter a whole number from ${min} to ${max}.`, field);
+  }
+  return value;
+}
+
+function enabled(body: Body): boolean {
+  if (typeof body.enabled !== "boolean") refuse(400, "Enabled must be true or false.", "enabled");
+  return body.enabled;
+}
+
+function rules(body: Body, choices: Choices): RulesDefaults {
+  const input = object(body.rules, "rules");
+  const workModel = string(input, "workModel");
+  const reviewModel = string(input, "reviewModel");
+  if (!choices.models.includes(workModel)) refuse(422, "Pick a model for work.", "workModel");
+  if (!choices.models.includes(reviewModel)) refuse(422, "Pick a model for review.", "reviewModel");
+  return {
+    parallelLimit: count(input, "parallelLimit", "parallelLimit", 1, choices.maxParallelLimit),
+    maxFixRounds: count(input, "maxFixRounds", "maxFixRounds", 0, choices.maxFixRounds),
+    workModel, reviewModel,
+  };
+}
+
+function branchName(body: Body): string {
+  const branch = string(body, "defaultBranch").trim();
+  const parts = branch.split("/");
+  // Git's branch rules also apply to every slash-separated component.
+  // eslint-disable-next-line no-control-regex -- Git excludes ASCII control characters.
+  if (branch === "HEAD" || branch.startsWith("-") || /[\u0000-\u0020\u007f~^:?*[\\]/u.test(branch) ||
+    branch.endsWith(".") || branch.includes("..") || branch.includes("@{") ||
+    parts.some((part) => part === "" || part.startsWith(".") || part.endsWith(".lock"))) {
+    refuse(422, "Enter a valid branch name.", "defaultBranch");
+  }
+  return branch;
+}
+
+function desiredSlots(body: Body, choices: Choices): Record<SlotRole, number> {
+  const input = object(body.slots, "slots");
+  return {
+    worker: count(input, "worker", "slots.worker", 0, choices.maxSlotsPerRole),
+    reviewer: count(input, "reviewer", "slots.reviewer", 0, choices.maxSlotsPerRole),
+    gate: count(input, "gate", "slots.gate", 0, choices.maxSlotsPerRole),
+  };
+}
+
+/** SQLite stores a unique display name. Repositories under different owners can share a basename. */
+function availableProjectName(repo: string, used: ReadonlySet<string>): string {
+  const name = projectName(repo);
+  if (!used.has(name)) return name;
+  if (!used.has(repo)) return repo;
+  let suffix = 2;
+  while (used.has(`${repo} (${suffix})`)) suffix++;
+  return `${repo} (${suffix})`;
+}
+
+function startTest(db: Db, body: Body, at: number, commandId: string | undefined): void {
+  const { target, id } = body;
+  let keyRevision: number | null = null;
+  if (target === "connection") {
+    const connection = CONNECTIONS.find((c) => c.id === id);
+    if (!connection) refuse(400, "No connection with that id.");
+    const revision = getSecretRevision(db, connection.secretName);
+    if (revision === undefined) refuse(409, "Add the key first.");
+    keyRevision = revision;
+  } else if (target === "project") {
+    if (!isId(id) || !getProject(db, id)) refuse(400, "No project with that id.");
+  } else if (target === "server") {
+    if (!isId(id) || !getHost(db, id)) refuse(400, "No server with that id.");
+  } else {
+    refuse(400, "Choose a target to test.", "target");
+  }
+  const latest = readSettingsTests(db)(target, id as string | number)?.latest;
+  if (latest && latest.sent_at === null) refuse(409, "A test is running.");
+  const request: TestRequest = { target, id: id as string | number, keyRevision, commandId };
+  enqueueOutbox(db, { kind: "settings_test", dedupe_key: `settings-test:${randomUUID()}`, payload: request }, at);
+}
+
+/** The caller holds the write transaction from authorization through validation, writes and publication. */
+export function settingsCommand(db: Db, context: RequestContext, body: Body, current: {
+  projects: { id: number; rules: RulesDefaults }[];
+}, choices: Choices, keyStore: ReturnType<typeof createKeyStore> | undefined, at: number,
+commandId: string | undefined): void {
+  const actor = context.require("viewer");
+  const name = body.command as CommandName;
+  if (typeof name !== "string" || !COMMAND_NAMES.has(name)) refuse(400, "Unknown command.");
+  if (!ROLE_COMMANDS[actor.role].has(name)) {
+    refuse(403, ROLE_DENIED[actor.role as "viewer" | "operator"]);
+  }
+  const by = actor.userId;
+  switch (name) {
+    case "test": startTest(db, body, at, commandId); return;
+    case "key.replace": {
+      const connection = CONNECTIONS.find((c) => c.id === body.connectionId && body.key === "token");
+      if (!connection) refuse(400, "No such key.");
+      const value = string(body, "value");
+      if (!value.length || [...value].length > 4000 || /[\r\n\u2028\u2029]/u.test(value)) {
+        refuse(422, "The key must be one line of 1 to 4,000 characters.", "value");
+      }
+      if (commandId === value) refuse(400, "Choose a separate command id.", "commandId");
+      if (!keyStore) refuse(409, "Configure the master key before replacing a key.");
+      if (keyStore.replace(context, connection.secretName, value) !== "stored") throw new Error("Configured key could not be stored.");
+      return;
+    }
+    case "project.add": {
+      const repo = string(body, "repo").trim();
+      if (!REPO.test(repo) || [".", ".."].includes(projectName(repo))) refuse(422, "Enter the repository as owner/name.", "repo");
+      const projects = listProjects(db);
+      if (projects.some((p) => p.repo.toLowerCase() === repo.toLowerCase())) {
+        refuse(409, "That repository is already a project.", "repo");
+      }
+      const branch = branchName(body);
+      const defaults = rules(body, choices);
+      const displayName = availableProjectName(repo, new Set(projects.map((p) => p.name)));
+      const id = insertProject(db, { name: displayName, repo, default_branch: branch }, at, by);
+      writeSettingValue(db, projectRulesKey(id), defaults, at, by);
+      return;
+    }
+    case "project.edit": {
+      const project = isId(body.id) ? getProject(db, body.id) : undefined;
+      if (!project) refuse(400, "No such project.");
+      const branch = branchName(body);
+      const defaults = rules(body, choices);
+      const on = enabled(body);
+      const before = current.projects.find((p) => p.id === project.id)?.rules;
+      if (project.default_branch === branch && Boolean(project.enabled) === on &&
+        before && (Object.keys(defaults) as (keyof RulesDefaults)[]).every((key) => before[key] === defaults[key])) refuse(409, NOTHING);
+      editProject(db, project.id, branch, on, at, by);
+      writeSettingValue(db, projectRulesKey(project.id), defaults, at, by);
+      return;
+    }
+    case "server.add": {
+      const name = string(body, "name").trim();
+      if (!SERVER_NAME.test(name)) refuse(422, "Use 1 to 40 lower-case letters, digits and dashes.", "name");
+      if (listHosts(db).some((h) => h.name === name)) refuse(409, "A server with that name exists.", "name");
+      addHostWithSlots(db, name, desiredSlots(body, choices), at, by);
+      return;
+    }
+    case "server.edit": {
+      const host = isId(body.id) ? getHost(db, body.id) : undefined;
+      if (!host) refuse(400, "No such server.");
+      const slots = desiredSlots(body, choices);
+      const all = listActiveSlots(db).filter((row) => row.host_id === host.id);
+      const busy = listOpenLeases(db).filter((row) => row.host_id === host.id);
+      for (const role of SLOT_ROLES) {
+        const used = busy.filter((row) => row.role === role).length;
+        if (slots[role] < used) refuse(409, `At least ${used} ${role} slots are busy.`, `slots.${role}`);
+      }
+      if (SLOT_ROLES.every((role) => all.filter((row) => row.role === role).length === slots[role])) refuse(409, NOTHING);
+      editHostSlots(db, host.id, slots, at, by);
+      return;
+    }
+    case "server.set_enabled": {
+      const host = isId(body.id) ? getHost(db, body.id) : undefined;
+      if (!host) refuse(400, "No such server.");
+      const on = enabled(body);
+      if (on === Boolean(host.enabled)) refuse(409, NOTHING);
+      setHostEnabled(db, host.id, on, at, by);
+      recordEvent(db, { at, kind: "host.changed", actor: `user:${by}`, data: { host_id: host.id, enabled: on } });
+      return;
+    }
+  }
+}
+
+/** Future settings test worker: record a sanitized outcome after it claims a queued check. */
+export function finishSettingsTest(db: Db, id: number, passed: boolean, at: number, expired = false): string | undefined {
+  const row = getOutbox(db, id);
+  if (!row || row.kind !== "settings_test" ||
+    (expired ? !["pending", "sending", "unknown"].includes(row.state) : row.state !== "sending")) return;
+  const request = JSON.parse(row.payload) as TestRequest;
+  const finishedAt = Math.max(at, row.created_at);
+  if (!moveOutbox(db, id, row.state, passed ? "sent" : "failed", {
+    sent_at: finishedAt, ...(expired ? { last_error: "test_timeout" } : {}),
+  })) return;
+  if (!expired && request.target === "server" && typeof request.id === "number") {
+    setHostState(db, request.id, passed ? "online" : "offline");
+  }
+  return request.commandId;
+}

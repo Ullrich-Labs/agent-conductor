@@ -27,9 +27,11 @@ export interface HttpOptions {
   origins: readonly string[];
   now?: () => number;
   waitForSignInDelay?: (ms: number) => Promise<void>;
+  /** App routes can apply more specific command-level permissions after reading JSON. */
+  appWriteRole?: (pathname: string) => Role;
 }
 
-class RequestError extends Error {
+export class RequestError extends Error {
   readonly status: number;
 
   constructor(status: number) {
@@ -74,16 +76,16 @@ export function sendJson(res: ServerResponse, status: number, body: object): voi
 }
 
 /** Bounded JSON objects for auth and app handlers. Errors never include input or parser diagnostics. */
-export async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+export async function readJson(req: IncomingMessage, limit = BODY_LIMIT): Promise<Record<string, unknown>> {
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) {
     throw new RequestError(415);
   }
-  if (Number(req.headers["content-length"]) > BODY_LIMIT) throw new RequestError(413);
+  if (Number(req.headers["content-length"]) > limit) throw new RequestError(413);
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
     bytes += chunk.length;
-    if (bytes > BODY_LIMIT) {
+    if (bytes > limit) {
       req.resume();
       throw new RequestError(413);
     }
@@ -164,7 +166,8 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
       return noBody(res, result.status);
     }
 
-    const viewer = require(safe || url.pathname === SESSION_PATH || url.pathname === PASSWORD_PATH ? "viewer" : "operator");
+    const viewer = require(safe || url.pathname === SESSION_PATH || url.pathname === PASSWORD_PATH
+      ? "viewer" : options.appWriteRole?.(url.pathname) ?? "operator");
     if (url.pathname === SESSION_PATH) {
       if (method === "GET") return sendJson(res, 200, viewer);
       if (method === "DELETE") {
@@ -226,7 +229,7 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
       if (method !== "GET" || !session || !sessionToken) throw new RequestError(405);
       const initial = sessions.authenticate(sessionToken);
       if (!initial) throw new RequestError(401);
-      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.writeHead(200, { "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
       if (url.searchParams.get("access") !== initial.access || viewer.access !== initial.access) {
         res.end(`data: ${JSON.stringify({ type: "reload", boot })}\n\n`);
         return;

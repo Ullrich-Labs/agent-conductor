@@ -1,0 +1,125 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type MasterKeys } from "../auth/index.ts";
+import { RequestError } from "../auth/http.ts";
+import { all, getSettingValue, type Db } from "../db/index.ts";
+import type { Choices } from "../settings/contract.ts";
+import { CommandRefusal } from "./command-error.ts";
+import { BEAT_MS } from "./feed.ts";
+import { createLiveData } from "./live-data.ts";
+import { batchCommand, decide } from "./now-commands.ts";
+import type { AgentLink } from "./now-view.ts";
+import { finishSettingsTest, settingsCommand, settingsCommandId } from "./settings-commands.ts";
+import { CONNECTIONS, DEFAULT_CHOICES } from "./settings-data.ts";
+
+const SETTINGS_COMMAND = "/api/settings/command";
+const NOW_COMMAND = /^\/api\/(needs|batches)\/([1-9][0-9]*)\/(decide|command)$/;
+const TEST_TIMEOUT_MS = 60_000;
+
+export interface AppOptions extends HttpOptions {
+  timezone?: string;
+  masterKeys?: MasterKeys;
+  choices?: Choices;
+  asset?: (url: string) => { type: string; body: string | Buffer } | undefined;
+  agentLink?: AgentLink;
+}
+
+export function createApp(db: Db, options: AppOptions) {
+  const now = options.now ?? Date.now;
+  const timezone = options.timezone ?? getSettingValue<string>(db, "display_timezone") ?? "UTC";
+  const choices = options.choices ?? DEFAULT_CHOICES;
+  const live = createLiveData(db, { now, timezone, choices, agentLink: options.agentLink });
+  // The runtime ports are added at the process entry point when available. The HTTP process
+  // uses this store only for replacement, and publishes test requests to the existing outbox.
+  const keyStore = options.masterKeys && createKeyStore(db, options.masterKeys,
+    new Map(CONNECTIONS.map((c) => [c.secretName, () => false])), now);
+
+  const handler = createAuthenticatedHandler(db, {
+    ...options, appWriteRole: (path) => path === SETTINGS_COMMAND ? "viewer" : "operator",
+  }, async (req, res, context) => {
+    const path = context.url.pathname;
+    const get = context.method === "GET";
+    if (path === "/api/now" || path === "/api/settings") {
+      if (!get) return end(res, 405);
+      return sendJson(res, 200, path === "/api/now" ? live.nowSnapshot(context.viewer) : live.settingsSnapshot(context.viewer));
+    }
+
+    if (path === "/api/now/stream" || path === "/api/settings/stream") {
+      if (!get) return end(res, 405);
+      const feed = path === "/api/now/stream" ? live.board : live.settings;
+      const query = context.url.searchParams;
+      return feed.stream(context, res, { boot: query.get("boot"), after: query.get("after") });
+    }
+
+    const match = NOW_COMMAND.exec(path);
+    const nowCommand = match?.[1] === "needs" && match[3] === "decide" ? decide
+      : match?.[1] === "batches" && match[3] === "command" ? batchCommand : null;
+    if (path === SETTINGS_COMMAND || (match && nowCommand)) {
+      if (context.method !== "POST") return end(res, 405);
+      return commandReply(req, res, (body) => {
+        if (match && nowCommand) {
+          const id = Number(match[2]);
+          if (!Number.isSafeInteger(id)) throw new CommandRefusal(400, "Invalid id.");
+          live.write(() => nowCommand(db, id, body, context.require("operator").userId, now()));
+        } else {
+          const id = settingsCommandId(body);
+          live.write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id), id);
+        }
+      });
+    }
+
+    if (get || context.method === "HEAD") {
+      if (path === "/favicon.ico") return end(res, 204);
+      const asset = options.asset?.(path);
+      if (asset) {
+        res.writeHead(200, { "Content-Type": asset.type, "Content-Length": Buffer.byteLength(asset.body) });
+        res.end(context.method === "HEAD" ? undefined : asset.body);
+        return;
+      }
+    }
+    end(res, 404);
+  });
+
+  function completeTest(id: number, passed: boolean, expired = false): void {
+    let commandId: string | undefined;
+    live.write(() => { commandId = finishSettingsTest(db, id, passed, now(), expired); }, () => commandId);
+  }
+
+  function tick(): void {
+    const cutoff = now() - TEST_TIMEOUT_MS;
+    const overdue = all<{ id: number }>(db, `SELECT id FROM outbox WHERE kind = 'settings_test'
+      AND state IN ('pending', 'sending', 'unknown') AND created_at <= :cutoff ORDER BY id`, { cutoff });
+    for (const row of overdue) completeTest(row.id, false, true);
+    live.tick();
+  }
+
+  const timer = setInterval(tick, BEAT_MS).unref();
+  return {
+    handler,
+    /** Integration point for future engine, task-source and runtime work. */
+    write: live.write,
+    setRuntimeHealth: live.setRuntimeHealth,
+    completeTest,
+    tick,
+    close() {
+      clearInterval(timer);
+      live.close();
+    },
+  };
+}
+
+function end(res: ServerResponse, status: number): void {
+  res.writeHead(status).end();
+}
+
+async function commandReply(req: IncomingMessage, res: ServerResponse, apply: (body: Record<string, unknown>) => void) {
+  try {
+    apply(await readJson(req, 64 * 1024));
+    end(res, 202);
+  } catch (error) {
+    if (error instanceof CommandRefusal) return sendJson(res, error.status, error.body);
+    if (error instanceof RequestError && (error.status === 400 || error.status === 415)) {
+      return sendJson(res, 400, { error: "Send a JSON object.", field: null });
+    }
+    throw error;
+  }
+}

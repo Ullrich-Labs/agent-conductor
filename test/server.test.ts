@@ -1,0 +1,358 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import test from "node:test";
+import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
+import {
+  acquireLease, enqueueOutbox, getCard, getNeedsOwner, insertBatch, insertCard, insertProject, listActiveSlots, listAudit, listOutboxInState,
+  listOwnerActions, moveOutbox, openDatabase, reserveRun, setCardWaitingOn, transitionRun, type Db,
+} from "../src/db/index.ts";
+import { applyOps } from "../src/now/apply.ts";
+import type { NowSnapshot, StreamMessage } from "../src/now/contract.ts";
+import { checkSnapshot } from "../src/now/sample/rules.ts";
+import { FIXED_CLOCK, SCENARIOS } from "../src/now/sample/scenarios.ts";
+import { assemble as sampleNow } from "../src/now/sample/world.ts";
+import { applySettingsOps } from "../src/settings/apply.ts";
+import type { SettingsMessage, SettingsSnapshot } from "../src/settings/contract.ts";
+import { SETTINGS_SCENARIOS } from "../src/settings/sample/scenarios.ts";
+import { assemble as sampleSettings, CHOICES } from "../src/settings/sample/world.ts";
+import { dayStartAt } from "../src/server/now-view.ts";
+import { cursor, dispatch, fixture, ORIGIN } from "./support/server-http.ts";
+import { databaseNowWorld, seedNow, seedSettings } from "./support/server-worlds.ts";
+
+for (const [name, make] of Object.entries(SCENARIOS)) {
+  test(`Now ${name} follows the snapshot contract with scenario rows in SQLite`, async (t) => {
+    const world = databaseNowWorld(make());
+    const { app, request, viewer } = fixture(t, world.now, (db) => seedNow(db, world), {}, world.role);
+    if (world.runtimes.length) app.setRuntimeHealth(world.runtimes);
+    const s = (await request("/api/now", viewer)).json<NowSnapshot>();
+    assert.deepEqual(checkSnapshot(s), []);
+    const expected = sampleNow(world);
+    assert.deepEqual(s.cards.map((c) => c.id).sort(), expected.cards.map((c) => c.id).sort());
+    assert.deepEqual(s.lanes, expected.lanes);
+    assert.deepEqual(s.servers, expected.servers);
+    assert.deepEqual(s.status, expected.status);
+    assert.deepEqual(s.needs, expected.needs.map((n) => ({
+      ...n, options: n.options.map((o) => o.id === "wait_longer" ? { ...o, label: "Wait longer" } : o),
+      stuck: n.stuck?.map((item) => ({ ...item, waiting: { ...item.waiting,
+        text: s.cards.find((c) => c.id === item.cardId)!.waiting.text } })) ?? null,
+    })));
+    for (const card of s.cards) {
+      const original = expected.cards.find((c) => c.id === card.id)!;
+      assert.deepEqual(card.rounds, original.rounds);
+      assert.deepEqual(card.openFindings, original.openFindings);
+      assert.equal(card.stageSince, original.stageSince);
+      assert.equal(card.detail.firstStartedAt, original.detail.firstStartedAt);
+      assert.equal(card.pr?.number, original.pr?.number);
+      assert.deepEqual(card.detail.intervals, original.detail.intervals);
+    }
+  });
+}
+
+for (const [name, make] of Object.entries(SETTINGS_SCENARIOS)) {
+  test(`Settings ${name} derives state, counts and permissions from SQLite`, async (t) => {
+    const world = make();
+    const f = fixture(t, world.now, (db) => seedSettings(db, world), { choices: CHOICES }, world.role);
+    const s = (await f.request("/api/settings", f.viewer)).json<SettingsSnapshot>();
+    const expected = sampleSettings(world);
+    assert.deepEqual(s.checklist, expected.checklist);
+    assert.deepEqual(s.create, expected.create);
+    assert.deepEqual(s.choices, expected.choices);
+    assert.deepEqual(s.connections.map((c) => [c.id, c.state, c.keys, c.test?.state, c.commands]),
+      expected.connections.map((c) => [c.id, c.state, c.keys, c.test?.state, c.commands]));
+    assert.deepEqual(s.projects.map((p) => [p.id, p.rules, p.enabled, p.test?.state, p.commands]),
+      expected.projects.map((p) => [p.id, p.rules, p.enabled, p.test?.state, p.commands]));
+    assert.deepEqual(s.servers.map((h) => [h.id, h.state, h.slots, h.test?.state, h.commands]),
+      expected.servers.map((h) => [h.id, h.state, h.slots, h.test?.state, h.commands]));
+    assert.deepEqual(s.audit.map((a) => [a.id, a.user]), expected.audit.map((a) => [a.id, a.user]));
+  });
+}
+
+test("the real auth boundary surrounds every app route, and checks Host, Origin and JSON", async (t) => {
+  const at = FIXED_CLOCK;
+  const f = fixture(t, at, undefined, { asset: (path) => path === "/" ? { type: "text/html", body: "page" } : undefined });
+  for (const [path, method] of [
+    ["/", "GET"], ["/settings", "GET"], ["/static/styles.css", "GET"], ["/app/web/main.js", "GET"],
+    ["/favicon.ico", "GET"], ["/api/now", "GET"], ["/api/settings", "GET"],
+    ["/api/now/stream", "GET"], ["/api/settings/stream", "GET"], ["/api/needs/1/decide", "POST"],
+    ["/api/batches/1/command", "POST"], ["/api/settings/command", "POST"], ["/api/other", "HEAD"],
+  ]) {
+    assert.equal((await f.request(path, { method })).statusCode, 401, path);
+  }
+  assert.equal((await f.request("/", { ...f.admin, headers: { host: "foreign" } })).statusCode, 421);
+  assert.equal((await f.request("/", f.admin)).chunks.join(""), "page");
+  assert.equal((await f.request("/api/settings/command", {
+    ...f.admin, method: "POST", body: {}, headers: { origin: "null" },
+  })).statusCode, 403);
+  assert.equal((await f.request("/api/settings/command", {
+    ...f.admin, method: "POST", raw: "anything", headers: { "content-type": "text/plain" },
+  })).statusCode, 400);
+  assert.deepEqual((await f.request("/api/settings/command", {
+    ...f.admin, method: "POST", raw: "{",
+  })).json(), { error: "Send a JSON object.", field: null });
+});
+
+test("offline bootstrap creates the only first admin and that account can sign in", async (t) => {
+  const passphrase = randomBytes(24).toString("hex");
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const id = await bootstrapAdmin(db, "first-admin", passphrase, FIXED_CLOCK);
+  assert.equal(id, 1);
+  await assert.rejects(() => bootstrapAdmin(db, "another-admin", passphrase, FIXED_CLOCK), /Bootstrap unavailable/);
+  const handler = createAuthenticatedHandler(db, { origins: [ORIGIN], now: () => FIXED_CLOCK },
+    (_req, res) => { res.writeHead(204).end(); });
+  const signedIn = await dispatch(handler, "/api/auth/session", { method: "POST", body: { name: "first-admin", password: passphrase } });
+  assert.equal(signedIn.statusCode, 204);
+  const cookie = String(signedIn.headers.get("set-cookie")).split(";")[0];
+  assert.equal((await dispatch(handler, "/", { cookie })).statusCode, 204);
+});
+
+function newCard(db: Db, at: number, number: number, projectId = 1): number {
+  const sourceKey = String(number);
+  return insertCard(db, {
+    project_id: projectId, source_key: sourceKey, title: `Work item ${number}`,
+    url: `https://github.com/example/work/issues/${number}`,
+  }, at, "fixture");
+}
+
+test("a commit publishes both views atomically and a rollback consumes no sequence", async (t) => {
+  const f = fixture(t, FIXED_CLOCK);
+  const board = (await f.request("/api/now", f.admin)).json<NowSnapshot>();
+  const settings = (await f.request("/api/settings", f.admin)).json<SettingsSnapshot>();
+  assert.equal(board.seq, 0);
+  assert.equal(settings.seq, 0);
+  assert.notEqual(board.boot, settings.boot);
+  const a = await f.request(cursor("now", board), f.admin);
+  const b = await f.request(cursor("settings", settings), f.admin);
+  assert.equal(a.writableEnded, false);
+  assert.equal(b.writableEnded, false);
+  assert.throws(() => f.app.write(() => {
+    insertProject(f.db, { name: "aborted", repo: "example/aborted" }, FIXED_CLOCK);
+    throw new Error("abort");
+  }), /abort/);
+  assert.throws(() => f.app.write(() => {
+    f.db.exec("PRAGMA defer_foreign_keys = ON");
+    insertProject(f.db, { name: "invalid", repo: "example/invalid" }, FIXED_CLOCK);
+    enqueueOutbox(f.db, { kind: "alert", dedupe_key: "bad-row", payload: {}, card_id: 9001 }, FIXED_CLOCK);
+  }), /FOREIGN KEY/);
+  f.app.write(() => {
+    insertProject(f.db, { name: "work", repo: "example/work" }, FIXED_CLOCK, f.admin.id);
+    newCard(f.db, FIXED_CLOCK, 1);
+    newCard(f.db, FIXED_CLOCK, 2);
+  });
+  f.app.write(() => f.db.exec("UPDATE project SET task_sync_revision = task_sync_revision + 1"));
+  const changes = a.messages<StreamMessage>();
+  const updates = b.messages<SettingsMessage>();
+  assert.equal(changes.length, 1);
+  assert.equal(updates.length, 1);
+  assert.equal(changes[0].type, "change");
+  assert.equal(updates[0].type, "change");
+  assert.equal(changes[0].seq, 1);
+  assert.equal(updates[0].seq, 1);
+  assert.deepEqual({ ...applyOps(board, changes[0].ops), seq: 1 }, (await f.request("/api/now", f.admin)).json());
+  assert.deepEqual({ ...applySettingsOps(settings, updates[0].ops), seq: 1 }, (await f.request("/api/settings", f.admin)).json());
+});
+
+test("replay resumes from the last applied sequence after a disconnect mid-replay", async (t) => {
+  const f = fixture(t, FIXED_CLOCK, (db) => { insertProject(db, { name: "work", repo: "example/work" }, FIXED_CLOCK); });
+  const start = (await f.request("/api/now", f.admin)).json<NowSnapshot>();
+  for (let i = 1; i <= 3; i++) f.app.write(() => newCard(f.db, FIXED_CLOCK, i));
+  const interrupted = await f.request(cursor("now", start), { ...f.admin, blockAfter: 1 });
+  f.app.write(() => newCard(f.db, FIXED_CLOCK, 4));
+  const applied = interrupted.messages<StreamMessage>();
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].type, "change");
+  let snapshot = { ...applyOps(start, applied[0].ops), seq: applied[0].seq };
+  interrupted.destroy();
+  const next = await f.request(cursor("now", snapshot), { ...f.admin, blockAfter: 1 });
+  f.app.write(() => newCard(f.db, FIXED_CLOCK, 5));
+  next.drain();
+  const replay = next.messages<StreamMessage>().filter((m) => m.type === "change");
+  assert.deepEqual(replay.map((m) => m.seq), [2, 3, 4, 5]);
+  for (const change of replay) snapshot = { ...applyOps(snapshot, change.ops), seq: change.seq };
+  assert.deepEqual(snapshot, (await f.request("/api/now", f.admin)).json());
+  const otherBoot = await f.request(cursor("now", { ...start, boot: "old-boot" }), f.admin);
+  assert.deepEqual(otherBoot.messages(), [{ type: "reload", boot: start.boot }]);
+  assert.equal(otherBoot.writableEnded, true);
+});
+
+test("the replay window reloads on gaps and accepts its exact oldest cursor", async (t) => {
+  const f = fixture(t, FIXED_CLOCK);
+  const s = (await f.request("/api/now", f.admin)).json<NowSnapshot>();
+  for (let i = 0; i < 501; i++) {
+    f.app.setRuntimeHealth([{ name: "Runtime", state: "connected", checkedAt: FIXED_CLOCK + i }]);
+  }
+  const missing = await f.request(cursor("now", s), f.admin);
+  assert.deepEqual(missing.messages(), [{ type: "reload", boot: s.boot }]);
+  assert.equal(missing.writableEnded, true);
+  assert.deepEqual((await f.request(cursor("now", s, 502), f.admin)).messages(), [{ type: "reload", boot: s.boot }]);
+  const earliest = await f.request(cursor("now", s, 1), f.admin);
+  const replay = earliest.messages<StreamMessage>().filter((message) => message.type === "change");
+  assert.equal(replay.length, 500);
+  assert.equal(replay[0].seq, 2);
+  assert.equal(replay[499].seq, 501);
+  f.app.tick();
+  assert.deepEqual(earliest.messages().at(-1), { type: "beat", boot: s.boot, seq: 501, serverTime: FIXED_CLOCK });
+});
+
+test("role and session changes close both streams, and only the current access can replay", async (t) => {
+  const f = fixture(t, FIXED_CLOCK, undefined, {}, "operator");
+  const s = (await f.request("/api/now", f.viewer)).json<NowSnapshot>();
+  const settings = (await f.request("/api/settings", f.viewer)).json<SettingsSnapshot>();
+  const a = await f.request(cursor("now", s), f.viewer);
+  const b = await f.request(cursor("settings", settings), f.viewer);
+  f.app.write(() => {
+    const project = insertProject(f.db, { name: "work", repo: "example/work" }, FIXED_CLOCK);
+    insertBatch(f.db, { name: "First batch", project_id: project }, FIXED_CLOCK);
+    newCard(f.db, FIXED_CLOCK, 1);
+  });
+  const change = a.messages<StreamMessage>()[0];
+  assert.equal(change.type, "change");
+  assert.equal(change.ops.find((op) => op.op === "card.put")?.card.detail.actions[0].enabled, true);
+  const crossSession = await f.request(cursor("now", s), f.admin);
+  assert.deepEqual(crossSession.messages(), [{ type: "reload", boot: s.boot }]);
+  assert.equal((await f.request(`/api/auth/users/${f.viewer.id}/role`, {
+    ...f.admin, method: "PUT", body: { role: "viewer" },
+  })).statusCode, 204);
+  assert.equal(a.writableEnded, true);
+  assert.equal(b.writableEnded, true);
+  assert.deepEqual((await f.request(cursor("now", s), f.viewer)).messages(), [{ type: "reload", boot: s.boot }]);
+  const current = (await f.request("/api/now", f.viewer)).json<NowSnapshot>();
+  const newSettings = (await f.request("/api/settings", f.viewer)).json<SettingsSnapshot>();
+  const replay = await f.request(cursor("now", current, s.seq), f.viewer);
+  const member = replay.messages<StreamMessage>()[0];
+  assert.equal(member.type, "change");
+  assert.equal(member.ops.find((op) => op.op === "card.put")?.card.detail.actions[0].enabled, false);
+  assert.equal(newSettings.create.project.enabled, false);
+  assert.equal((await f.request("/api/settings/command", { ...f.viewer, method: "POST", body: { command: "test" } })).statusCode, 403);
+  assert.equal((await f.request("/api/auth/session", { ...f.viewer, method: "DELETE" })).statusCode, 204);
+  assert.equal(replay.writableEnded, true);
+  assert.equal((await f.request(cursor("now", current), f.viewer)).statusCode, 401);
+  assert.equal((await f.request("/api/settings", f.viewer)).statusCode, 401);
+});
+
+test("day rollover drops yesterday's cards and batches with the new lane metadata", async (t) => {
+  const world = databaseNowWorld(SCENARIOS.edges());
+  const f = fixture(t, world.now, (db) => seedNow(db, world));
+  const s = (await f.request("/api/now", f.admin)).json<NowSnapshot>();
+  const stream = await f.request(cursor("now", s), f.admin);
+  f.setTime(s.dayStart + 86_400_000);
+  assert.equal((await f.request("/api/now", f.admin)).json<NowSnapshot>().dayStart, s.dayStart);
+  f.app.tick();
+  const message = stream.messages<StreamMessage>()[0];
+  assert.equal(message.type, "change");
+  for (const op of ["day.put", "card.drop", "batch.drop", "lanes.put"]) assert.ok(message.ops.some((value) => value.op === op));
+  const current = (await f.request("/api/now", f.admin)).json<NowSnapshot>();
+  assert.deepEqual({ ...applyOps(s, message.ops), serverTime: current.serverTime, seq: message.seq }, current);
+  // The local date boundary moved from 05:00 UTC to 04:00 UTC at the spring change.
+  const tz = "America/New_York";
+  assert.equal(dayStartAt(Date.UTC(2026, 2, 8, 20), tz), Date.UTC(2026, 2, 8, 5));
+  assert.equal(dayStartAt(Date.UTC(2026, 2, 9, 20), tz), Date.UTC(2026, 2, 9, 4));
+});
+
+test("Now commands go through engine facts and queue any required outside action", async (t) => {
+  const world = databaseNowWorld(SCENARIOS.edges());
+  const f = fixture(t, world.now, (db) => seedNow(db, world));
+  const post = (path: string, body: unknown) => f.request(path, { ...f.admin, method: "POST", body });
+  const s = (await f.request("/api/now", f.admin)).json<NowSnapshot>();
+  const stream = await f.request(cursor("now", s), f.admin);
+  assert.equal((await post("/api/batches/7/command", { command: "remove", cardId: 102 })).statusCode, 202);
+  assert.equal((await post("/api/batches/7/command", { command: "remove", cardId: 102 })).statusCode, 409);
+  const removed = stream.messages<StreamMessage>()[0];
+  assert.equal(removed.type, "change");
+  assert.ok(removed.ops.some((op) => op.op === "card.drop" && op.id === 102));
+  assert.ok(removed.ops.some((op) => op.op === "lanes.put"));
+  assert.equal((await post("/api/needs/410/decide", { optionId: "send_back" })).statusCode, 422);
+  assert.equal((await post("/api/needs/410/decide", { optionId: "send_back", note: "Please cover the anonymous state." })).statusCode, 202);
+  assert.equal(getCard(f.db, 128)?.stage, "fix");
+  assert.equal(getNeedsOwner(f.db, 410)?.resolved_by, f.admin.id);
+  assert.equal(listOwnerActions(f.db, 128).length, 1);
+  assert.equal((await post("/api/needs/404/decide", { optionId: "cancel_retry" })).statusCode, 202);
+  assert.ok(listOutboxInState(f.db, "pending").some((row) => row.kind === "cancel"));
+  assert.equal((await post("/api/batches/9/command", { command: "start" })).statusCode, 409);
+  assert.equal((await post("/api/batches/9/command", { command: "add", cardId: 104 })).statusCode, 202);
+  assert.equal((await post("/api/batches/9/command", { command: "start" })).statusCode, 202);
+  assert.equal((await post("/api/batches/9/command", { command: "pause" })).statusCode, 202);
+  assert.equal((await post("/api/batches/9/command", { command: "resume" })).statusCode, 202);
+  assert.equal((await post("/api/batches/9/command", { command: "stop" })).statusCode, 202);
+});
+
+test("settings writes audit atomically, keep keys out of payloads, and queue tests with correlation", async (t) => {
+  const f = fixture(t, FIXED_CLOCK, undefined, { masterKeys: { current: 1, versions: new Map([[1, randomBytes(32)]]) } });
+  const start = (await f.request("/api/settings", f.admin)).json<SettingsSnapshot>();
+  const stream = await f.request(cursor("settings", start), f.admin);
+  const post = (body: unknown) => f.request("/api/settings/command", { ...f.admin, method: "POST", body });
+  const value = randomBytes(24).toString("hex");
+  assert.equal((await post({ command: "test", target: "connection", id: "github" })).statusCode, 409);
+  assert.equal((await post({ command: "key.replace", connectionId: "github", key: "token", value, commandId: "install-key" })).statusCode, 202);
+  const copied = await post({ command: "key.replace", connectionId: "github", key: "token", value, commandId: value });
+  assert.equal(copied.statusCode, 400);
+  const invalid = await post({ command: "key.replace", connectionId: "github", key: "token", value: value + "\n" });
+  assert.equal(invalid.statusCode, 422);
+  assert.equal((await post({ command: "test", target: "connection", id: "github", commandId: "check" })).statusCode, 202);
+  assert.equal((await post({ command: "test", target: "connection", id: "github" })).statusCode, 409);
+  const row = listOutboxInState(f.db, "pending")[0];
+  assert.equal(row.kind, "settings_test");
+  f.app.write(() => moveOutbox(f.db, row.id, "pending", "sending"));
+  f.app.completeTest(row.id, true);
+  let current = (await f.request("/api/settings", f.admin)).json<SettingsSnapshot>();
+  assert.equal(current.connections[0].state, "connected");
+  assert.deepEqual(stream.messages<SettingsMessage>().filter((m) => m.type === "change").map((m) => m.commandId),
+    ["install-key", "check", "check"]);
+  assert.equal((await post({ command: "key.replace", connectionId: "github", key: "token", value })).statusCode, 202);
+  current = (await f.request("/api/settings", f.admin)).json<SettingsSnapshot>();
+  assert.equal(current.connections[0].state, "untested");
+  assert.equal((await post({ command: "test", target: "connection", id: "github", commandId: "expires" })).statusCode, 202);
+  f.setTime(FIXED_CLOCK + 60_000);
+  f.app.tick();
+  assert.equal((await f.request("/api/settings", f.admin)).json<SettingsSnapshot>().connections[0].test?.state, "failed");
+  assert.equal(listAudit(f.db).length, 2);
+  const fromDisk = f.db.prepare("SELECT ciphertext FROM secret").get()!.ciphertext as Uint8Array;
+  assert.ok(!Buffer.from(fromDisk).includes(Buffer.from(value)));
+  for (const data of [stream.chunks, stream.messages(), current, invalid.chunks, copied.chunks, listAudit(f.db), row]) {
+    assert.ok(!JSON.stringify(data).includes(value));
+    assert.ok(!JSON.stringify(data).includes("ciphertext"));
+  }
+});
+
+test("settings validates duplicates, no-op edits and slot retirement without closing open runs", async (t) => {
+  const f = fixture(t, FIXED_CLOCK, undefined, {}, "operator");
+  const post = (body: unknown, actor = f.admin) => f.request("/api/settings/command", { ...actor, method: "POST", body });
+  const rules = { parallelLimit: 2, maxFixRounds: 4, workModel: "default", reviewModel: "default" };
+  const project = { command: "project.add", repo: "example/work", defaultBranch: "main", rules };
+  assert.equal((await post({ ...project, defaultBranch: "feat/.hidden" })).statusCode, 422);
+  assert.equal((await post(project, f.viewer)).statusCode, 403);
+  assert.equal((await post(project)).statusCode, 202);
+  assert.equal((await post(project)).statusCode, 409);
+  const editProject = { command: "project.edit", id: 1, defaultBranch: "next", enabled: true, rules };
+  assert.equal((await post(editProject)).statusCode, 202);
+  assert.equal((await post(editProject)).statusCode, 409);
+  const addServer = { command: "server.add", name: "worker-1", slots: { worker: 3, reviewer: 0, gate: 0 } };
+  assert.equal((await post(addServer)).statusCode, 202);
+  const third = listActiveSlots(f.db).find((slot) => slot.slot_no === 3)!;
+  const run = f.app.write(() => {
+    const card = newCard(f.db, FIXED_CLOCK, 1);
+    const created = reserveRun(f.db, { card_id: card, kind: "work", host_id: 1, deadline_at: FIXED_CLOCK + 60_000 }, FIXED_CLOCK);
+    acquireLease(f.db, third.id, created.id, FIXED_CLOCK);
+    setCardWaitingOn(f.db, card, "agent", FIXED_CLOCK);
+    return created;
+  });
+  const editServer = { command: "server.edit", id: 1, slots: { worker: 1, reviewer: 0, gate: 0 } };
+  assert.equal((await post({ ...editServer, slots: { ...editServer.slots, worker: 0 } })).statusCode, 409);
+  assert.equal((await post(editServer)).statusCode, 202);
+  assert.deepEqual(listActiveSlots(f.db).map((slot) => slot.id), [third.id]);
+  assert.equal((await post({ command: "server.set_enabled", id: 1, enabled: false }, f.viewer)).statusCode, 202);
+  const before = (await f.request("/api/settings", f.admin)).json<SettingsSnapshot>();
+  assert.equal(before.servers[0].slots.worker.busy, 1);
+  const a = await f.request(cursor("settings", before), f.admin);
+  f.app.write(() => {
+    transitionRun(f.db, run.id, "cancelled", FIXED_CLOCK, "fixture");
+    setCardWaitingOn(f.db, run.card_id, "slot", FIXED_CLOCK);
+  });
+  const message = a.messages<SettingsMessage>()[0];
+  assert.equal(message.type, "change");
+  assert.deepEqual({ ...applySettingsOps(before, message.ops), seq: message.seq }, (await f.request("/api/settings", f.admin)).json());
+  assert.equal(listAudit(f.db).length, 5);
+  assert.equal((await post({ ...project, repo: "another/work", defaultBranch: "topic+one/part" })).statusCode, 202);
+  const projects = (await f.request("/api/settings", f.admin)).json<SettingsSnapshot>().projects;
+  assert.deepEqual(projects.map((p) => [p.name, p.repo]), [["work", "example/work"], ["work", "another/work"]]);
+});

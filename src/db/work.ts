@@ -133,6 +133,15 @@ export function setProjectEnabled(db: Db, id: number, enabled: boolean, at = Dat
   });
 }
 
+/** Updates all project defaults as one audited edit. Call with the project's rules setting in the same transaction. */
+export function editProject(db: Db, id: number, branch: string, enabled: boolean, at: number, by: number): void {
+  transaction(db, () => {
+    run(db, "UPDATE project SET default_branch = :branch, enabled = :enabled WHERE id = :id",
+      { id, branch, enabled: Number(enabled) });
+    recordAudit(db, { at, user_id: by, action: "project.edit", target: `project:${id}` });
+  });
+}
+
 // Cards ---------------------------------------------------------------------------------------------------
 
 export interface NewCard {

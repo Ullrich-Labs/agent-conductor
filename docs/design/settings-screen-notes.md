@@ -43,3 +43,17 @@ npm run dev:sample          # builds, then serves the app on 127.0.0.1, port 431
 
 - The browser glue has no automated test; the post bookkeeping it uses (`src/web/posts.ts`) has. It was checked by hand in a browser at desktop and phone width, light and
   dark: forms keep their values, focus and caret across live changes; a sent key leaves no trace in the page.
+
+## Real database server (task 9)
+
+- The model picker uses the engine's `default` route in the standalone server. A runtime integration
+  can provide the supported choices. Project defaults are saved with the project edit.
+- Key replacement requires the master key ring from [ADR 0002](../adr/0002-local-auth-and-keys.md).
+  A replacement revision distinguishes two writes in the same millisecond. It stays server-side.
+- Test commands write a `settings_test` action to the existing outbox with the target and optional
+  command id. The standalone server starts no external checks. The runtime worker can claim an action
+  and report a pass or failure through `app.completeTest`. A request still unfinished after
+  60 seconds fails at the next heartbeat with a timeout. Both updates carry the command id.
+- Connection test state is based on the key revision verified by the test. A test result is kept
+  for display if the key was replaced while it ran. That result cannot establish connectivity
+  for the replacement key.

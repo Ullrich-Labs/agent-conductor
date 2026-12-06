@@ -3,7 +3,7 @@
 // and to grant a lease on a retired slot (rule 6), and allows one open lease per slot and per run (rule 5).
 
 import { all, insert, one, run, transaction, type Db } from "./connection.ts";
-import type { HostState, SlotRole } from "./enums.ts";
+import { SLOT_ROLES, type HostState, type SlotRole } from "./enums.ts";
 import { recordAudit } from "./settings.ts";
 
 export interface HostRow {
@@ -66,21 +66,24 @@ export function listHosts(db: Db): HostRow[] {
   return all<HostRow>(db, "SELECT * FROM host ORDER BY name");
 }
 
+function insertSlot(db: Db, hostId: number, role: SlotRole, at: number): number {
+  const slotNo = one<{ next: number }>(db,
+    `SELECT coalesce(max(slot_no), 0) + 1 AS next FROM host_slot
+     WHERE host_id = :host_id AND role = :role AND retired_at IS NULL`,
+    { host_id: hostId, role },
+  )!.next;
+  return insert(db, "INSERT INTO host_slot (host_id, role, slot_no, created_at) VALUES (:host_id, :role, :slot_no, :at)",
+    { host_id: hostId, role, slot_no: slotNo, at });
+}
+
+function markRetired(db: Db, slotId: number, at: number): void {
+  run(db, "UPDATE host_slot SET retired_at = :at WHERE id = :id", { id: slotId, at });
+}
+
 /** Adds one slot of a role to a host, with the next free slot number. */
 export function addSlot(db: Db, hostId: number, role: SlotRole, at: number, by: ChangedBy): number {
   return transaction(db, () => {
-    const slotNo =
-      one<{ next: number }>(
-        db,
-        `SELECT coalesce(max(slot_no), 0) + 1 AS next FROM host_slot
-         WHERE host_id = :host_id AND role = :role AND retired_at IS NULL`,
-        { host_id: hostId, role },
-      )?.next ?? 1;
-    const id = insert(
-      db,
-      "INSERT INTO host_slot (host_id, role, slot_no, created_at) VALUES (:host_id, :role, :slot_no, :at)",
-      { host_id: hostId, role, slot_no: slotNo, at },
-    );
+    const id = insertSlot(db, hostId, role, at);
     recordAudit(db, { at, user_id: by, action: "slot.add", target: `host:${hostId}`, detail: { role, slot: id } });
     return id;
   });
@@ -91,14 +94,41 @@ export function retireSlot(db: Db, slotId: number, at: number, by: ChangedBy): v
   transaction(db, () => {
     const slot = getSlot(db, slotId);
     if (slot === undefined) throw new Error(`slot ${slotId} does not exist`);
-    run(db, "UPDATE host_slot SET retired_at = :at WHERE id = :id", { id: slotId, at });
-    recordAudit(db, {
-      at,
-      user_id: by,
-      action: "slot.retire",
-      target: `host:${slot.host_id}`,
-      detail: { role: slot.role, slot: slotId },
-    });
+    markRetired(db, slotId, at);
+    recordAudit(db, { at, user_id: by, action: "slot.retire", target: `host:${slot.host_id}`,
+      detail: { role: slot.role, slot: slotId } });
+  });
+}
+
+function changeSlots(db: Db, hostId: number, desired: Record<SlotRole, number>, at: number): void {
+  const active = listActiveSlots(db).filter((s) => s.host_id === hostId);
+  const busy = new Set(listOpenLeases(db).map((l) => l.host_slot_id));
+  for (const role of SLOT_ROLES) {
+    const slots = active.filter((slot) => slot.role === role).sort((a, b) => b.slot_no - a.slot_no);
+    const excess = slots.length - desired[role];
+    if (excess > 0) {
+      const free = slots.filter((slot) => !busy.has(slot.id));
+      if (free.length < excess) throw new Error("Cannot retire leased slots.");
+      for (const slot of free.slice(0, excess)) markRetired(db, slot.id, at);
+    } else {
+      for (let count = slots.length; count < desired[role]; count++) insertSlot(db, hostId, role, at);
+    }
+  }
+}
+
+export function addHostWithSlots(db: Db, name: string, slots: Record<SlotRole, number>, at: number, by: number): number {
+  return transaction(db, () => {
+    const id = insert(db, "INSERT INTO host (name, created_at) VALUES (:name, :at)", { name, at });
+    changeSlots(db, id, slots, at);
+    recordAudit(db, { at, user_id: by, action: "host.create", target: `host:${id}`, detail: { slots } });
+    return id;
+  });
+}
+
+export function editHostSlots(db: Db, hostId: number, slots: Record<SlotRole, number>, at: number, by: number): void {
+  transaction(db, () => {
+    changeSlots(db, hostId, slots, at);
+    recordAudit(db, { at, user_id: by, action: "host.slots", target: `host:${hostId}`, detail: { slots } });
   });
 }
 

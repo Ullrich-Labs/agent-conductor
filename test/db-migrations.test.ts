@@ -12,6 +12,8 @@ import {
   exportDatabase,
   getCard,
   getInstallationId,
+  getOutbox,
+  getSecretRevision,
   getProject,
   insertCard,
   insertProject,
@@ -64,10 +66,29 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 4, name: "account-enabled", applied_at: 1000 },
     { version: 5, name: "engine-state", applied_at: 1000 },
     { version: 6, name: "blocked-entry-dependencies", applied_at: 1000 },
+    { version: 7, name: "settings-test-outbox", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
   healthy(db);
+});
+
+test("the Settings test migration preserves queued actions and existing key metadata", (t) => {
+  const file = join(tempDir(t), "app.db");
+  const old = openDatabase(file, { migrations: MIGRATIONS.slice(0, 6) });
+  old.exec(`INSERT INTO outbox (id, kind, dedupe_key, payload, created_at)
+    VALUES (3, 'alert', 'legacy-action', '{}', 10);
+    INSERT INTO secret (name, ciphertext, nonce, key_version, updated_at, created_at)
+    VALUES ('existing', X'01', X'02', 1, 10, 10);`);
+  old.close();
+
+  const upgraded = openDatabase(file);
+  t.after(() => upgraded.close());
+  assert.equal(getOutbox(upgraded, 3)?.state, "pending");
+  assert.equal(getOutbox(upgraded, 3)?.dedupe_key, "legacy-action");
+  assert.equal(getSecretRevision(upgraded, "existing"), 1);
+  assert.throws(() => upgraded.exec("DELETE FROM outbox WHERE id = 3"), /never deleted/);
+  healthy(upgraded);
 });
 
 test("the task source migration preserves existing cards and local links", (t) => {
