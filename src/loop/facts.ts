@@ -1,6 +1,7 @@
 import * as db from "../db/index.ts";
 import { apply, type ApplyResult, type Change, type Fact, type Policy } from "../engine/index.ts";
 import type { TaskFact } from "../task-source/sync.ts";
+import { publicationReviewHead } from "../engine/want.ts";
 import { writeEngineChanges } from "./changes.ts";
 import { buildView } from "./view.ts";
 
@@ -17,7 +18,7 @@ export function applyFact(conn: db.Db, fact: Fact, at: number, policy: FactPolic
 }
 
 function subject(conn: db.Db, fact: Fact) {
-  if (fact.type === "FixPublicationDeadlinePassed") return { cardId: fact.card_id, runId: fact.run_id };
+  if (fact.type === "PublicationDeadlinePassed") return { cardId: fact.card_id, runId: fact.run_id };
   if ("run_id" in fact) {
     const run = db.getRun(conn, fact.run_id);
     return { cardId: run?.card_id, runId: run?.id };
@@ -47,6 +48,10 @@ function applyToSubject(
   const target = subject(conn, fact);
   const view = buildView(conn, { ...target, cardId: cardIdOverride ?? target.cardId });
   const current = typeof policy === "function" ? policy(view.card?.project_id ?? (target.batchId === undefined ? undefined : db.getBatch(conn, target.batchId)?.project_id)) : policy;
+  if (fact.type === "OwnerDecision" && fact.option === "review_current_head" && view.card !== null) {
+    const pr = publicationReviewHead(view);
+    if (pr !== null) view.pr_owner_card_id = db.findCardByPullRequest(conn, view.card.project_id, pr.number)?.id ?? null;
+  }
   const result = apply(view, fact, at, current);
   if (!recorded) {
     // Reports are stored on their run when accepted. The audit keeps the key and disposition even for invalid reports.
@@ -78,7 +83,7 @@ export function notifyDependents(conn: db.Db, changes: readonly Change[], at: nu
   }
 }
 
-/** syncProjectTasks already wrote the source observation and its event in this transaction. */
+/** syncProjectTasks already wrote the source fact event in this transaction. */
 export function applyTaskFact(conn: db.Db, fact: TaskFact, at: number, policy: FactPolicy): undefined {
   const card_id = fact.cardId;
   let engineFact: Fact;
@@ -88,7 +93,10 @@ export function applyTaskFact(conn: db.Db, fact: TaskFact, at: number, policy: F
       engineFact = { type: fact.kind, card_id, closed: fact.closed };
       break;
     case "PullRequestObserved":
-      engineFact = { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: fact.headSha };
+      engineFact = { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: fact.headSha, contains_sha: fact.containsSha };
+      break;
+    case "ReportedPullRequestMissing":
+      engineFact = { type: fact.kind, card_id, run_id: fact.runId };
       break;
     case "TaskIssueAccessChanged":
       engineFact = fact.status === "needs_owner"

@@ -126,7 +126,9 @@ in-memory transport exercises the adapter. A live transport needs to provide the
 A work run pushes its commit to the work branch used for the pull request. A fix run pushes its
 commit to the head branch of the card's pull request. Both report the full pushed commit SHA as
 `head_sha` and report blocked if they cannot publish. The report records what the worker claims.
-The task source confirms the PR head independently before review can start.
+The task source confirms the PR head independently before review can start. For work reports it compares the
+reported commit against the observed PR head, using the exact SHAs so an intervening push cannot change the
+comparison. For reviews, a report must name the exact commit the core assigned.
 
 Mount `createAgentReports(...).route` as the `bearerPost` option of the authenticated HTTP
 listener. The sample server serves sample app data. The runtime's result reader can use

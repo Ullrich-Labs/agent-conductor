@@ -216,7 +216,7 @@ test("section 4: starting leaves on StartConfirmed, StartRefused (transient/perm
   // Report in starting proves the run exists and is accepted
   const reported = apply(v, reportFact(run, { pr_number: 42, head_sha: SHA1, summary: "ok" }), T0 + 100, POLICY);
   assert.ok(reported.changes.some((c) => c.type === "run_state" && c.to === "succeeded"));
-  assert.ok(reported.changes.some((c) => c.type === "card_stage" && c.to === "review"));
+  assert.ok(reported.changes.some((c) => c.type === "card_publication" && c.run_id === run.id));
 
   // DeadlinePassed -> unknown + start_unclear entry + lookup deadline in the same change list
   const timedOut = apply(v, { type: "DeadlinePassed", run_id: run.id, deadline_at: run.deadline_at! }, run.deadline_at!, POLICY);
@@ -402,7 +402,7 @@ test("section 5: up_next wants work when in running batch with done dependencies
   assert.ok(res.changes.some((c) => c.type === "member_state" && c.from === "queued" && c.to === "active"));
 });
 
-test("section 5: working wants retry if no open run; work report with PR + head moves to review", () => {
+test("section 5: working wants retry if no open run; work report with PR and head waits for independent verification", () => {
   const failedWork = mkRun({ id: 10, kind: "work", attempt: 1, state: "failed", deadline_at: null, error_class: "gone" });
   const vRetry = mkView({ card: mkCard({ stage: "working" }), runs: [failedWork] });
   const wRetry = want(vRetry, POLICY);
@@ -418,8 +418,8 @@ test("section 5: working wants retry if no open run; work report with PR + head 
     T0,
     POLICY,
   );
-  assert.ok(res.changes.some((c) => c.type === "card_pr" && c.pr_number === 77 && c.head_sha === SHA1));
-  assert.ok(res.changes.some((c) => c.type === "card_stage" && c.from === "working" && c.to === "review"));
+  assert.ok(res.changes.some((c) => c.type === "card_publication" && c.run_id === activeWork.id));
+  assert.ok(!res.changes.some((c) => c.type === "card_stage" || c.type === "card_pr"));
 });
 
 test("section 5: review approves current head -> merge + ready_to_merge; stale commit does not move (E17); changes -> fix (or fix_rounds_used)", () => {
@@ -433,8 +433,9 @@ test("section 5: review approves current head -> merge + ready_to_merge; stale c
   const revRun = mkRun({ id: 11, kind: "review", host_id: 2, slot_id: 4, state: "running", base_sha: SHA1 });
   const vRev = mkView({ card: mkCard({ stage: "review", pr_number: 77, head_sha: SHA1 }), runs: [workRun, revRun] });
 
-  // Stale commit approval closes review run without moving stage (E17)
-  const stale = apply(vRev, reportFact(revRun, { verdict: "approve", reviewed_sha: SHA2, findings: [] }), T0, POLICY);
+  // A verdict for the sent head is stale once the PR moves.
+  const stale = apply({ ...vRev, card: mkCard({ stage: "review", pr_number: 77, head_sha: SHA2 }) },
+    reportFact(revRun, { verdict: "approve", reviewed_sha: SHA1, findings: [] }), T0, POLICY);
   assert.ok(stale.changes.some((c) => c.type === "run_state" && c.to === "succeeded"));
   assert.ok(!stale.changes.some((c) => c.type === "card_stage"));
 
@@ -488,7 +489,7 @@ test("section 5: fix targets worker agent with open findings; new head moves to 
   assert.ok(!sameHead.changes.some((c) => c.type === "card_stage"));
 
   const pending = apply(vFix, reportFact(fixRun, { head_sha: SHA2, addressed: [30] }), T0, POLICY);
-  assert.ok(pending.changes.some((c) => c.type === "fix_publication" && c.run_id === fixRun.id));
+  assert.ok(pending.changes.some((c) => c.type === "card_publication" && c.run_id === fixRun.id));
   assert.ok(!pending.changes.some((c) => c.type === "card_stage" || c.type === "finding_fixed"));
 
   const observed = mkView({ ...vFix, card: mkCard({ stage: "fix", pr_number: 77, head_sha: SHA2 }) });

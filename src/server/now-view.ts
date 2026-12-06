@@ -1,7 +1,7 @@
 import { cardLinkHref } from "../card-link.ts";
 import { isOpenRunState, listActivity, type CardSize, type Db, type EventRow, type RunRow } from "../db/index.ts";
 import { assign, NEED_OPTIONS, want, type NeedInfo, type WaitReason } from "../engine/index.ts";
-import { allowedFixRounds, canReleaseHold } from "../engine/want.ts";
+import { allowedFixRounds, canReleaseHold, publicationReviewHead } from "../engine/want.ts";
 import { ACTIVITY_LIMIT } from "../now/apply.ts";
 import type { LiveStatus, NowSnapshot, RunView } from "../now/contract.ts";
 import { assembleNeutral, type WCard, type WRun } from "../now/projection.ts";
@@ -157,10 +157,18 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
     needs: rows.needs.filter(needIsOpen).map((n) => {
       const startReported = n.kind === "start_unclear" && n.card_id !== null && views.get(n.card_id)?.runs.some((run) =>
         run.start_report_received && (n.run_id == null || n.run_id === run.id));
+      const view = n.card_id === null ? undefined : views.get(n.card_id);
+      const publication = n.kind === "pr_not_observed" || n.kind === "fix_not_published";
+      const observed = publication && view ? publicationReviewHead(view) : null;
+      const candidate = observed && !rows.cards.some((card) => card.id !== n.card_id &&
+        card.project_id === view?.card?.project_id && card.pr_number === observed.number) ? observed : null;
+      const options = n.options.filter((option) =>
+        !(startReported && option === "confirm_missing") && (option !== "review_current_head" || candidate !== null));
       return {
         id: n.id, kind: n.kind, cardId: n.card_id, batchId: n.batch_id, openedAt: n.opened_at,
-        summary: startReported ? "A report confirms this run started. Its worker may still be running." : n.reason,
-        options: startReported ? n.options.filter((option) => option !== "confirm_missing") : n.options,
+        summary: startReported ? "A report confirms this run started. Its worker may still be running."
+          : candidate ? `${n.reason} The current head of PR #${candidate.number} is ${candidate.head}.` : n.reason,
+        options,
         optionLabels: n.kind === "run_overdue" ? { wait_longer: "Wait longer" } : undefined,
       };
     }),

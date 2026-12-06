@@ -521,3 +521,29 @@ test("connection checks accept user and GitHub App installation credentials", as
     assert.deepEqual(installation.requests.map((request) => request.url.pathname), ["/user", "/installation/repositories"]);
   }
 });
+
+test("E25: GitHub checks ancestry against the observed immutable PR head and reports a missing PR", async () => {
+  const reported = "a".repeat(40);
+  const observed = "b".repeat(40);
+  const seen: string[] = [];
+  const { source } = fakeGitHub((url) => {
+    seen.push(url.pathname);
+    if (url.pathname === issuesPath) return Response.json([]);
+    if (url.pathname.endsWith("/pulls/8") || url.pathname.endsWith("/pulls/9")) {
+      return Response.json({ number: Number(url.pathname.at(-1)), state: "open", head: { sha: observed } });
+    }
+    if (url.pathname.endsWith("/pulls/10")) return Response.json({}, { status: 404 });
+    if (url.pathname.endsWith("/pulls/11")) return Response.json({}, { status: 410 });
+    assert.ok(url.pathname.endsWith(`/compare/${reported}...${observed}`), url.pathname);
+    const different = seen.filter((path) => path.includes("/compare/")).length > 1;
+    return Response.json({ status: different ? "diverged" : "ahead", merge_base_commit: { sha: different ? observed : reported } });
+  });
+  const batch = await source.readChanges(repo, null, {
+    ...noTargets,
+    reportedPullRequests: [8, 9, 10, 11].map((number) => ({ number, commit: reported })),
+  });
+  assert.deepEqual(batch.reportedPullRequests?.map(({ number, containsCommit, pull }) => [number, containsCommit, pull?.headSha]), [
+    [8, true, observed], [9, false, observed], [10, false, undefined], [11, false, undefined],
+  ]);
+  assert.equal(seen.filter((path) => path.includes("/compare/")).length, 2);
+});

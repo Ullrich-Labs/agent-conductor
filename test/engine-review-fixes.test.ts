@@ -45,8 +45,9 @@ function report(w: World, cardId: Id, result: unknown): void {
   const { launch_key } = openRun(w, cardId);
   w.deliver({ type: "RunReported", card_id: cardId, launch_key, result });
   const card = w.cards.get(cardId)!;
-  if (card.stage === "review" && card.pr_number !== null && card.head_sha !== null && card.task_pull_request === null) {
-    w.deliver({ type: "PullRequestObserved", card_id: cardId, number: card.pr_number, state: "open", head_sha: card.head_sha });
+  if (card.stage === "working" && card.publication_run_id != null) {
+    const work = result as { pr_number: number; head_sha: string };
+    w.deliver({ type: "PullRequestObserved", card_id: cardId, number: work.pr_number, state: "open", head_sha: work.head_sha });
   }
 }
 
@@ -207,14 +208,15 @@ test("E14: stale review verdicts preserve the budget and genuine failures still 
   start(w, 1);
   report(w, 1, { pr_number: 101, head_sha: HEAD_A, summary: "done" });
   w.pass();
-  for (let i = 0; i < 6 && openNeeds(w, 1).length === 0; i++) {
-    start(w, 1);
-    report(w, 1, { verdict: "approve", reviewed_sha: HEAD_B, findings: [] });
+  for (const head of [HEAD_B, sha(0xc)]) {
+    const review = start(w, 1);
+    w.deliver({ type: "PullRequestObserved", card_id: 1, number: 101, state: "open", head_sha: head });
+    report(w, 1, { verdict: "approve", reviewed_sha: review.base_sha, findings: [] });
     w.pass();
     checkState(w);
   }
   const reviews = [...w.runs.values()].filter((r) => r.card_id === 1 && r.kind === "review");
-  assert.equal(reviews.length, 7, "six stale verdicts leave the next review eligible");
+  assert.equal(reviews.length, 3, "two stale verdicts leave the next review eligible");
   assert.ok(reviews.slice(0, -1).every((r) => r.state === "succeeded" && r.error_class === "stale_commit"));
   assert.equal(openNeeds(w, 1, "attempts_used").length, 0);
   for (let i = 0; i < w.policy.max_attempts.review; i++) {
@@ -602,4 +604,46 @@ test("M2 (third re-check): every step allows at least one try, so a limit below 
   const { w } = world(1, 1, { ...policy, max_attempts: { ...policy.max_attempts, work: 0 } });
   assert.equal(openRun(w, 1).kind, "work", "the first try of the step is granted");
   assert.equal(openNeeds(w, 1).length, 0);
+});
+
+test("E26: the rule-test contract preserves the publication entry run and all four choices", () => {
+  const policy = makePolicy();
+  const card = makeCard({
+    stage: "fix", prNumber: 8, headSha: HEAD_A, publication: { runId: 9, deadlineAt: 100 },
+  });
+  const run = makeRun({
+    id: 9, kind: "fix", state: "succeeded", baseSha: HEAD_A, headSha: HEAD_B, errorClass: "fix_unverified",
+    result: { head_sha: HEAD_B, addressed: [] },
+  });
+  const timeout = apply(makeView({ card, runs: [run] }),
+    { kind: "PublicationDeadlinePassed", cardId: card.id, runId: run.id, deadlineAt: 100 }, 100, policy);
+  const opening = timeout.changes.find((change) => change.kind === "open_needs_owner")!;
+  assert.equal(opening.runId, run.id);
+  for (const option of ["check_publication", "rerun_fix", "hold", "review_current_head"] as const) {
+    const view = makeView({
+      card: { ...card, publication: { runId: run.id, deadlineAt: null }, hold: "owner", holdReason: "fix_not_published" },
+      runs: [run],
+      openNeedsOwner: [{
+        id: 10, cardId: card.id, batchId: null, openedAt: 100, resolvedAt: null, kind: opening.entryKind,
+        options: opening.options, recommendedAction: opening.recommendedAction, reason: opening.reason, runId: opening.runId,
+      }],
+    });
+    const result = apply(view, { kind: "OwnerDecision", needsOwnerId: 10, option, userId: 1 }, 110, policy);
+    assert.equal(result.reason, "applied", option);
+    assert.ok(result.changes.some((change) => change.kind === "resolve_needs_owner" && change.resolution === option));
+    if (option === "review_current_head") {
+      assert.ok(result.changes.some((change) => change.kind === "move_card_stage" && change.toStage === "review"));
+    }
+  }
+});
+
+test("E23: a publication wait cannot hide a stalled sibling or a wait with no deadline", () => {
+  const policy = defaultPolicy("test");
+  const batch: BatchLoad = { id: 1, state: "running", parallel_limit: 1, unfinished: 2, open_runs: 0, open_needs: 0 };
+  const base: Want = { card_id: 1, batch_id: 1, position: 0, order_key: 0,
+    need: "work", run: null, blocked: "work_publication", on: "merge" };
+  assert.equal(assign([base], [], [{ ...batch, unfinished: 1 }], policy).stuck.length, 0);
+  assert.deepEqual(assign([base, { ...base, card_id: 2, blocked: "dependency_open", on: "dependency" }], [], [batch], policy).stuck[0]?.cards,
+    [{ card_id: 2, reason: "dependency_open" }]);
+  assert.equal(assign([{ ...base, blocked: "pr_unobserved" }], [], [{ ...batch, unfinished: 1 }], policy).stuck.length, 1);
 });

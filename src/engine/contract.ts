@@ -113,7 +113,7 @@ function toEngineNeed(n: C.NeedsOwnerSnapshot): E.NeedInfo {
     opened_at: n.openedAt,
     resolved_at: n.resolvedAt,
     resolution: null,
-    run_id: null,
+    run_id: n.runId ?? null,
     dependency_ids: n.kind === "blocked" ? namedDependencies(n.reason) : null,
   };
 }
@@ -266,8 +266,8 @@ function toEngineView(view: C.CardView): E.View {
             head_sha: toEngineSha(card.headSha),
             task_pull_request: card.observedPr == null ? null
               : JSON.stringify([card.observedPr[0], card.observedPr[1], toEngineSha(card.observedPr[2])]),
-            fix_publication_run_id: card.fixPublication?.runId ?? null,
-            fix_publication_deadline_at: card.fixPublication?.deadlineAt ?? null,
+            publication_run_id: card.publication?.runId ?? null,
+            publication_deadline_at: card.publication?.deadlineAt ?? null,
             owner_held: card.ownerHeld,
             order_key: order,
             waiting_on: null,
@@ -339,8 +339,8 @@ function toEngineFact(view: C.CardView, engineView: E.View, fact: C.Fact, policy
     case "DeadlinePassed":
       return { type: "DeadlinePassed", run_id: fact.runId, deadline_at: fact.deadlineAt };
     case "PullRequestObserved":
-      return { type: "PullRequestObserved", card_id: fact.cardId, number: fact.prNumber, state: fact.state, head_sha: toEngineSha(fact.headSha) ?? "" };
-    case "FixPublicationDeadlinePassed":
+      return { type: "PullRequestObserved", card_id: fact.cardId, number: fact.prNumber, state: fact.state, head_sha: toEngineSha(fact.headSha) ?? "", contains_sha: toEngineSha(fact.containsSha ?? null) ?? undefined };
+    case "PublicationDeadlinePassed":
       return { type: fact.kind, card_id: fact.cardId, run_id: fact.runId, deadline_at: fact.deadlineAt };
     case "ReleaseHold":
       return { type: fact.kind, card_id: fact.cardId, user_id: fact.userId };
@@ -484,12 +484,13 @@ function fromEngineChange(change: E.Change, ctx: ChangeContext): C.Change[] {
     case "card_pr":
       return [{ kind: "set_card_pull_request", cardId: change.card_id, prNumber: change.pr_number, headSha: fromEngineSha(change.head_sha) }];
     case "card_pr_observed": {
+      if (change.observation === null) return [{ kind: "observe_pull_request", cardId: change.card_id, observedPr: null }];
       const [number, state, head] = JSON.parse(change.observation) as [number, C.ObservedPrState, string];
       return [{ kind: "observe_pull_request", cardId: change.card_id, observedPr: [number, state, fromEngineSha(head)!] }];
     }
-    case "fix_publication":
-      return [{ kind: "set_fix_publication", cardId: change.card_id,
-        fixPublication: change.run_id === null ? null : { runId: change.run_id, deadlineAt: change.deadline_at } }];
+    case "card_publication":
+      return [{ kind: "set_publication", cardId: change.card_id,
+        publication: change.run_id === null ? null : { runId: change.run_id, deadlineAt: change.deadline_at } }];
     case "dependency_add":
       return [{ kind: "set_card_dependencies", cardId: change.card_id, add: [change.depends_on_card_id] }];
     case "dependency_waive":
@@ -506,6 +507,7 @@ function fromEngineChange(change: E.Change, ctx: ChangeContext): C.Change[] {
           cardId: change.card_id,
           batchId: change.batch_id,
           entryKind: change.kind as C.NeedsOwnerKind,
+          ...(change.run_id !== undefined ? { runId: change.run_id } : {}),
           reason: change.reason,
           recommendedAction: options[0]!,
           options,

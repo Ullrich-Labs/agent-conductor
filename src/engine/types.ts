@@ -62,6 +62,8 @@ export type NeedKind =
   | "start_unclear"
   | "cancel_unclear"
   | "fix_not_published"
+  | "pr_not_observed"
+  | "review_head_churn"
   | "run_failed"
   | "attempts_used"
   | "fix_rounds_used"
@@ -89,8 +91,8 @@ export interface CardInfo {
   head_sha: string | null;
   /** Task source observation encoded as [PR number, state, head]. */
   task_pull_request?: string | null;
-  fix_publication_run_id?: Id | null;
-  fix_publication_deadline_at?: Ms | null;
+  publication_run_id?: Id | null;
+  publication_deadline_at?: Ms | null;
   /** Explicit owner hold, retained while a needs-you entry takes precedence. */
   owner_held?: 0 | 1;
   order_key: number;
@@ -294,9 +296,14 @@ export interface PullRequestObserved {
   number: number;
   state: "open" | "merged" | "closed";
   head_sha: string;
+  /** The task source verified that this exact head contains the given commit. */
+  contains_sha?: string;
 }
-export interface FixPublicationDeadlinePassed {
-  type: "FixPublicationDeadlinePassed"; card_id: Id; run_id: Id; deadline_at: Ms;
+export interface ReportedPullRequestMissing {
+  type: "ReportedPullRequestMissing"; card_id: Id; run_id: Id;
+}
+export interface PublicationDeadlinePassed {
+  type: "PublicationDeadlinePassed"; card_id: Id; run_id: Id; deadline_at: Ms;
 }
 export interface ReleaseHold { type: "ReleaseHold"; card_id: Id; user_id: Id }
 
@@ -378,7 +385,8 @@ export type Fact =
   | OutboxLookupExhausted
   | DeadlinePassed
   | PullRequestObserved
-  | FixPublicationDeadlinePassed
+  | PublicationDeadlinePassed
+  | ReportedPullRequestMissing
   | ReleaseHold
   | TaskChanged
   | TaskIssueAccessChanged
@@ -444,8 +452,8 @@ export type Change =
   | { type: "card_waiting"; card_id: Id; waiting_on: WaitingOn; at: Ms }
   | { type: "card_hold"; card_id: Id; hold: CardHold; reason: string | null; owner_held?: 0 | 1; at: Ms }
   | { type: "card_pr"; card_id: Id; pr_number: number | null; head_sha: string | null }
-  | { type: "card_pr_observed"; card_id: Id; observation: string }
-  | { type: "fix_publication"; card_id: Id; run_id: Id | null; deadline_at: Ms | null }
+  | { type: "card_pr_observed"; card_id: Id; observation: string | null }
+  | { type: "card_publication"; card_id: Id; run_id: Id | null; deadline_at: Ms | null }
   | { type: "dependency_add"; card_id: Id; depends_on_card_id: Id; at: Ms }
   /** Sets `card_dependency.waived_at` (rule 21): the owner removed a dropped dependency. */
   | { type: "dependency_waive"; card_id: Id; depends_on_card_id: Id; at: Ms }
@@ -528,6 +536,7 @@ export interface ApplyResult {
 export type WaitReason =
   | "none"
   | "fix_publication"
+  | "work_publication"
   | "pr_unobserved"
   | "agent_working"
   | "run_starting"

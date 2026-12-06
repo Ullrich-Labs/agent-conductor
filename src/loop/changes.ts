@@ -1,7 +1,7 @@
 import {
   acquireLease, addCardToBatch, addDependency, addFinding, alertDedupeKey, enqueueOutbox, getNeedsOwner, getRunByLaunchKey, isOpenRunState,
   markFindingFixed, openNeedsOwner, rearmCancel, recordEvent, recordNudge, reserveRun, resolveLabelDelivery, resolveNeedsOwner, setBatchCardState,
-  setBatchState, setFixPublication, settleClosedStart, settleReportedStart, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, transitionRun, updateRun,
+  setBatchState, setPublication, settleClosedStart, settleReportedStart, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, transitionRun, updateRun,
   waiveDependency, type Db,
 } from "../db/index.ts";
 import { updateCardTaskPullRequest } from "../db/task-source.ts";
@@ -36,7 +36,7 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
       case "card_hold": setCardHold(db, change.card_id, { ...change, actor }); break;
       case "card_pr": setCardPullRequest(db, change.card_id, change); break;
       case "card_pr_observed": updateCardTaskPullRequest(db, change.card_id, change.observation); break;
-      case "fix_publication": setFixPublication(db, change.card_id, change.run_id, change.deadline_at); break;
+      case "card_publication": setPublication(db, change.card_id, change.run_id, change.deadline_at); break;
       case "dependency_add": addDependency(db, change.card_id, change.depends_on_card_id, change.at); break;
       case "dependency_waive": waiveDependency(db, change.card_id, change.depends_on_card_id, change.at); break;
       case "finding_add": addFinding(db, change, change.at); break;

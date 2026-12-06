@@ -28,6 +28,8 @@ export type NeedsOwnerKind =
   | "start_unclear"
   | "cancel_unclear"
   | "fix_not_published"
+  | "pr_not_observed"
+  | "review_head_churn"
   | "run_failed"
   | "attempts_used"
   | "fix_rounds_used"
@@ -44,6 +46,9 @@ export type OwnerDecisionOption =
   | "cancel_and_hold"
   | "check_publication"
   | "rerun_fix"
+  | "rerun_work"
+  | "review_current_head"
+  | "retry_review"
   | "look_again"
   | "confirm_gone"
   | "hold"
@@ -148,7 +153,7 @@ export interface CardSnapshot {
   readonly prNumber: number | null;
   readonly headSha: string | null;
   readonly observedPr?: readonly [number, ObservedPrState, string] | null;
-  readonly fixPublication?: { readonly runId: number; readonly deadlineAt: number | null } | null;
+  readonly publication?: { readonly runId: number; readonly deadlineAt: number | null } | null;
   readonly ownerHeld?: 0 | 1;
   readonly orderKey: number;
   readonly closedAt: number | null;
@@ -190,6 +195,7 @@ export interface FindingSnapshot {
 }
 
 export interface NeedsOwnerSnapshot {
+  readonly runId?: number | null;
   readonly id: number;
   readonly cardId: number | null;
   readonly batchId: number | null;
@@ -407,6 +413,7 @@ export interface DeadlinePassedFact {
 }
 
 export interface PullRequestObservedFact {
+  readonly containsSha?: string;
   readonly kind: "PullRequestObserved";
   readonly cardId: number;
   readonly prNumber: number;
@@ -488,7 +495,7 @@ export type Fact =
   | CancelConfirmedFact
   | DeadlinePassedFact
   | PullRequestObservedFact
-  | { readonly kind: "FixPublicationDeadlinePassed"; readonly cardId: number; readonly runId: number; readonly deadlineAt: number }
+  | { readonly kind: "PublicationDeadlinePassed"; readonly cardId: number; readonly runId: number; readonly deadlineAt: number }
   | { readonly kind: "ReleaseHold"; readonly cardId: number; readonly userId: number }
   | TaskChangedFact
   | OwnerDecisionFact
@@ -587,6 +594,7 @@ export interface MarkFindingFixedChange {
 }
 
 export interface OpenNeedsOwnerChange {
+  readonly runId?: number | null;
   readonly kind: "open_needs_owner";
   readonly cardId: number | null;
   readonly batchId: number | null;
@@ -658,8 +666,8 @@ export type Change =
   | MoveCardStageChange
   | SetCardHoldChange
   | SetCardPullRequestChange
-  | { readonly kind: "observe_pull_request"; readonly cardId: number; readonly observedPr: NonNullable<CardSnapshot["observedPr"]> }
-  | { readonly kind: "set_fix_publication"; readonly cardId: number; readonly fixPublication: CardSnapshot["fixPublication"] }
+  | { readonly kind: "observe_pull_request"; readonly cardId: number; readonly observedPr: NonNullable<CardSnapshot["observedPr"]> | null }
+  | { readonly kind: "set_publication"; readonly cardId: number; readonly publication: CardSnapshot["publication"] }
   | SetCardDependenciesChange
   | AddFindingChange
   | MarkFindingFixedChange

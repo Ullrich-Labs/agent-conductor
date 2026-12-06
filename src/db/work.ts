@@ -40,8 +40,8 @@ export interface CardRow {
   external_url: string | null;
   task_issue: string | null;
   task_pull_request: string | null;
-  fix_publication_run_id: number | null;
-  fix_publication_deadline_at: number | null;
+  publication_run_id: number | null;
+  publication_deadline_at: number | null;
   owner_held: 0 | 1;
   size: CardSize | null;
   risk: CardRisk | null;
@@ -287,7 +287,7 @@ export function setCardHold(
       id: cardId,
       hold: change.hold,
       reason,
-      ownerHeld: change.owner_held ?? card.owner_held,
+      ownerHeld: change.owner_held ?? (change.hold === "none" ? 0 : card.owner_held),
     });
     recordEvent(db, {
       at: change.at,
@@ -312,22 +312,22 @@ export function setCardPullRequest(
   });
 }
 
-export interface FixPublicationDeadline {
+export interface PublicationDeadline {
   card_id: number;
   run_id: number;
   deadline_at: number;
 }
 
-export function listFixPublicationDeadlines(db: Db): FixPublicationDeadline[] {
-  return all<FixPublicationDeadline>(db, `SELECT id AS card_id, fix_publication_run_id AS run_id,
-    fix_publication_deadline_at AS deadline_at FROM card
-    WHERE fix_publication_deadline_at IS NOT NULL ORDER BY fix_publication_deadline_at, id`);
+export function listPublicationDeadlines(db: Db): PublicationDeadline[] {
+  return all<PublicationDeadline>(db, `SELECT id AS card_id, publication_run_id AS run_id,
+    publication_deadline_at AS deadline_at FROM card
+    WHERE publication_deadline_at IS NOT NULL ORDER BY publication_deadline_at, id`);
 }
 
-export function setFixPublication(
+export function setPublication(
   db: Db, cardId: number, runId: number | null, deadline: number | null,
 ): void {
-  run(db, `UPDATE card SET fix_publication_run_id = :runId, fix_publication_deadline_at = :deadline
+  run(db, `UPDATE card SET publication_run_id = :runId, publication_deadline_at = :deadline
     WHERE id = :id`, { id: cardId, runId, deadline });
 }
 

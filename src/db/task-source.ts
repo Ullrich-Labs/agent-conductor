@@ -27,6 +27,6 @@ export function updateCardTaskIssue(db: Db, cardId: number, issue: StoredTaskIss
   run(db, "UPDATE card SET task_issue = :issue WHERE id = :id", { id: cardId, issue: json(issue) });
 }
 
-export function updateCardTaskPullRequest(db: Db, cardId: number, observation: string): void {
+export function updateCardTaskPullRequest(db: Db, cardId: number, observation: string | null): void {
   run(db, "UPDATE card SET task_pull_request = :observation WHERE id = :id", { id: cardId, observation });
 }

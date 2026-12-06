@@ -98,7 +98,7 @@ function countResolved(needs: readonly NeedInfo[], pairs: readonly (readonly [st
  * Error classes of succeeded runs that did not end their step (E14). Unverified fixes still use their
  * fix attempt and round. A stale review verdict uses neither an attempt nor a step boundary.
  */
-export const NOT_COUNTED: readonly string[] = ["stale_commit", "same_head", "stage_moved", "fix_unverified"];
+export const NOT_COUNTED: readonly string[] = ["stale_commit", "same_head", "stage_moved", "fix_unverified", "work_unverified"];
 
 /** The id of the card's latest succeeded run that moved it, or 0: the current step began after it. */
 export function stepStart(runs: readonly RunInfo[]): Id {
@@ -139,12 +139,22 @@ export function allowedFixRounds(view: View, policy: Policy): number {
   return policy.max_fix_rounds + countResolved(view.needs, [["fix_rounds_used", "one_more"], ["fix_not_published", "rerun_fix"]]);
 }
 
-/** The entry a want of `kind` needs before another try: rounds or tries used up. */
-export function exhaustion(view: View, kind: AgentKind, policy: Policy): "fix_rounds_used" | "attempts_used" | null {
+/** Two automatic replacements per review step after a valid review target goes stale. */
+function reviewChurnLimit(view: View): boolean {
+  const start = view.needs.reduce((last, n) =>
+    n.kind === "review_head_churn" && n.resolution === "retry_review" ? Math.max(last, n.run_id ?? 0) : last,
+  stepStart(view.runs));
+  return view.runs.filter((r) => r.id > start && r.kind === "review" && r.error_class === "stale_commit" &&
+    (r.state === "cancelled" || (r.base_sha !== null && r.head_sha === r.base_sha))).length > 2;
+}
+
+/** The entry a want of `kind` needs before another try. */
+export function exhaustion(view: View, kind: AgentKind, policy: Policy): "fix_rounds_used" | "attempts_used" | "review_head_churn" | null {
   if (kind === "fix" && view.runs.filter((r) => r.kind === "fix").length >= allowedFixRounds(view, policy)) {
     return "fix_rounds_used";
   }
   if (triesInRound(view.runs, kind) >= allowedTries(view, kind, policy)) return "attempts_used";
+  if (kind === "review" && reviewChurnLimit(view)) return "review_head_churn";
   return null;
 }
 
@@ -174,10 +184,22 @@ export function isObservedHead(card: CardInfo, head: string | null, state: "open
     card.task_pull_request === JSON.stringify([card.pr_number, state, head]);
 }
 
+/** The last open PR observation the owner can explicitly adopt for a publication wait. */
+export function publicationReviewHead(view: View): { number: number; head: string } | null {
+  const card = view.card;
+  if (card?.publication_run_id == null || card.task_pull_request == null) return null;
+  let raw: unknown;
+  try { raw = JSON.parse(card.task_pull_request); } catch { return null; }
+  if (!Array.isArray(raw) || raw[1] !== "open" || !Number.isSafeInteger(raw[0]) || raw[0] <= 0 ||
+      typeof raw[2] !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(raw[2])) return null;
+  if (card.stage === "fix") return card.pr_number === raw[0] && card.head_sha === raw[2] ? { number: raw[0], head: raw[2] } : null;
+  const result = view.runs.find((r) => r.id === card.publication_run_id)?.result as { pr_number?: number } | null;
+  return card.stage === "working" && result?.pr_number === raw[0] ? { number: raw[0], head: raw[2] } : null;
+}
+
 /** An explicit hold can be released when there is no entry to decide. */
 export function canReleaseHold(card: CardInfo, hasOpenNeed: boolean): boolean {
-  return !isFinalStage(card.stage) && !hasOpenNeed &&
-    (card.hold === "owner" || (card.hold === "blocked" && (card.owner_held === 1 || card.hold_reason === "held by the owner")));
+  return !isFinalStage(card.stage) && !hasOpenNeed && card.owner_held === 1;
 }
 
 export function wantOf(view: View, policy: Policy): Want {
@@ -207,7 +229,10 @@ export function wantOf(view: View, policy: Policy): Want {
     if (open.state === "running") return blockedWant(base, "agent_working", "agent");
     return blockedWant(base, "run_starting", "agent");
   }
-  if (need === "fix" && card.fix_publication_run_id != null) return blockedWant(base, "fix_publication", "merge");
+  if (card.publication_run_id != null && (need === "work" || need === "fix")) {
+    if (card.publication_deadline_at == null) return blockedWant(base, "pr_unobserved", "merge");
+    return blockedWant(base, need === "work" ? "work_publication" : "fix_publication", "merge");
+  }
   if (need === "review" && !isObservedHead(card, card.head_sha)) return blockedWant(base, "pr_unobserved", "merge");
   if (need === "owner") return blockedWant(base, "owner_decision", "owner");
   if (need === "nothing") return blockedWant(base, "none", "nothing");

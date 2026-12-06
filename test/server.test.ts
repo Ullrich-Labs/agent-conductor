@@ -700,7 +700,8 @@ test("the configured server starts the engine and consumes scoped reports throug
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.equal(getRun(db, run.id)?.report_applied_at, FIXED_CLOCK);
       assert.equal(getRun(db, run.id)?.state, "succeeded");
-      assert.equal(getCard(db, card)?.pr_number, 4);
+      assert.equal(getCard(db, card)?.pr_number, null);
+      assert.equal(getCard(db, card)?.publication_run_id, run.id);
     });
   }
 });

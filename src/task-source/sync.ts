@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  CARD_RISKS, CARD_SIZES, findCardByPullRequest, findCardBySource, getProject, insertCard,
+  CARD_RISKS, CARD_SIZES, findCardByPullRequest, findCardBySource, getCard, getProject, getRun, insertCard,
   listDependencies, listProjectCards, recordEvent, transaction, updateCardDetails, type CardRow, type Db,
 } from "../db/index.ts";
 import { updateCardTaskIssue, updateCardTaskPullRequest, updateProjectTaskCursor, type StoredTaskIssue } from "../db/task-source.ts";
@@ -18,7 +18,8 @@ export type TaskFact =
   | { kind: "TaskIssueAccessChanged"; cardId: number; status: "needs_owner"; reason: AccessFailure;
       observations: number; firstSeenAt: number }
   | { kind: "TaskIssueAccessChanged"; cardId: number; status: "restored" | "removed" }
-  | ({ kind: "PullRequestObserved"; cardId: number } & TaskPullRequest);
+  | ({ kind: "PullRequestObserved"; cardId: number; containsSha?: string } & TaskPullRequest)
+  | { kind: "ReportedPullRequestMissing"; cardId: number; runId: number };
 
 export interface RecordedTaskFact {
   eventId: number;
@@ -54,6 +55,13 @@ export async function syncProjectTasks(
   if (!project.enabled) return [];
 
   const cards = listProjectCards(db, projectId);
+  const pending = cards.flatMap((card) => {
+    if (card.stage !== "working" || card.publication_run_id === null) return [];
+    const run = getRun(db, card.publication_run_id);
+    const result = JSON.parse(run?.result ?? "null") as { pr_number?: number; head_sha?: string } | null;
+    return Number.isSafeInteger(result?.pr_number) && result!.pr_number! > 0 && typeof result?.head_sha === "string"
+      ? [{ cardId: card.id, runId: card.publication_run_id, number: result!.pr_number!, commit: result.head_sha }] : [];
+  });
   const cursor = full || project.task_cursor === null ? null : JSON.parse(project.task_cursor) as TaskCursor;
   const batch = await source.readChanges(project.repo, cursor, {
     issues: cards.flatMap((card) => {
@@ -63,6 +71,7 @@ export async function syncProjectTasks(
         (observation?.removed === undefined && observation?.state !== "closed") ? [number] : [];
     }),
     pullRequests: cards.flatMap((card) => card.pr_number === null || card.stage === "done" ? [] : [card.pr_number]),
+    reportedPullRequests: pending.map(({ number, commit }) => ({ number, commit })),
     headCommits: cards.flatMap((card) => awaitsPullRequest(card) ? [card.head_sha!] : []),
   });
 
@@ -101,6 +110,23 @@ export async function syncProjectTasks(
       if (card === undefined || card.stage === "done") continue;
       observePull(card, pull);
     }
+    for (const target of pending) {
+      const card = getCard(db, target.cardId);
+      if (card?.publication_run_id !== target.runId || card.stage !== "working") continue;
+      const observed = batch.reportedPullRequests?.find(({ number, commit }) => number === target.number && commit === target.commit);
+      if (observed === undefined) continue;
+      if (observed.pull === null) {
+        if (card.task_pull_request !== null) report({ kind: "ReportedPullRequestMissing", cardId: card.id, runId: target.runId });
+        continue;
+      }
+      const { pull } = observed;
+      if (pull.number !== target.number) continue;
+      const observation = JSON.stringify([pull.number, pull.state, pull.headSha]);
+      if (card.task_pull_request !== observation || observed.containsCommit || pull.headSha === target.commit) {
+        report({ kind: "PullRequestObserved", cardId: card.id, ...pull,
+          ...(observed.containsCommit ? { containsSha: target.commit } : {}) });
+      }
+    }
     // A replacement pull request attaches to the card whose head it contains; the engine stores its number.
     for (const { commit, ...pull } of batch.replacements ?? []) {
       for (const card of listProjectCards(db, projectId)) {
@@ -117,7 +143,7 @@ export async function syncProjectTasks(
 
 /** A card with a head commit but no pull request, past `up_next` and not ended: its pull request was replaced. */
 function awaitsPullRequest(card: CardRow): boolean {
-  return card.pr_number === null && card.head_sha !== null && !["up_next", "done", "dropped"].includes(card.stage);
+  return (card.stage !== "working" || card.publication_run_id === null) && card.pr_number === null && card.head_sha !== null && !["up_next", "done", "dropped"].includes(card.stage);
 }
 
 function storedIssue(card: CardRow): StoredTaskIssue | null {

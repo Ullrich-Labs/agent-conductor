@@ -43,7 +43,7 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   history for its kind. Review rows classified as `stale_commit` or `stage_moved` preserve history and consume
   no review allowance. Same-head and unverified fixes consume an attempt and a fix round until a verified fix
   ends the step.
-- **Fix publication** stores the successful fix's run id and deadline on the card. The loop uses its regular
+- **Publication waits** store the succeeded work or fix run id and deadline on the card. The loop uses its regular
   deadline timer and retry path. Fresh task-source observations and the persisted last observation let either
   event order confirm the publication. The run row keeps the reported commit.
 - **Owner grants** count for the kind and step of the named run. The publication entry's rerun option also

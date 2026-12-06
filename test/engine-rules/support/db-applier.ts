@@ -283,14 +283,14 @@ export function commitChangesToDb(
         }
         case "observe_pull_request":
           sqlRun(ctx.db, "UPDATE card SET task_pull_request = :observation WHERE id = :id", {
-            id: ctx.cardIds.get(change.cardId)!, observation: JSON.stringify(change.observedPr),
+            id: ctx.cardIds.get(change.cardId)!, observation: change.observedPr === null ? null : JSON.stringify(change.observedPr),
           });
           break;
-        case "set_fix_publication":
-          sqlRun(ctx.db, "UPDATE card SET fix_publication_run_id = :run, fix_publication_deadline_at = :deadline WHERE id = :id", {
+        case "set_publication":
+          sqlRun(ctx.db, "UPDATE card SET publication_run_id = :run, publication_deadline_at = :deadline WHERE id = :id", {
             id: ctx.cardIds.get(change.cardId)!,
-            run: change.fixPublication == null ? null : ctx.runIds.get(change.fixPublication.runId)!,
-            deadline: change.fixPublication?.deadlineAt ?? null,
+            run: change.publication == null ? null : ctx.runIds.get(change.publication.runId)!,
+            deadline: change.publication?.deadlineAt ?? null,
           });
           break;
         case "set_card_dependencies": {
@@ -336,6 +336,7 @@ export function commitChangesToDb(
             {
               ...subject,
               kind: change.entryKind,
+              run_id: change.runId == null ? null : ctx.runIds.get(change.runId),
               reason: change.reason,
               recommended_action: change.recommendedAction,
               options: change.options,

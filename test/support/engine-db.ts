@@ -124,8 +124,8 @@ export class DbMirror implements Mirror {
           case "card_pr_observed":
             updateCardTaskPullRequest(conn, c.card_id, c.observation);
             break;
-          case "fix_publication":
-            db.setFixPublication(conn, c.card_id, c.run_id, c.deadline_at);
+          case "card_publication":
+            db.setPublication(conn, c.card_id, c.run_id, c.deadline_at);
             break;
           case "dependency_add":
             db.addDependency(conn, c.card_id, c.depends_on_card_id, c.at);
@@ -245,8 +245,8 @@ export function cardViewFromDb(conn: db.Db, cardId: Id): View {
     pr_number: row.pr_number,
     head_sha: row.head_sha,
     task_pull_request: row.task_pull_request,
-    fix_publication_run_id: row.fix_publication_run_id,
-    fix_publication_deadline_at: row.fix_publication_deadline_at,
+    publication_run_id: row.publication_run_id,
+    publication_deadline_at: row.publication_deadline_at,
     owner_held: row.owner_held,
     order_key,
     waiting_on: db.getOpenStageInterval(conn, cardId)?.waiting_on ?? null,

@@ -18,8 +18,8 @@ const ROLE: Record<string, string> = { work: "worker", fix: "worker", review: "r
 const SLOT_KINDS = new Set(["work", "review", "fix", "gate"]);
 const AGENT_KINDS: AgentKind[] = ["work", "review", "fix"];
 /** Error classes of a succeeded run whose report did not move the card: a try of the step, not its end. */
-const NOT_COUNTED = new Set(["stale_commit", "same_head", "stage_moved", "fix_unverified"]);
-const GRANTS = new Set(["attempts_used:one_more", "fix_not_published:rerun_fix", "run_failed:retry", "run_overdue:cancel_retry"]);
+const NOT_COUNTED = new Set(["stale_commit", "same_head", "stage_moved", "fix_unverified", "work_unverified"]);
+const GRANTS = new Set(["attempts_used:one_more", "pr_not_observed:rerun_work", "fix_not_published:rerun_fix", "run_failed:retry", "run_overdue:cancel_retry"]);
 
 function fail(rule: string, message: string): never {
   assert.fail(`${rule}: ${message}`);
@@ -243,7 +243,7 @@ export function checkPass(w: World, p: Pass, rand: () => number, full = true): v
   }
 
   // E12: no silent stall.
-  const possible = new Set(["no_free_slot", "fix_server_busy", "reviewer_server_excluded", "fix_publication", "pr_unobserved"]);
+  const possible = new Set(["no_free_slot", "fix_server_busy", "reviewer_server_excluded", "fix_publication", "work_publication", "pr_unobserved"]);
   for (const batch of w.batches.values()) {
     if (batch.state !== "running") continue;
     const cards = new Set([...w.members.values()].filter((m) => m.batch_id === batch.id && (m.state === "queued" || m.state === "active")).map((m) => m.card_id));

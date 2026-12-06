@@ -74,7 +74,7 @@ function fixture(t: TestContext) {
   }
 
   const first = transitionRun(db, 1, "starting", 10, "test");
-  const second = reserveRun(db, { card_id: 2, kind: "review", deadline_at: 100 }, 10);
+  const second = reserveRun(db, { card_id: 2, kind: "review", deadline_at: 100, base_sha: HEAD }, 10);
   transitionRun(db, second.id, "starting", 11, "test");
   const workToken = reports.credential(first.id);
   const reviewToken = reports.credential(second.id);

@@ -153,8 +153,8 @@ export class World {
       pr_number: null,
       head_sha: null,
       task_pull_request: null,
-      fix_publication_run_id: null,
-      fix_publication_deadline_at: null,
+      publication_run_id: null,
+      publication_deadline_at: null,
       owner_held: 0,
       order_key: orderKey,
       waiting_on: "slot",
@@ -307,7 +307,8 @@ export class World {
         return this.emptyView();
       }
       case "RunReported":
-      case "FixPublicationDeadlinePassed":
+      case "PublicationDeadlinePassed":
+      case "ReportedPullRequestMissing":
       case "ReleaseHold":
       case "PullRequestObserved":
       case "TaskChanged":
@@ -487,10 +488,10 @@ export class World {
         case "card_pr_observed":
           this.cards.get(c.card_id)!.task_pull_request = c.observation;
           break;
-        case "fix_publication": {
+        case "card_publication": {
           const card = this.cards.get(c.card_id)!;
-          card.fix_publication_run_id = c.run_id;
-          card.fix_publication_deadline_at = c.deadline_at;
+          card.publication_run_id = c.run_id;
+          card.publication_deadline_at = c.deadline_at;
           break;
         }
         case "dependency_add":

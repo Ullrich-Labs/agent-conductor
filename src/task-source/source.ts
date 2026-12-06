@@ -34,6 +34,14 @@ export interface TaskPullRequestForCommit extends TaskPullRequest {
   commit: string;
 }
 
+export interface ReportedPullRequest {
+  number: number;
+  commit: string;
+}
+export interface ObservedReportedPullRequest extends ReportedPullRequest {
+  pull: TaskPullRequest | null;
+  containsCommit: boolean;
+}
 export interface TaskSourceBatch {
   cursor: TaskCursor;
   issues: readonly TaskIssue[];
@@ -41,11 +49,13 @@ export interface TaskSourceBatch {
   pullRequests: readonly TaskPullRequest[];
   /** For `TaskTargets.headCommits`: the open pull request found for each commit, if any. */
   replacements?: readonly TaskPullRequestForCommit[];
+  reportedPullRequests?: readonly ObservedReportedPullRequest[];
 }
 
 export interface TaskTargets {
   issues: readonly number[];
   pullRequests: readonly number[];
+  reportedPullRequests?: readonly ReportedPullRequest[];
   /** Head commits of cards that have a head but no pull request (after "continue with a new pull request"). */
   headCommits?: readonly string[];
 }

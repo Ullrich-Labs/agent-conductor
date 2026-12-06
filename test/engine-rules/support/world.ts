@@ -534,9 +534,9 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
         world.cards.set(existing.id, { ...existing, observedPr: change.observedPr });
         break;
       }
-      case "set_fix_publication": {
+      case "set_publication": {
         const existing = world.cards.get(change.cardId)!;
-        world.cards.set(existing.id, { ...existing, fixPublication: change.fixPublication });
+        world.cards.set(existing.id, { ...existing, publication: change.publication });
         break;
       }
       case "set_card_dependencies": {
@@ -573,6 +573,7 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
           cardId: change.cardId,
           batchId: change.batchId,
           kind: change.entryKind,
+          runId: change.runId,
           reason: change.reason,
           recommendedAction: change.recommendedAction,
           options: [...change.options],
@@ -962,7 +963,7 @@ export function assertE12NoSilentStall(
       unfinished.some((m) => openNeedsOwnerForCard(world, m.cardId).length > 0);
     const waitingForSource = unfinished.some(({ cardId }) => {
       const card = world.cards.get(cardId)!;
-      return card.fixPublication?.deadlineAt != null ||
+      return card.publication?.deadlineAt != null ||
         (card.stage === "review" && (card.observedPr?.[1] !== "open" ||
           card.observedPr?.[0] !== card.prNumber || card.observedPr?.[2] !== card.headSha));
     });
@@ -1015,9 +1016,14 @@ export function assertE13StageTransition(
       assert.equal(fact.runKind, "work", `E13 (${context}): up_next->working on grant ${fact.runKind}`);
       return;
     case "working->review":
-      assert.equal(fact.kind, "RunReported", `E13 (${context}): working->review on ${fact.kind}`);
-      assert.equal(fact.result.kind, "work");
-      assert.ok(fact.result.prNumber !== null && fact.result.headSha !== null);
+      if (fact.kind === "RunReported") {
+        assert.equal(fact.result.kind, "work");
+        assert.ok(cardBefore.observedPr);
+      } else {
+        assert.ok(fact.kind === "PullRequestObserved" ||
+          (fact.kind === "OwnerDecision" && fact.option === "review_current_head"), `E13 (${context}): working->review on ${fact.kind}`);
+        assert.ok(cardBefore.publication);
+      }
       return;
     case "review->merge":
       assert.ok(!policy.gateEnabled, `E13 (${context}): review->merge while gateEnabled=true`);
@@ -1034,13 +1040,16 @@ export function assertE13StageTransition(
       assert.ok(policy.gateEnabled, `E13 (${context}): gate->merge while gateEnabled=false`);
       return;
     case "fix->review":
-      if (fact.kind === "RunReported") {
+      if (fact.kind === "OwnerDecision") {
+        assert.equal(fact.option, "review_current_head");
+        assert.ok(cardBefore.publication);
+      } else if (fact.kind === "RunReported") {
         assert.equal(fact.result.kind, "fix");
         assert.deepEqual(cardBefore.observedPr, [cardBefore.prNumber, "open", fact.result.headSha]);
       } else {
         assert.equal(fact.kind, "PullRequestObserved", `E13 (${context}): fix->review on ${fact.kind}`);
         assert.ok(fact.state === "open" || fact.state === "closed");
-        assert.ok(cardBefore.fixPublication);
+        assert.ok(cardBefore.publication);
       }
       return;
     // Allowed backward transitions (exactly three!)

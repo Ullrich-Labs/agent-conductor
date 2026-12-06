@@ -121,7 +121,7 @@ export interface NowFacts {
 
 const WAITING_ON: Record<WaitReason, WaitingOn> = {
   owner_decision: "owner", held: "owner",
-  fix_publication: "merge", pr_unobserved: "merge",
+  fix_publication: "merge", work_publication: "merge", pr_unobserved: "merge",
   cancel_pending: "agent", run_unclear: "agent", run_starting: "agent", agent_working: "agent",
   dependency_open: "dependency",
   not_in_batch: "slot", batch_draft: "slot", batch_paused: "slot", batch_limit: "slot",
@@ -135,6 +135,7 @@ export function waitingOnFor(reason: WaitReason): WaitingOn {
 
 function defaultWaitText(card: WCard, run: WRun | null): string {
   switch (card.reason) {
+    case "work_publication": return "Waiting to verify the reported pull request and commit.";
     case "fix_publication": return "Waiting for the pull request to show the reported fix commit.";
     case "pr_unobserved": return "Waiting to confirm the pull request head before review.";
     case "agent_working":
@@ -185,7 +186,9 @@ const NEED_OPTIONS: Record<NeedKind, string[]> = {
   run_overdue: ["wait_longer", "cancel_retry", "cancel_hold"],
   start_unclear: ["look_again", "confirm_missing", "hold"],
   cancel_unclear: ["look_again", "treat_as_gone"],
-  fix_not_published: ["check_publication", "rerun_fix", "hold"],
+  fix_not_published: ["check_publication", "rerun_fix", "hold", "review_current_head"],
+  pr_not_observed: ["check_publication", "rerun_work", "hold", "review_current_head"],
+  review_head_churn: ["retry_review", "hold"],
   run_failed: ["retry", "hold", "drop"],
   attempts_used: ["one_more", "hold", "drop"],
   fix_rounds_used: ["one_more", "hold", "drop"],
@@ -223,6 +226,9 @@ function optionLabel(kind: NeedKind, id: string): string {
     case "retry": return "Retry";
     case "check_publication": return "I published it, check again";
     case "rerun_fix": return "Run the fix again";
+    case "rerun_work": return "Run the work again";
+    case "review_current_head": return "Review the current head";
+    case "retry_review": return "Try review again";
     case "drop": return "Drop the card";
     case "one_more": return kind === "fix_rounds_used" ? "Allow one more fix round" : "Allow one more attempt";
     case "continue_new_pr": return "Continue with a new pull request";

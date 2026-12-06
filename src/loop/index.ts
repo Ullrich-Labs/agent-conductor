@@ -251,7 +251,7 @@ export class EngineLoop {
 
       for (const lane of LANES) this.#startSender(lane, at);
       const open = db.listOpenRuns(this.#db);
-      const publication = db.listFixPublicationDeadlines(this.#db);
+      const publication = db.listPublicationDeadlines(this.#db);
       const openIds = new Set([...open.map((run) => run.id), ...publication.map((wait) => wait.run_id)]);
       for (const id of this.#failedDeadlines.keys()) if (!openIds.has(id)) this.#failedDeadlines.delete(id);
       const deadline = Math.min(
@@ -339,7 +339,7 @@ export class EngineLoop {
     return failed !== undefined && failed.deadline === deadline ? failed.retryAt : deadline ?? Infinity;
   }
 
-  #applyDeadline(fact: Extract<Fact, { type: "DeadlinePassed" | "FixPublicationDeadlinePassed" }>, cardId: number, at: number): void {
+  #applyDeadline(fact: Extract<Fact, { type: "DeadlinePassed" | "PublicationDeadlinePassed" }>, cardId: number, at: number): void {
     const ok = this.#tryItem({ type: "ProcessingFailed", item: "deadline", card_id: cardId }, at,
       () => { this.#apply(fact, at, "timer"); });
     if (ok) this.#failedDeadlines.delete(fact.run_id);
@@ -359,9 +359,9 @@ export class EngineLoop {
     db.transaction(this.#db, () => {
       this.#assertOwner();
       this.#processDeadlines(db.listOpenRuns(this.#db), at);
-      for (const wait of db.listFixPublicationDeadlines(this.#db)) {
+      for (const wait of db.listPublicationDeadlines(this.#db)) {
         if (this.#deadlineRetryAt(wait.run_id, wait.deadline_at) <= at) {
-          this.#applyDeadline({ type: "FixPublicationDeadlinePassed", ...wait }, wait.card_id, at);
+          this.#applyDeadline({ type: "PublicationDeadlinePassed", ...wait }, wait.card_id, at);
         }
       }
       for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at);

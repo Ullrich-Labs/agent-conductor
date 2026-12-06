@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import type {
-  TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullRequest, TaskPullRequestForCommit, TaskSource, TaskSourceBatch, TaskState,
+  ObservedReportedPullRequest, TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullRequest, TaskPullRequestForCommit, TaskSource, TaskSourceBatch, TaskState,
   TaskTargets,
 } from "./source.ts";
 
@@ -184,6 +184,29 @@ export class GitHubTaskSource implements TaskSource {
       }
     }
 
+    // Pending work reports are checked independently of the normal PR cursor. Compare immutable commits
+    // against the exact head read from the PR, so a push during the comparison cannot change the result.
+    const reportedPullRequests: ObservedReportedPullRequest[] = [];
+    const reportedByNumber = new Map<number, TaskPullRequest | null>();
+    for (const { number, commit } of targets.reportedPullRequests ?? []) {
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) continue;
+      let pull = reportedByNumber.get(number);
+      if (pull === undefined) {
+        const response = await this.#request(new URL(`${root}/pulls/${positiveNumber(number)}`, API), { signal });
+        if (response.status === 404 || response.status === 410) {
+          await discardBody(response);
+          pull = null;
+        } else {
+          requireSuccess(response);
+          pull = parsePullRequest(await readJson(response), number);
+        }
+        reportedByNumber.set(number, pull);
+      }
+      const containsCommit = pull !== null && (pull.headSha === commit ||
+        await this.#containsCommit(root, commit, pull.headSha, signal));
+      reportedPullRequests.push({ number, commit, pull, containsCommit });
+    }
+
     // A card that continues with a new pull request has a head but no number: find the open pull request that
     // contains that commit (engine.md section 5, "Continue with a new pull request").
     const replacements: TaskPullRequestForCommit[] = [];
@@ -224,7 +247,20 @@ export class GitHubTaskSource implements TaskSource {
       unavailable,
       pullRequests,
       replacements,
+      reportedPullRequests,
     };
+  }
+
+  async #containsCommit(root: string, commit: string, head: string, signal?: AbortSignal): Promise<boolean> {
+    const response = await this.#request(new URL(`${root}/compare/${commit}...${head}?per_page=1`, API), { signal });
+    if ([403, 404, 410, 422].includes(response.status)) {
+      await discardBody(response);
+      return false;
+    }
+    requireSuccess(response);
+    const comparison = await readJson(response);
+    return isRecord(comparison) && comparison.status === "ahead" &&
+      isRecord(comparison.merge_base_commit) && comparison.merge_base_commit.sha === commit;
   }
 
   async findComment(repo: string, issue: number, marker: string, signal?: AbortSignal): Promise<number | null> {

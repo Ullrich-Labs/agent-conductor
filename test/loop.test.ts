@@ -324,8 +324,8 @@ test("event and deadline wakes run before the safety interval, which recovers a 
   conn.close();
 });
 
-test("E21: a fix closes and waits for the published head, with all three owner choices", async (t) => {
-  for (const option of ["check_publication", "rerun_fix", "hold"] as const) {
+test("E21: a fix closes and waits for the published head, with all four owner choices", async (t) => {
+  for (const option of ["check_publication", "rerun_fix", "hold", "review_current_head"] as const) {
     await t.test(option, async (t) => {
       const clock = new FakeClock();
       const conn = db.openDatabase(":memory:", { now: clock.now });
@@ -340,7 +340,9 @@ test("E21: a fix closes and waits for the published head, with all three owner c
         ...defaultPolicy(id), max_fix_rounds: 1, max_attempts: { work: 1, review: 1, fix: 1 },
         deadlines: { ...defaultPolicy(id).deadlines, unknown: 30 },
       });
-      const { loop, errors, taskSource } = setup(conn, clock, runtime, { policy, safetyIntervalMs: 40 });
+      const initial = setup(conn, clock, runtime, { policy, safetyIntervalMs: 40 });
+      let { loop } = initial;
+      const { errors, taskSource } = initial;
       t.after(async () => { await loop.stop(); conn.close(); });
       startBatch(loop, batchId);
       await drain();
@@ -384,17 +386,21 @@ test("E21: a fix closes and waits for the published head, with all three owner c
       assert.equal(need?.kind, "fix_not_published");
       assert.equal(need.run_id, fix.id);
       assert.ok(need.reason.includes(SHA2));
-      assert.deepEqual(JSON.parse(need.options!), ["check_publication", "rerun_fix", "hold"]);
-      assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option, user_id: null }).reason, "applied");
+      assert.deepEqual(JSON.parse(need.options!), ["check_publication", "rerun_fix", "hold", "review_current_head"]);
+      const decidedBy = option === "review_current_head" ? db.insertUser(conn, "operator", clock.now()) : null;
+      assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option, user_id: decidedBy }).reason, "applied");
       await drain();
 
       if (option === "rerun_fix") {
         assert.equal(running(conn, first).kind, "fix");
         assert.equal(running(conn, first).attempt, 2);
+      } else if (option === "review_current_head") {
+        assert.equal(running(conn, first).base_sha, otherHead);
+        assert.equal(db.listFindings(conn, review.id)[0]?.fixed_by_run_id, null);
       } else {
         assert.equal(db.getOpenRun(conn, first), undefined);
         if (option === "check_publication") {
-          assert.equal(db.getCard(conn, first)?.fix_publication_deadline_at, clock.now() + 30);
+          assert.equal(db.getCard(conn, first)?.publication_deadline_at, clock.now() + 30);
           // The ordinary source poll supplies the matching observation after the owner asks to check again.
           taskSource.readChanges = async () => ({
             ...emptyTasks(), pullRequests: [{ number: 1, state: "open", headSha: SHA2 }],
@@ -403,15 +409,145 @@ test("E21: a fix closes and waits for the published head, with all three owner c
           await drain();
         } else {
           assert.equal(db.getCard(conn, first)?.hold, "blocked");
-          loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA2 });
-          await drain();
-          assert.equal(db.getOpenRun(conn, first), undefined);
           const owner = db.insertUser(conn, "operator", clock.now());
           loop.accept({ type: "ReleaseHold", card_id: first, user_id: owner });
+          await loop.stop();
+          const restarted = setup(conn, clock, runtime, { policy });
+          loop = restarted.loop;
+          loop.start();
           await drain();
+          clock.advance(30);
+          await drain();
+          const reopened = db.listOpenNeedsOwner(conn).find((entry) => entry.kind === "fix_not_published")!;
+          assert.ok(reopened.id > need.id);
+          assert.equal(reopened.run_id, fix.id);
+          loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA2 });
+          await drain();
+          assert.deepEqual(restarted.errors, []);
         }
         assert.equal(running(conn, first).base_sha, SHA2);
         assert.equal(db.listFindings(conn, review.id)[0]?.fixed_by_run_id, fix.id);
+      }
+      assert.deepEqual(errors, []);
+    });
+  }
+});
+
+test("E23: a missing work PR reopens its owner entry after release and loop restart", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const initial = setup(conn, clock, runtime);
+  let active = initial.loop;
+  t.after(async () => { await active.stop(); conn.close(); });
+  startBatch(active, batchId);
+  await drain();
+  const work = running(conn, first);
+  report(active, work, { pr_number: 51, head_sha: SHA1, summary: "Work report" });
+  await drain();
+  assert.equal(db.getCard(conn, first)?.stage, "working");
+  assert.equal(db.getCard(conn, first)?.publication_deadline_at, clock.now() + 30);
+  assert.equal(db.getRun(conn, work.id)?.state, "succeeded");
+  assert.equal(db.getOpenLease(conn, work.id), undefined);
+  assert.equal(db.getCard(conn, first)?.pr_number, null);
+  assert.equal(db.getOpenRun(conn, first), undefined);
+  clock.advance(30);
+  await drain();
+  const need = db.listOpenNeedsOwner(conn).find((entry) => entry.kind === "pr_not_observed")!;
+  assert.ok(need.reason.includes("#51") && need.reason.includes(SHA1));
+  assert.equal(active.accept({ type: "OwnerDecision", need_id: need.id, option: "hold", user_id: null }).reason, "applied");
+  const owner = db.insertUser(conn, "operator", clock.now());
+  assert.equal(active.accept({ type: "ReleaseHold", card_id: first, user_id: owner }).reason, "applied");
+  const deadline = db.getCard(conn, first)?.publication_deadline_at;
+  assert.equal(deadline, clock.now() + 30);
+  await active.stop();
+  const restarted = setup(conn, clock, runtime);
+  active = restarted.loop;
+  active.start();
+  await drain();
+  clock.advance(deadline! - clock.now());
+  await drain();
+  const reopened = db.listOpenNeedsOwner(conn).find((entry) => entry.kind === "pr_not_observed")!;
+  assert.ok(reopened.id > need.id);
+  assert.equal(reopened.run_id, work.id);
+  assert.equal(db.getCard(conn, first)?.publication_deadline_at, null);
+  assert.equal(active.accept({ type: "OwnerDecision", need_id: reopened.id, option: "rerun_work", user_id: null }).reason, "applied");
+  await drain();
+  assert.equal(running(conn, first).kind, "work");
+  assert.deepEqual([...initial.errors, ...restarted.errors], []);
+});
+
+test("E25: a work report needs GitHub proof or explicit owner adoption to attach a PR", async (t) => {
+  for (const containsCommit of [true, false]) {
+    await t.test(containsCommit ? "verified ancestry" : "unverified ancestry", async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:", { now: clock.now });
+      const { batchId, first } = fixture(conn, clock);
+      const runtime = new FakeRuntime();
+      const { loop, errors, taskSource } = setup(conn, clock, runtime, {
+        safetyIntervalMs: 10,
+      });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      startBatch(loop, batchId);
+      await drain();
+      report(loop, running(conn, first), { pr_number: 17, head_sha: SHA1, summary: "Work report" });
+      taskSource.readChanges = async (_repo, _cursor, targets) => {
+        assert.deepEqual(targets.reportedPullRequests, [{ number: 17, commit: SHA1 }]);
+        return { ...emptyTasks(), reportedPullRequests: [{
+          number: 17, commit: SHA1, containsCommit, pull: { number: 17, state: "open", headSha: SHA2 },
+        }] };
+      };
+      clock.advance(10);
+      await drain();
+      if (!containsCommit) {
+        assert.equal(db.getCard(conn, first)?.pr_number, null);
+        assert.equal(db.getOpenRun(conn, first), undefined);
+        clock.advance(20);
+        await drain();
+        const need = db.listOpenNeedsOwner(conn).find((entry) => entry.kind === "pr_not_observed")!;
+        assert.ok(need);
+        assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option: "review_current_head", user_id: db.insertUser(conn, "operator", clock.now()) }).reason, "applied");
+        await drain();
+      }
+      assert.equal(db.getCard(conn, first)?.pr_number, 17);
+      assert.equal(running(conn, first).base_sha, SHA2);
+      assert.deepEqual(errors, []);
+    });
+  }
+});
+
+test("E24: wrong-commit reports spend attempts and authentic stale verdicts reach a separate cap", async (t) => {
+  for (const mismatch of [true, false]) {
+    await t.test(mismatch ? "reported a different commit" : "reported the sent commit", async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:", { now: clock.now });
+      const { batchId, first } = fixture(conn, clock);
+      const runtime = new FakeRuntime();
+      const { loop, errors } = setup(conn, clock, runtime);
+      t.after(async () => { await loop.stop(); conn.close(); });
+      startBatch(loop, batchId);
+      await drain();
+      report(loop, running(conn, first), { pr_number: 1, head_sha: SHA1, summary: "Work report" });
+      loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA1 });
+      await drain();
+      for (let i = 0; i < (mismatch ? 2 : 3); i++) {
+        const review = running(conn, first);
+        const moved = String(i + 2).repeat(40);
+        loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: moved });
+        report(loop, review, { verdict: "approve", reviewed_sha: mismatch ? moved : review.base_sha, findings: [] });
+        await drain();
+        assert.equal(db.getRun(conn, review.id)?.state, mismatch ? "failed" : "succeeded");
+        assert.equal(db.getRun(conn, review.id)?.error_class, mismatch ? "review_commit_mismatch" : "stale_commit");
+        assert.equal(db.getCard(conn, first)?.stage, "review");
+      }
+      assert.equal(db.listOpenNeedsOwner(conn)[0]?.kind, mismatch ? "attempts_used" : "review_head_churn");
+      assert.equal(db.getOpenRun(conn, first), undefined);
+      if (!mismatch) {
+        const need = db.listOpenNeedsOwner(conn)[0]!;
+        assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option: "retry_review", user_id: null }).reason, "applied");
+        await drain();
+        assert.equal(running(conn, first).base_sha, "4".repeat(40));
       }
       assert.deepEqual(errors, []);
     });
@@ -885,7 +1021,7 @@ test("start reconciliation applies a persisted report even if an observation alr
   assert.equal(db.getOpenLease(conn, work.id), undefined);
   assert.equal(db.getOutboxByKey(conn, `launch:${work.launch_key}`)?.state, "sent");
   assert.equal(db.getOpenRun(conn, first), undefined);
-  assert.equal(db.getCard(conn, first)?.stage, "review");
+  assert.equal(db.getCard(conn, first)?.stage, "working");
   await loop.stop();
   conn.close();
 });
@@ -911,7 +1047,7 @@ test("the inbox applies reports from unknown runs even when runtime lookup is un
   assert.equal(db.getRun(conn, work.id)?.state, "succeeded");
   assert.equal(db.getOpenLease(conn, work.id), undefined);
   assert.equal(db.getOpenRun(conn, first), undefined);
-  assert.equal(db.getCard(conn, first)?.stage, "review");
+  assert.equal(db.getCard(conn, first)?.stage, "working");
   await loop.stop();
   conn.close();
 });
@@ -1804,7 +1940,8 @@ test("a valid stored report applies without rewriting its original JSON field or
   assert.equal(applied.state, "succeeded");
   assert.equal(applied.result, JSON.stringify(payload));
   assert.equal(applied.report_applied_at, clock.now());
-  assert.equal(db.getCard(conn, first)?.pr_number, 4);
+  assert.equal(db.getCard(conn, first)?.pr_number, null);
+  assert.equal(db.getCard(conn, first)?.publication_run_id, run.id);
   assert.deepEqual(errors, []);
 });
 

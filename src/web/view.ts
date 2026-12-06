@@ -49,7 +49,7 @@ export const actionKey = {
 const KIND_LABEL: Record<NeedKind, string> = {
   ready_to_merge: "Ready to merge", run_overdue: "Past its deadline", start_unclear: "Start unclear",
   cancel_unclear: "Cancel unclear", run_failed: "Run failed", attempts_used: "Attempts used up",
-  fix_not_published: "Fix not published",
+  fix_not_published: "Fix not published", pr_not_observed: "Pull request not verified", review_head_churn: "Pull request head keeps changing",
   fix_rounds_used: "Fix rounds used up", pr_closed: "Pull request closed", blocked: "Blocked",
   cannot_place: "Cannot place", batch_stuck: "Batch stuck",
   awaiting_pr: "Waiting for a pull request", task_closed: "Issue closed",
@@ -360,7 +360,7 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
 
   const facts: [string, string][] = [
     ["Stage", STAGE_LABEL[c.stage] + (c.outcome ? ` · ${c.outcome}` : "")],
-    ["Waiting on", `${c.waiting.reason === "fix_publication" || c.waiting.reason === "pr_unobserved" ? "the pull request" : ON_LABEL[c.waiting.on]} since ${clock(c.waiting.since, tz)}`],
+    ["Waiting on", `${c.waiting.reason === "fix_publication" || c.waiting.reason === "work_publication" || c.waiting.reason === "pr_unobserved" ? "the pull request" : ON_LABEL[c.waiting.on]} since ${clock(c.waiting.since, tz)}`],
   ];
   if (c.hold !== "none") facts.push(["Hold", c.hold === "owner" ? "waits for your decision" : `held${c.holdReason ? `: ${c.holdReason}` : ""}`]);
   if (c.rounds.review + c.rounds.fix > 0) facts.push(["Rounds", `Review ${c.rounds.review} · Fix ${c.rounds.fix} of ${c.rounds.maxFix}`]);

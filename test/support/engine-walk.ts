@@ -26,7 +26,7 @@ import { checkDelivery, checkPass, checkState } from "./engine-rules.ts";
 import { isOpenState, random, sha, World } from "./engine-world.ts";
 
 const HEADS = [sha(0xa), sha(0xb)];
-const GRANTING = new Set(["attempts_used:one_more", "run_failed:retry", "run_overdue:cancel_retry", "fix_rounds_used:one_more"]);
+const GRANTING = new Set(["attempts_used:one_more", "pr_not_observed:rerun_work", "review_head_churn:retry_review", "run_failed:retry", "run_overdue:cancel_retry", "fix_rounds_used:one_more"]);
 const LINK = new Set(["merge_on_github", "change_settings"]);
 const MAX_STATES = 50_000;
 
@@ -112,7 +112,7 @@ function key(w: World, dependency: boolean): string {
     const held = needs.some((n) => n.resolved_at !== null && (n.resolution === "hold" || n.resolution === "cancel_hold")) ? 1 : 0;
     const grants = needs.filter((n) => n.resolved_at !== null && GRANTING.has(`${n.kind}:${n.resolution}`) && n.kind !== "fix_rounds_used").length;
     const fixGrants = needs.filter((n) => n.resolved_at !== null && n.kind === "fix_rounds_used" && n.resolution === "one_more").length;
-    const head = `${c.pr_number === null ? 0 : 1}${c.head_sha === null ? 0 : 1}${c.task_pull_request === JSON.stringify([c.pr_number, "open", c.head_sha]) ? 1 : 0}${c.fix_publication_run_id == null ? 0 : c.fix_publication_deadline_at == null ? 1 : 2}`;
+    const head = `${c.pr_number === null ? 0 : 1}${c.head_sha === null ? 0 : 1}${c.task_pull_request === JSON.stringify([c.pr_number, "open", c.head_sha]) ? 1 : 0}${c.publication_run_id == null ? 0 : c.publication_deadline_at == null ? 1 : 2}`;
     const kind = c.stage === "review" ? "review" : c.stage === "fix" ? "fix" : c.stage === "merge" ? "" : "work";
     // Tries and owner grants of the current step, as the engine counts them (E14).
     const view = { runs, needs } as unknown as View;
@@ -208,8 +208,8 @@ function moves(w: World, opts: WalkOptions): Move[] {
     if (c.stage === "review" && c.pr_number !== null && c.task_pull_request !== JSON.stringify([c.pr_number, "open", head])) {
       out.push({ fact: { type: "PullRequestObserved", card_id: c.id, number: prNumber, state: "open", head_sha: head } });
     }
-    if (c.fix_publication_run_id != null && c.fix_publication_deadline_at != null) {
-      const pending = w.runs.get(c.fix_publication_run_id)!;
+    if (c.publication_run_id != null && c.publication_deadline_at != null) {
+      const pending = w.runs.get(c.publication_run_id)!;
       out.push({ fact: { type: "PullRequestObserved", card_id: c.id, number: prNumber, state: "open", head_sha: pending.head_sha! } });
     }
     if (c.stage === "merge" && c.pr_number !== null) {

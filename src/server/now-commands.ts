@@ -1,5 +1,6 @@
-import { getNeedsOwner, recordEvent, recordOwnerAction, type Db } from "../db/index.ts";
+import { findCardByPullRequest, getNeedsOwner, recordEvent, recordOwnerAction, type Db } from "../db/index.ts";
 import { apply, LINK_OPTIONS, type BatchCommand, type OwnerDecision, type ReleaseHold } from "../engine/index.ts";
+import { publicationReviewHead } from "../engine/want.ts";
 import { readBoardRows } from "./board-rows.ts";
 import { isId, refuse } from "./command-error.ts";
 import { notifyDependents } from "../loop/facts.ts";
@@ -48,6 +49,10 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold, 
   const rows = readBoardRows(db);
   const view = rows.view(cardId, batchId);
   const policy = projectPolicy(db, rows.policy, view.card?.project_id ?? view.batch?.project_id);
+  if (fact.type === "OwnerDecision" && fact.option === "review_current_head" && view.card !== null) {
+    const pr = publicationReviewHead(view);
+    if (pr !== null) view.pr_owner_card_id = findCardByPullRequest(db, view.card.project_id, pr.number)?.id ?? null;
+  }
   const result = apply(view, fact, at, policy);
   if (result.reason !== "applied") {
     if (result.reason === "empty_batch") refuse(409, "Add cards to the batch first.");

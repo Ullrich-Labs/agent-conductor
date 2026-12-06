@@ -68,13 +68,13 @@ export function assign(
   const grantedBatches = new Set<Id>();
   const impossibleBatches = new Set<Id>();
   const readyBatches = new Set<Id>();
-  const waitingForSource = new Set<Id>();
+  const publicationWaits = new Map<Id, number>();
 
   for (const w of ordered) {
     const cardId = w.card_id!;
     if (w.blocked !== null || !isRunKind(w.need) || w.run === null || w.batch_id === null) {
-      if (w.batch_id !== null && (w.blocked === "fix_publication" || w.blocked === "pr_unobserved")) {
-        waitingForSource.add(w.batch_id);
+      if (w.batch_id !== null && (w.blocked === "fix_publication" || w.blocked === "work_publication")) {
+        publicationWaits.set(w.batch_id, (publicationWaits.get(w.batch_id) ?? 0) + 1);
       }
       waits.push({ card_id: cardId, reason: w.blocked ?? "none", on: w.blocked === null ? "nothing" : w.on });
       continue;
@@ -148,12 +148,12 @@ export function assign(
   const stuck: BatchStuck[] = [];
   for (const batch of batchMap.values()) {
     if (batch.state !== "running" || batch.unfinished === 0 || batch.open_runs > 0 || batch.open_needs > 0) continue;
-    if (grantedBatches.has(batch.id) || impossibleBatches.has(batch.id) || readyBatches.has(batch.id) || waitingForSource.has(batch.id)) continue;
+    if (grantedBatches.has(batch.id) || impossibleBatches.has(batch.id) || readyBatches.has(batch.id) || publicationWaits.get(batch.id) === batch.unfinished) continue;
     stuck.push({
       type: "BatchStuck",
       batch_id: batch.id,
       cards: ordered
-        .filter((w) => w.batch_id === batch.id)
+        .filter((w) => w.batch_id === batch.id && w.blocked !== "fix_publication" && w.blocked !== "work_publication")
         .map((w) => ({ card_id: w.card_id!, reason: reasons.get(w.card_id!) ?? "none" }))
         .sort((a, b) => a.card_id - b.card_id),
     });

@@ -60,6 +60,7 @@ One line each, with the reason.
 17. Task 13 moves scenario types into tests because only fixtures use them. The snapshot, stream and command formats stay the same.
 18. A signed-out browser can return to its screen through `/sign-in`. Empty states tell non-admins who can finish setup.
 19. Card actions add `release_hold` via `POST /api/cards/{id}/command` so an operator can resume a held card without spending or granting another attempt.
+20. Publication entries offer Review the current head once an open PR is observed, so the owner can explicitly adopt a revised head.
 
 ## Server configuration
 

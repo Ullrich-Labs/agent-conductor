@@ -159,10 +159,11 @@ test("E13: happy forward path and all three allowed backward moves (review->fix,
     2_000,
     DEFAULT_POLICY,
   );
-  assert.equal(world.cards.get(1)!.stage, "review");
+  assert.equal(world.cards.get(1)!.stage, "working");
 
   applyFactToWorld(world, { kind: "card", id: 1 },
     { kind: "PullRequestObserved", cardId: 1, prNumber: 7, state: "open", headSha: "sha-1" }, 2_000, DEFAULT_POLICY);
+  assert.equal(world.cards.get(1)!.stage, "review");
 
   // review -> fix (verdict changes)
   runSchedulerPass(world, 2_100, DEFAULT_POLICY);
@@ -709,7 +710,7 @@ test("E16: opening any card needs_owner sets hold=owner and resolving the last o
       label: "ready_to_merge",
       view: makeView({
         card: makeCard({ id: 1, stage: "review", prNumber: 7, headSha: "sha-1" }),
-        runs: [makeRun({ id: 1, cardId: 1, kind: "review", attempt: 1, state: "running", slotId: 1 })],
+        runs: [makeRun({ id: 1, cardId: 1, kind: "review", attempt: 1, state: "running", slotId: 1, baseSha: "sha-1" })],
       }),
       fact: {
         kind: "RunReported",
@@ -897,7 +898,7 @@ test("E17: approval for an older commit closes review, releases lease, stays in 
   });
   world.cards.set(1, makeCard({ id: 1, stage: "review", prNumber: 7, headSha: "sha-2" }));
   world.runs.set(1, makeRun({ id: 1, cardId: 1, kind: "work", attempt: 1, hostId: 1, state: "succeeded" }));
-  const revRun = makeRun({ id: 2, cardId: 1, kind: "review", attempt: 1, hostId: 2, state: "running", slotId: 4 });
+  const revRun = makeRun({ id: 2, cardId: 1, kind: "review", attempt: 1, hostId: 2, state: "running", slotId: 4, baseSha: "sha-1" });
   world.runs.set(2, revRun);
   world.leases.push({ slotId: 4, runId: 2, released: false });
   world.nextRunId = 3;
@@ -982,7 +983,7 @@ test("E17: empty, future/unknown, or null-head approvals never advance; exact ma
     [null, "sha-2", false],
     ["sha-2", "sha-2", true],
   ] as const) {
-    const rev = makeRun({ id: 2, cardId: 1, kind: "review", attempt: 1, state: "running", slotId: 1 });
+    const rev = makeRun({ id: 2, cardId: 1, kind: "review", attempt: 1, state: "running", slotId: 1, baseSha: cardSha });
     const view = makeView({
       card: makeCard({ id: 1, stage: "review", prNumber: 7, headSha: cardSha }),
       runs: [rev],
@@ -1007,7 +1008,7 @@ test("E17 (property): seeded random head updates and review approvals never adva
     const shas = ["sha-a", "sha-b", "sha-c", "sha-d"];
     const cardSha = rng.pick(shas);
     const reviewedSha = rng.pick(shas);
-    const rev = makeRun({ id: 2, cardId: 1, kind: "review", attempt: 1, state: "running", slotId: 1 });
+    const rev = makeRun({ id: 2, cardId: 1, kind: "review", attempt: 1, state: "running", slotId: 1, baseSha: cardSha });
     const view = makeView({
       card: makeCard({ id: 1, stage: "review", prNumber: 7, headSha: cardSha }),
       runs: [rev],

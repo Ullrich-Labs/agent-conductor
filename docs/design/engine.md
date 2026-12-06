@@ -72,8 +72,9 @@ an outbox row, change a batch or a batch membership. The loop writes the log row
 | `RunObserved` | Runtime adapter: pushed, or from the slow cross-check | Run, status (`active`, `idle`, `errored`, `gone`) |
 | `CancelConfirmed` | Runtime adapter | Run |
 | `DeadlinePassed` | `due` | Run, the deadline it was computed for |
-| `FixPublicationDeadlinePassed` | Loop timer | Card, closed fix run, the publication deadline it was computed for |
-| `PullRequestObserved` | Task source (task 8) | Card, number, state (`open`, `merged`, `closed`), head commit |
+| `PublicationDeadlinePassed` | Loop timer | Card, closed work or fix run, and the stored publication deadline |
+| `PullRequestObserved` | Task source (task 8) | Card, number, state (`open`, `merged`, `closed`), head commit, and verified ancestry for a pending work report |
+| `ReportedPullRequestMissing` | Task source (task 8) | Card and pending work run whose reported PR is no longer accessible |
 | `TaskChanged` | Task source (task 8) | Card, closed, new dependencies |
 | `TaskIssueAccessChanged` | Task source (task 8) | Card, status (`needs_owner`, `restored`, `removed`). `needs_owner` opens a task access entry and carries the reason, observation count and first-seen time. `restored` and `removed` resolve that entry. |
 | `OwnerDecision` | UI | "Needs you" entry, the chosen option |
@@ -152,7 +153,7 @@ back only on the two negative facts named in the table.
 | Stage | The card wants | Moves on |
 |---|---|---|
 | `up_next` | A `work` run, once it is in a running batch, has no hold, and every card it depends on is `done` | First `work` run reserved → `working` |
-| `working` | A `work` run, if none is open (a retry) | `work` succeeded with a pull request and a head commit → `review` |
+| `working` | A `work` run, or verification of its successful report | Verified work PR and commit → `review` (E23, E25) |
 | `review` | A `review` run at the current head of an open pull request observed by the task source, if none is open | `approve` for the current head → next stage by policy. `changes` → `fix`. |
 | `fix` | A `fix` run with the open findings, or a task-source observation after a successful report | A fix reported a new commit and the task source observed the pull request at that head → `review` (E21) |
 | `gate` | Slice 2: a gate run. Slice 1 skips this stage. | |
@@ -163,20 +164,26 @@ back only on the two negative facts named in the table.
   merge" entry. Slice 2 switches both to `core` without changing this table.
 - **Fix rounds** are counted as `fix` run rows of the card, never by time. When a `changes` verdict arrives and
   `max_fix_rounds` is used up, the card gets a "needs you" entry instead of another round.
-- **Tries** (`max_attempts`) are counted per step from the last success that moved the card. Review verdicts
-  for a different head (`stale_commit`) or for a stage the card already left (`stage_moved`) do not spend an
-  attempt or end the step. A review that fails for its own reason still uses an attempt. If a reserved review
-  becomes stale before it is sent, it is cancelled without using an attempt. Fix reports with `same_head` or
-  `fix_unverified` use a fix attempt and do not end the step. Every step allows at least one try. An owner's
-  grant of another try counts for the kind and step of the run named by the entry.
-- **Fix publication (E21).** A fix report closes the run and releases its slot. For a new commit, the card stays
-  in `fix` until the task source observes its pull request at exactly the reported commit. The observation
-  can arrive before or after the report. The wait uses the existing `unknown` deadline duration (10 minutes by
-  default). A different head does not settle the wait. At the deadline `fix_not_published` names the commit.
-  “I published it, check again” restarts the wait for the same commit. “Run the fix again” abandons that wait
-  and authorizes one more fix attempt and round. “Hold” suspends the deadline and retains the pending commit.
-  A matching observation resolves the entry, marks the reported findings fixed, and moves to `review`. Any
-  explicit owner hold remains in effect. A closed pull request still blocks scheduling.
+- **Tries (E14, E24).** The core records the sent commit as the review run's base. A verdict naming a different
+  commit is a failed attempt. Repeated mismatches reach the usual attempt limit, and the entry explains the
+  discrepancy. A verdict for the sent commit becomes stale when the PR head moves. Genuine stale verdicts and
+  superseded review reservations do not spend normal attempts. After two automatic replacements in one review
+  step, the third stale run opens `review_head_churn`. The owner can reset that separate limit or hold.
+- **Work publication (E23, E25).** A work report closes its run and releases the slot. The card stays in
+  `working` until the task source verifies the reported PR number and commit. The observed PR head can be the
+  reported commit or a descendant. Until verification, the PR is a candidate. The app does not attach or review
+  it automatically. A missing or mismatching PR eventually opens `pr_not_observed` with the reported number
+  and commit.
+- **Fix publication (E21).** A successful fix closes its run and releases the slot. A new commit must be
+  observed at the exact head of the card's pull request before it moves to `review`. The observation may
+  arrive before or after the report. A timeout opens `fix_not_published` with the reported commit.
+- **Publication decisions (E26, E27).** The loop reads the stored deadline from the database at startup and
+  uses its deadline timer after startup. Both waits use the `unknown` duration (10 minutes by default).
+  Check again re-arms the wait. Rerun grants another attempt and, for a fix, another fix round. Hold suspends
+  the timer and preserves the pending run. Releasing that hold re-arms the wait across a restart. When the task
+  source has observed an open PR, the owner can explicitly choose to review its current head. This records
+  the owner's adoption of that observed target. It keeps earlier findings open until review. A missing,
+  closed, or already assigned PR cannot be adopted.
 - **A fix goes back to the worker.** The `fix` run points to the `work` run as its parent. If that agent still
   exists, the fix is a message to it and needs a slot on its server. If the agent is gone or its server is switched
   off, a new agent gets the findings.
@@ -229,7 +236,9 @@ Holds and "needs you":
 | `cancel_unclear` | A cancel was not confirmed in time or exhausted its attempts | Look again; release after you confirm the worker stopped |
 | `report_application_failed` | A stored report exhausted its application attempts | Acknowledge |
 | `run_failed` | A run failed and is not retried by itself: the agent ended with an error, stopped without a report, or the start was refused for a lasting reason | Retry; hold; drop |
-| `fix_not_published` | A successful fix report is still awaiting its exact PR head at the deadline | I published it, check again; run the fix again; hold |
+| `fix_not_published` | A successful fix report is still awaiting its exact PR head at the deadline | I published it, check again. Run the fix again. Hold. Review the current head when an open PR is observed. |
+| `pr_not_observed` | A successful work report is still awaiting independent verification at the deadline | I published it, check again. Run the work again. Hold. Review the current head when an open PR is observed. |
+| `review_head_churn` | The PR head changed through three review starts or runs in the current step | Try review again. Hold. |
 | `attempts_used` | `max_attempts` reached | One more attempt; hold; drop |
 | `fix_rounds_used` | `max_fix_rounds` reached | One more round; hold; drop |
 | `pr_closed` | Pull request closed without a merge | Drop; continue with a new pull request |
@@ -283,7 +292,7 @@ Results:
   confirmed or ended). The membership then finishes, and the batch becomes `done` in the same list of changes as
   the last membership (E15). A `running` batch also becomes `done` when its last card is removed.
 - **Stuck.** `assign` reports a `running` batch as stuck when it has an unfinished card, no open run, no grant in
-  this pass and no open "needs you" entry on itself or on any of its cards. A card waiting for a pull request observation or the fix publication deadline can still progress. Otherwise it gets one `batch_stuck` entry
+  this pass and no open "needs you" entry on itself or on any of its cards. A live publication wait only exempts its own card. If every unfinished card has such a deadline, the batch can still progress. Otherwise it gets one `batch_stuck` entry
   that lists why each card waits. A batch whose ready card waits only because a run of another running batch
   holds the slot it needs is **not** stuck and gets no `cannot_place`: it waits on a busy slot, and the other run
   has a deadline (E12).
@@ -323,17 +332,22 @@ every step of a random sequence of facts and passes.
 | E9 | Applying a fact twice equals applying it once. A fact about a closed run changes nothing. |
 | E10 | `merged` and "task closed" end in `done` in either order. `StartConfirmed` after `StartUnclear` ends in `running` with no second run. |
 | E11 | No sequence of `DeadlinePassed` facts closes an `unknown` run or leads to a second run for its card. |
-| E12 | No silent stall: a `running` batch always has an open run with a deadline, a possible grant, an open "needs you" entry, or a pending task-source PR observation, or it becomes `done` in this step. A want waiting for a slot held by another batch's run is a possible grant. |
+| E12 | No silent stall: a `running` batch always has an open run with a deadline, a possible grant, an open "needs you" entry, or an active publication deadline, or it becomes `done` in this step. A want waiting for a slot held by another batch's run is a possible grant. |
 | E13 | A card moves forward only as section 5 lists. It moves back only from `review` to `fix` (verdict `changes`), from `merge` to `review` (head commit changed) and from `merge` to `fix` (the owner sends it back). `done` and `dropped` never change. |
 | E14 | Without an owner decision a card never has more than `max_fix_rounds` fix runs or more than `max_attempts` attempts of one kind in one step (section 5). Clock values, also ones that jump back, change no count and no order. |
 | E15 | A batch is `done` only when every card in it is finished or removed, and never while one of its runs is open. |
-| E16 | The hold `owner` is set exactly while the card has an open "needs you" entry. |
-| E17 | A review is reserved and sent only at the observed open PR head. A verdict at another head never moves the card forward or consumes a review attempt. |
+| E16 | Open card entries set hold `owner`. The explicit owner-hold flag persists independently and shows as `blocked` when no entry is open. |
+| E17 | A review is reserved and sent only at the observed open PR head. A verdict advances the card only when its commit equals both the sent review commit and the currently observed open PR head. A report of the wrong commit spends an attempt (E24). |
 | E18 | `due` with an earlier `now` returns nothing that a later `now` would not. Apart from stamped times and deadlines, the output of `apply` does not depend on `now`. |
 | E19 | Every combination of stage, hold, run state and fact type returns a result without an error. |
 | E20 | Every list of changes is accepted by the database of task 3, with its log rows (rules 7, 19 and 20 there). |
 | E21 | A new fix commit is verified by the task source before `fix` moves to `review`. The successful run closes immediately, the card waits with a deadline, and a timeout offers the owner publication recovery. |
 | E22 | Releasing an explicit hold with no open card entry grants no extra allowance. After hand publication on a held review card, release schedules exactly one review of the newly observed head. |
+| E23 | A work publication wait survives a restart and opens `pr_not_observed` at the deadline. An active wait cannot hide a stalled sibling. |
+| E24 | A review of the wrong commit spends an attempt. A genuine stale review uses a separate capped relaunch allowance. |
+| E25 | An automatic work transition requires task-source evidence that the reported PR contains the reported commit. A mismatching or absent PR stays unattached. |
+| E26 | The independent rule contract preserves the run of a publication entry. Owner recovery can recheck, rerun, hold, or adopt an observed open head. |
+| E27 | SQLite enforces same-card, succeeded, stage-matched publication runs and consistent owner holds. Release before publication restores the deadline across a restart. |
 
 The walk: two cards, two servers with one worker and one reviewer slot each, a batch limit of 1 and of 2. Visit
 every state reachable by the facts of section 3, with deadlines classified as current, expired or superseded (so

@@ -283,3 +283,27 @@ for (const { name, setup, sql, error } of CASES) {
     refuses(db, sql, error);
   });
 }
+
+test("E27: publication and explicit owner holds reject inconsistent SQL writes", () => {
+  const db = rawFixture();
+  db.exec(`
+    UPDATE card SET stage = 'working' WHERE id = 1;
+    INSERT INTO run (id, card_id, kind, attempt, launch_key, state, ended_at, created_at) VALUES
+      (10, 1, 'work', 2, 'right-work', 'succeeded', 1, 0),
+      (11, 2, 'work', 2, 'other-card', 'succeeded', 1, 0),
+      (12, 1, 'fix', 1, 'right-fix', 'succeeded', 1, 0),
+      (13, 1, 'review', 1, 'wrong-kind', 'succeeded', 1, 0),
+      (14, 1, 'work', 3, 'failed-work', 'failed', 1, 0);
+  `);
+  for (const id of [11, 12, 13, 14]) {
+    refuses(db, `UPDATE card SET publication_run_id = ${id}, publication_deadline_at = 30 WHERE id = 1`, /publication wait must match/);
+  }
+  db.exec("UPDATE card SET publication_run_id = 10, publication_deadline_at = 30 WHERE id = 1");
+  refuses(db, "UPDATE card SET stage = 'review' WHERE id = 1", /publication wait must match/);
+  db.exec("UPDATE card SET stage = 'fix', publication_run_id = 12 WHERE id = 1");
+  refuses(db, "UPDATE card SET owner_held = 1 WHERE id = 1", /explicit owner hold/);
+  refuses(db, "UPDATE card SET hold = 'blocked', hold_reason = 'held by the owner' WHERE id = 1", /explicit owner hold/);
+  refuses(db, "UPDATE card SET hold = 'blocked', hold_reason = 'dependency', owner_held = 1 WHERE id = 1", /explicit owner hold/);
+  db.exec("UPDATE card SET hold = 'blocked', hold_reason = 'held by the owner', owner_held = 1 WHERE id = 1");
+  db.close();
+});
