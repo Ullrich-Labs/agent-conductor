@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { migrate } from "./migrate.ts";
 import { MIGRATIONS, type Migration } from "./migrations/index.ts";
@@ -14,7 +15,8 @@ export interface OpenOptions {
 
 /**
  * Opens (and creates if needed) the database file, sets the connection rules and applies pending migrations.
- * Use ":memory:" for a private in-memory database.
+ * Use ":memory:" for a private in-memory database. The returned connection refuses SQL from code that runs on
+ * after its transaction() ended (see there).
  */
 export function openDatabase(file: string, options: OpenOptions = {}): Db {
   const db = new DatabaseSync(file, { enableForeignKeyConstraints: true });
@@ -28,7 +30,7 @@ export function openDatabase(file: string, options: OpenOptions = {}): Db {
       db.exec("PRAGMA synchronous = NORMAL");
     }
     migrate(db, options.migrations ?? MIGRATIONS, options.now ?? Date.now);
-    return db;
+    return guarded(db);
   } catch (error) {
     db.close();
     throw error;
@@ -77,13 +79,22 @@ export type Synchronous<T> = T extends PromiseLike<unknown> ? never : T;
  *
  * fn must be synchronous. A transaction cannot span an await: writes after it would land outside the
  * transaction. The type refuses an async callback, and at run time a returned promise rolls back and throws.
+ * fn runs in a scope that ends with the transaction. Code started inside fn that runs on afterwards (after an
+ * await, or in a timer) gets an error for any SQL on a connection from openDatabase, so it cannot write
+ * outside the transaction.
  */
 export function transaction<T>(db: Db, fn: () => Synchronous<T>): Synchronous<T> {
   const nested = db.isTransaction;
   const name = `sp_${++savepointCounter}`;
   db.exec(nested ? `SAVEPOINT ${name}` : "BEGIN IMMEDIATE");
   try {
-    const result = fn();
+    const scope: Scope = { ended: false };
+    let result: Synchronous<T>;
+    try {
+      result = scopes.run(scope, fn);
+    } finally {
+      scope.ended = true;
+    }
     if (isThenable(result)) {
       // Keep the rejection from going unhandled; the caller gets the TypeError below instead.
       Promise.resolve(result).catch(() => undefined);
@@ -111,6 +122,54 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 }
 
 let savepointCounter = 0;
+
+interface Scope {
+  ended: boolean;
+}
+
+/** The transaction scope of the running code; await and timers carry it along. */
+const scopes = new AsyncLocalStorage<Scope>();
+
+function checkScope(): void {
+  if (scopes.getStore()?.ended === true) {
+    throw new Error("database access after its transaction ended (an await or timer inside transaction()); refused");
+  }
+}
+
+/**
+ * Wraps a connection so that every method call, every statement it prepares and every iterator those return
+ * first checks the transaction scope. Getters (isTransaction, isOpen) and close() pass through unchecked.
+ */
+function guarded<T extends object>(target: T): T {
+  const wrappers = new Map<PropertyKey, unknown>();
+  const proxy: T = new Proxy(target, {
+    get(object, property) {
+      const value: unknown = Reflect.get(object, property, object);
+      if (typeof value !== "function" || property === "close") {
+        return typeof value === "function" ? value.bind(object) : value;
+      }
+      let wrapper = wrappers.get(property);
+      if (wrapper === undefined) {
+        wrapper = (...args: unknown[]) => {
+          checkScope();
+          const result: unknown = Reflect.apply(value, object, args);
+          if (result === object) return proxy;
+          return needsGuard(result) ? guarded(result) : result;
+        };
+        wrappers.set(property, wrapper);
+      }
+      return wrapper;
+    },
+  });
+  return proxy;
+}
+
+/** Statements, iterators and other handles (class instances) can run SQL later; rows and plain results cannot. */
+function needsGuard(value: unknown): value is object {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype !== null && prototype !== Object.prototype;
+}
 
 const statementCache = new WeakMap<Db, Map<string, StatementSync>>();
 

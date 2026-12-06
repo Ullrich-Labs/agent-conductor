@@ -164,12 +164,44 @@ test("rule 20 and membership identity: no membership moves into a finished batch
   refuses(db, "UPDATE batch_card SET batch_id = 3, position = 5 WHERE id = 1", /keeps its batch and card/);
   refuses(db, "UPDATE batch_card SET card_id = 3 WHERE id = 4", /keeps its batch and card/);
   refuses(db, "UPDATE batch_card SET card_id = 4 WHERE id = 5", /keeps its batch and card/);
-  // Within a finished batch a membership may still be marked removed, but not active again.
-  db.exec("UPDATE batch_card SET state = 'finished' WHERE id = 1; UPDATE batch_card SET state = 'finished' WHERE id = 2");
+  // Within a finished batch no membership becomes active again.
+  db.exec("UPDATE batch_card SET state = 'finished' WHERE id = 1; UPDATE batch_card SET state = 'removed' WHERE id = 2");
   db.exec("UPDATE batch SET state = 'done', finished_at = 5 WHERE id = 1");
-  db.exec("UPDATE batch_card SET state = 'removed' WHERE id = 2");
   refuses(db, "UPDATE batch_card SET state = 'active' WHERE id = 1", /finished/);
   refuses(db, "UPDATE batch_card SET state = 'queued' WHERE id = 2", /finished/);
+});
+
+test("a membership moves only forward: finished and removed are final", () => {
+  const db = twoRowsEach();
+  db.exec("UPDATE batch_card SET state = 'removed' WHERE id = 2");
+  db.exec("UPDATE batch_card SET state = 'finished' WHERE id = 1");
+  db.exec("UPDATE batch SET state = 'done', finished_at = 5 WHERE id = 1");
+  const counted = () => (db.prepare("SELECT count(*) AS n FROM batch_card WHERE batch_id = 1 AND state <> 'removed'").get() as { n: number }).n;
+  assert.equal(counted(), 1);
+  // removed -> finished would bring card 2 back into the done batch.
+  refuses(db, "UPDATE batch_card SET state = 'finished' WHERE id = 2", /moves only/);
+  refuses(db, "UPDATE batch_card SET state = 'removed' WHERE id = 1", /moves only/);
+  refuses(db, "UPDATE OR REPLACE batch_card SET state = NULL WHERE id = 2", /moves only|finished/);
+  assert.equal(counted(), 1);
+  // Back from active to queued is refused as well; every forward step is allowed.
+  db.exec("INSERT INTO batch_card (id, batch_id, card_id, project_id, position, created_at) VALUES (3, 2, 1, 1, 0, 0), (4, 2, 2, 1, 1, 0)");
+  db.exec("UPDATE batch_card SET state = 'active' WHERE id = 3");
+  refuses(db, "UPDATE batch_card SET state = 'queued' WHERE id = 3", /moves only/);
+  db.exec("UPDATE batch_card SET state = 'finished' WHERE id = 3; UPDATE batch_card SET state = 'removed' WHERE id = 4");
+});
+
+test("ids are positive, so an explicit id of -1 or 0 can never block an automatic id", () => {
+  const db = twoRowsEach();
+  for (const table of tables(db)) {
+    const columns = (db.prepare(`SELECT name FROM pragma_table_info('${table}') WHERE name <> 'id'`).all() as { name: string }[]).map((c) => c.name);
+    for (const id of [-1, 0]) {
+      refuses(db, `INSERT INTO ${table} (id, ${columns.join(", ")}) SELECT ${id}, ${columns.join(", ")} FROM ${table} WHERE id = 1`, /CHECK constraint failed: id > 0/);
+    }
+  }
+  // SQLite shows the reused-id guard NEW.id = -1 for an insert without an id; such inserts keep working.
+  db.exec("INSERT INTO event (at, kind, actor) VALUES (1, 'auto', 'test')");
+  db.exec("INSERT INTO host (name, created_at) VALUES ('host-c', 0)");
+  assert.equal((db.prepare("SELECT max(id) AS id FROM event").get() as { id: number }).id, 3);
 });
 
 /** Smaller constraints: each forbidden write must be refused by the named check, index or trigger. */

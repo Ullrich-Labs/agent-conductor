@@ -9,6 +9,8 @@
 // - Rule numbers refer to section 4 of the data model.
 // - Trigger conditions are NULL-safe (IS / IS NOT): UPDATE OR REPLACE swaps a NULL for the column default only after
 //   the BEFORE triggers have seen the NULL.
+// - Every id is positive (CHECK (id > 0)). During an insert without an id, SQLite shows the trigger NEW.id = -1;
+//   since no row can have that id, the reused-id guard never blocks an automatic id.
 // - No row is ever deleted, and no insert may reuse an existing id (guards at the end of this file). With
 //   PRAGMA recursive_triggers = ON (set by openDatabase) this also refuses every REPLACE that would delete a row.
 
@@ -27,14 +29,14 @@ const rowGuards = TABLES.map(
   (table) => `CREATE TRIGGER ${table}_no_delete BEFORE DELETE ON ${table}
 BEGIN SELECT RAISE(ABORT, '${table}: rows are never deleted or replaced'); END;
 CREATE TRIGGER ${table}_no_reused_id BEFORE INSERT ON ${table}
-WHEN EXISTS (SELECT 1 FROM ${table} WHERE id = NEW.id)
+WHEN NEW.id > 0 AND EXISTS (SELECT 1 FROM ${table} WHERE id = NEW.id)
 BEGIN SELECT RAISE(ABORT, '${table}: rows are never deleted or replaced'); END;`,
 ).join("\n");
 
 export const sql = `
 -- Users and sessions are defined in task 7. The user table exists now so foreign keys have a target.
 CREATE TABLE user (
-  id         INTEGER PRIMARY KEY,
+  id         INTEGER PRIMARY KEY CHECK (id > 0),
   name       TEXT    NOT NULL UNIQUE CHECK (name <> ''),
   created_at INTEGER NOT NULL
 ) STRICT;
@@ -42,7 +44,7 @@ CREATE TABLE user (
 -- 3.1 Work -----------------------------------------------------------------------------------------
 
 CREATE TABLE project (
-  id             INTEGER PRIMARY KEY,
+  id             INTEGER PRIMARY KEY CHECK (id > 0),
   name           TEXT    NOT NULL UNIQUE CHECK (name <> ''),
   repo           TEXT    NOT NULL UNIQUE CHECK (repo GLOB '?*/?*' AND repo NOT GLOB '*/*/*'),
   default_branch TEXT    NOT NULL DEFAULT 'main' CHECK (default_branch <> ''),
@@ -51,7 +53,7 @@ CREATE TABLE project (
 ) STRICT;
 
 CREATE TABLE card (
-  id           INTEGER PRIMARY KEY,
+  id           INTEGER PRIMARY KEY CHECK (id > 0),
   project_id   INTEGER NOT NULL REFERENCES project (id),
   source       TEXT    NOT NULL DEFAULT 'github' CHECK (source IN ('github')),
   source_key   TEXT    NOT NULL CHECK (source_key <> ''),
@@ -85,7 +87,7 @@ CREATE INDEX card_project_stage ON card (project_id, stage);
 CREATE INDEX card_stage_order ON card (stage, order_key);
 
 CREATE TABLE card_dependency (
-  id                 INTEGER PRIMARY KEY,
+  id                 INTEGER PRIMARY KEY CHECK (id > 0),
   card_id            INTEGER NOT NULL REFERENCES card (id),
   depends_on_card_id INTEGER NOT NULL REFERENCES card (id),
   created_at         INTEGER NOT NULL,
@@ -97,7 +99,7 @@ CREATE TABLE card_dependency (
 CREATE INDEX card_dependency_target ON card_dependency (depends_on_card_id);
 
 CREATE TABLE batch (
-  id             INTEGER PRIMARY KEY,
+  id             INTEGER PRIMARY KEY CHECK (id > 0),
   project_id     INTEGER NOT NULL REFERENCES project (id),
   name           TEXT    NOT NULL,
   state          TEXT    NOT NULL DEFAULT 'draft'
@@ -114,7 +116,7 @@ CREATE TABLE batch (
 ) STRICT;
 
 CREATE TABLE batch_card (
-  id         INTEGER PRIMARY KEY,
+  id         INTEGER PRIMARY KEY CHECK (id > 0),
   batch_id   INTEGER NOT NULL,
   card_id    INTEGER NOT NULL,
   project_id INTEGER NOT NULL,
@@ -140,6 +142,18 @@ BEGIN
   SELECT RAISE(ABORT, 'batch is finished and takes no new cards');
 END;
 
+-- A membership moves only forward: queued -> active -> finished, and queued or active -> removed. finished and
+-- removed are final, so no update can bring a card back into a batch (a new membership is a new row).
+CREATE TRIGGER batch_card_state_forward
+BEFORE UPDATE OF state ON batch_card
+WHEN NEW.state IS NOT OLD.state AND NOT (
+  (OLD.state = 'queued' AND NEW.state IS NOT NULL AND NEW.state IN ('active', 'finished', 'removed'))
+  OR (OLD.state = 'active' AND NEW.state IS NOT NULL AND NEW.state IN ('finished', 'removed'))
+)
+BEGIN
+  SELECT RAISE(ABORT, 'a membership moves only from queued to active to finished, or to removed');
+END;
+
 CREATE TRIGGER batch_card_finished_batch_update
 BEFORE UPDATE OF state ON batch_card
 WHEN (NEW.state IS NULL OR NEW.state IN ('queued', 'active'))
@@ -160,7 +174,7 @@ END;
 -- 3.3 Servers and slots (before runs, which reference hosts) -----------------------------------------
 
 CREATE TABLE host (
-  id         INTEGER PRIMARY KEY,
+  id         INTEGER PRIMARY KEY CHECK (id > 0),
   name       TEXT    NOT NULL UNIQUE CHECK (name <> ''),
   enabled    INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
   state      TEXT    NOT NULL DEFAULT 'unknown' CHECK (state IN ('unknown', 'online', 'offline')),
@@ -168,7 +182,7 @@ CREATE TABLE host (
 ) STRICT;
 
 CREATE TABLE host_slot (
-  id         INTEGER PRIMARY KEY,
+  id         INTEGER PRIMARY KEY CHECK (id > 0),
   host_id    INTEGER NOT NULL REFERENCES host (id),
   role       TEXT    NOT NULL CHECK (role IN ('worker', 'reviewer', 'gate')),
   slot_no    INTEGER NOT NULL CHECK (slot_no >= 1),
@@ -181,7 +195,7 @@ CREATE UNIQUE INDEX host_slot_number ON host_slot (host_id, role, slot_no) WHERE
 -- 3.2 Runs ---------------------------------------------------------------------------------------------
 
 CREATE TABLE run (
-  id                  INTEGER PRIMARY KEY,
+  id                  INTEGER PRIMARY KEY CHECK (id > 0),
   card_id             INTEGER NOT NULL REFERENCES card (id),
   kind                TEXT    NOT NULL CHECK (kind IN ('work', 'review', 'fix', 'gate', 'merge', 'triage')),
   attempt             INTEGER NOT NULL CHECK (attempt >= 1),
@@ -242,7 +256,7 @@ BEGIN
 END;
 
 CREATE TABLE run_transition (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  id         INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
   run_id     INTEGER NOT NULL REFERENCES run (id),
   from_state TEXT    CHECK (from_state IN ('reserved', 'starting', 'running', 'unknown', 'succeeded', 'failed', 'cancelled')),
   to_state   TEXT    NOT NULL
@@ -255,7 +269,7 @@ CREATE TABLE run_transition (
 CREATE INDEX run_transition_run ON run_transition (run_id, id);
 
 CREATE TABLE review_finding (
-  id              INTEGER PRIMARY KEY,
+  id              INTEGER PRIMARY KEY CHECK (id > 0),
   run_id          INTEGER NOT NULL REFERENCES run (id),
   severity        TEXT    NOT NULL CHECK (severity IN ('blocker', 'major', 'minor', 'nit')),
   title           TEXT    NOT NULL CHECK (title <> ''),
@@ -268,7 +282,7 @@ CREATE TABLE review_finding (
 CREATE INDEX review_finding_run ON review_finding (run_id);
 
 CREATE TABLE stage_interval (
-  id         INTEGER PRIMARY KEY,
+  id         INTEGER PRIMARY KEY CHECK (id > 0),
   card_id    INTEGER NOT NULL REFERENCES card (id),
   stage      TEXT    NOT NULL
              CHECK (stage IN ('up_next', 'working', 'review', 'fix', 'gate', 'merge', 'done', 'dropped')),
@@ -286,7 +300,7 @@ CREATE UNIQUE INDEX stage_interval_open ON stage_interval (card_id) WHERE left_a
 CREATE INDEX stage_interval_card ON stage_interval (card_id, entered_at);
 
 CREATE TABLE slot_lease (
-  id           INTEGER PRIMARY KEY,
+  id           INTEGER PRIMARY KEY CHECK (id > 0),
   host_slot_id INTEGER NOT NULL REFERENCES host_slot (id),
   run_id       INTEGER NOT NULL REFERENCES run (id),
   acquired_at  INTEGER NOT NULL,
@@ -337,7 +351,7 @@ END;
 -- 3.4 Outside actions and people --------------------------------------------------------------------------
 
 CREATE TABLE event (
-  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  id      INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
   at      INTEGER NOT NULL,
   kind    TEXT    NOT NULL CHECK (kind <> ''),
   card_id INTEGER REFERENCES card (id),
@@ -349,7 +363,7 @@ CREATE TABLE event (
 CREATE INDEX event_card ON event (card_id, id) WHERE card_id IS NOT NULL;
 
 CREATE TABLE outbox (
-  id              INTEGER PRIMARY KEY,
+  id              INTEGER PRIMARY KEY CHECK (id > 0),
   kind            TEXT    NOT NULL CHECK (kind IN ('launch', 'send', 'cancel', 'alert', 'comment', 'label', 'merge')),
   dedupe_key      TEXT    NOT NULL CHECK (dedupe_key <> ''),
   payload         TEXT    NOT NULL CHECK (json_valid(payload)),
@@ -370,7 +384,7 @@ CREATE UNIQUE INDEX outbox_dedupe ON outbox (dedupe_key);
 CREATE INDEX outbox_due ON outbox (state, next_attempt_at);
 
 CREATE TABLE needs_owner (
-  id                 INTEGER PRIMARY KEY,
+  id                 INTEGER PRIMARY KEY CHECK (id > 0),
   card_id            INTEGER REFERENCES card (id),
   batch_id           INTEGER REFERENCES batch (id),
   kind               TEXT    NOT NULL CHECK (kind <> ''),
@@ -397,7 +411,7 @@ CREATE UNIQUE INDEX needs_owner_open_batch ON needs_owner (batch_id, kind) WHERE
 CREATE INDEX needs_owner_open ON needs_owner (resolved_at) WHERE resolved_at IS NULL;
 
 CREATE TABLE owner_action (
-  id             INTEGER PRIMARY KEY,
+  id             INTEGER PRIMARY KEY CHECK (id > 0),
   user_id        INTEGER NOT NULL REFERENCES user (id),
   kind           TEXT    NOT NULL CHECK (kind <> ''),
   card_id        INTEGER REFERENCES card (id),
@@ -411,7 +425,7 @@ CREATE INDEX owner_action_card ON owner_action (card_id) WHERE card_id IS NOT NU
 -- 3.5 Settings -----------------------------------------------------------------------------------------------
 
 CREATE TABLE setting (
-  id         INTEGER PRIMARY KEY,
+  id         INTEGER PRIMARY KEY CHECK (id > 0),
   key        TEXT    NOT NULL UNIQUE CHECK (key <> ''),
   value      TEXT    NOT NULL CHECK (json_valid(value)),
   updated_at INTEGER NOT NULL,
@@ -420,7 +434,7 @@ CREATE TABLE setting (
 ) STRICT;
 
 CREATE TABLE secret (
-  id          INTEGER PRIMARY KEY,
+  id          INTEGER PRIMARY KEY CHECK (id > 0),
   name        TEXT    NOT NULL UNIQUE CHECK (name <> ''),
   ciphertext  BLOB    NOT NULL,
   nonce       BLOB    NOT NULL,
@@ -431,7 +445,7 @@ CREATE TABLE secret (
 ) STRICT;
 
 CREATE TABLE audit (
-  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  id      INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
   at      INTEGER NOT NULL,
   user_id INTEGER REFERENCES user (id),
   action  TEXT    NOT NULL CHECK (action <> ''),

@@ -32,12 +32,16 @@ section 7. Code: `src/db/` (migrations in `src/db/migrations/`). Tests: `test/db
   runs `foreign_key_check` before commit, so a migration may rebuild a referenced table. Switching a new file to
   WAL is retried while another connection creates the same file.
 - **`transaction()` is synchronous.** Its type refuses an async callback. At run time a returned promise rolls
-  back and throws, because writes after an `await` would land outside the transaction.
+  back and throws, because writes after an `await` would land outside the transaction. The callback runs in a
+  scope (`AsyncLocalStorage`) that ends with the transaction. A connection from `openDatabase` and every
+  statement and iterator it hands out refuse SQL from code still in an ended scope (after an `await`, or in a
+  timer started inside the callback).
 - **An exported copy is made with `VACUUM INTO`** (`exportDatabase`). The copy opens with the same code.
 - **Rule 3 is two-way: a closed run has no deadline** (engine.md section 4). Closing a run clears it.
 - **Rule 20: "finished batch" means `done` or `stopped`.** The trigger refuses any insert into such a batch and
   refuses re-activating a member. A membership never changes batch or card (leaving and joining are new rows), so
-  no update can move a card into a finished batch. The random test checks rule 20 like this: `done` or `stopped` means every card is
+  no update can move a card into a finished batch. Its state only moves forward: `queued` to `active` to
+  `finished`, or from `queued` or `active` to `removed`. `finished` and `removed` are final. The random test checks rule 20 like this: `done` or `stopped` means every card is
   finished or removed; `running` or `paused` means at least one card is queued or active. Empty `draft` batches are
   allowed.
 - **Rule 19 for cards:** a stage change closes the open `stage_interval`, opens the next one and writes a
@@ -52,6 +56,8 @@ section 7. Code: `src/db/` (migrations in `src/db/migrations/`). Tests: `test/db
     behind `INSERT OR REPLACE` and `UPDATE OR REPLACE` also meets the delete guard. A connection without that
     setting is still refused a REPLACE on an existing id, but not one on another unique index. Future retention
     needs a migration that relaxes the guard.
+  - Every id is positive (`CHECK (id > 0)`). SQLite shows a trigger `NEW.id = -1` for an insert without an id, so a
+    row with id -1 would otherwise block every automatic id.
   - Trigger conditions are NULL-safe: `UPDATE OR REPLACE ... SET x = NULL` swaps in the column default only
     after the triggers have run.
   - Rows stay consistent: `closed_at` is set exactly while a card is `done` or `dropped`; `hold_reason` is set

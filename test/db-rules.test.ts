@@ -161,7 +161,8 @@ test("rule 9: a card is in at most one batch that is not finished", () => {
   );
   db.exec("UPDATE batch_card SET state = 'finished' WHERE id = 1");
   db.exec("INSERT INTO batch_card (batch_id, card_id, project_id, position, created_at) VALUES (2, 1, 1, 0, 0)");
-  refuses(db, "UPDATE batch_card SET state = 'queued' WHERE id = 1", UNIQUE);
+  // A finished membership never becomes open again (so rule 9 cannot be broken by an update either).
+  refuses(db, "UPDATE batch_card SET state = 'queued' WHERE id = 1", /moves only/);
 });
 
 test("rule 10: positions in a batch are unique", () => {
@@ -344,6 +345,11 @@ test("rule 18: every enumeration is a CHECK whose list matches the code, and an 
         "INSERT INTO run (card_id, kind, attempt, launch_key, state, ended_at, created_at) VALUES (2, 'bogus', 1, 'kb', 'failed', 1, 0)",
         CHECK,
       );
+      continue;
+    }
+    if (table === "batch_card") {
+      // The forward-only state trigger answers an update first, so the CHECK is tried on insert.
+      refuses(db, "INSERT INTO batch_card (batch_id, card_id, project_id, position, state, created_at) VALUES (2, 2, 1, 5, 'bogus', 0)", CHECK);
       continue;
     }
     const where = table === "stage_interval" ? "card_id = 1" : "id = 1";

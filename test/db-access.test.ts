@@ -277,6 +277,53 @@ test("a transaction refuses an async callback and rolls back, also when nested",
   assert.equal(conn.isTransaction, false);
 });
 
+test("code that runs on after its transaction ended cannot write: not after an await, not in a timer", async () => {
+  const { conn, card } = setup();
+  const kinds = () => db.listCardHistory(conn, card).map((e) => e.kind);
+  const refused: string[] = [];
+  const attempt = (kind: string, write: () => unknown) => {
+    try {
+      write();
+    } catch (error) {
+      refused.push(`${kind}: ${(error as Error).message}`);
+    }
+  };
+  let finished!: () => void;
+  const done = new Promise<void>((resolve) => (finished = resolve));
+  const asyncCallback = async (kind: string) => {
+    await null;
+    attempt(kind, () => db.recordEvent(conn, { at: 2, kind, card_id: card, actor: "test" }));
+    attempt(`${kind}-raw`, () => conn.exec(`INSERT INTO event (at, kind, actor) VALUES (2, '${kind}-raw', 'test')`));
+    attempt(`${kind}-tx`, () => db.transaction(conn, () => db.recordEvent(conn, { at: 2, kind: `${kind}-tx`, card_id: card, actor: "test" })));
+  };
+  // @ts-expect-error: the callback must be synchronous
+  assert.throws(() => db.transaction(conn, () => asyncCallback("after-await")), /must be synchronous/);
+  db.transaction(conn, () => {
+    db.recordEvent(conn, { at: 1, kind: "outer", card_id: card, actor: "test" });
+    // @ts-expect-error: the callback must be synchronous
+    assert.throws(() => db.transaction(conn, () => asyncCallback("nested-after-await")), /must be synchronous/);
+    // A statement prepared inside the transaction and used later from a timer is refused too.
+    const insertLater = conn.prepare("INSERT INTO event (at, kind, actor) VALUES (3, 'timer', 'test')");
+    setTimeout(() => {
+      attempt("timer", () => insertLater.run());
+      attempt("timer-iterate", () => [...conn.prepare("SELECT id FROM event").iterate()]);
+      finished();
+    }, 5);
+  });
+  await done;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(kinds(), ["card.created", "outer"]);
+  assert.deepEqual(conn.prepare("SELECT kind FROM event ORDER BY id").all().map((e) => e.kind), ["card.created", "outer"]);
+  assert.deepEqual(
+    refused.map((r) => r.split(":")[0]),
+    ["after-await", "after-await-raw", "after-await-tx", "nested-after-await", "nested-after-await-raw", "nested-after-await-tx", "timer", "timer-iterate"],
+  );
+  assert.ok(refused.every((r) => r.includes("after its transaction ended")));
+  // Code outside any transaction scope keeps working after all this.
+  db.recordEvent(conn, { at: 4, kind: "later", card_id: card, actor: "test" });
+  assert.equal(conn.isTransaction, false);
+});
+
 test("acceptance check 4: only the two history lists read event or run_transition", () => {
   const root = join(import.meta.dirname, "..", "src", "db");
   const readers: string[] = [];
