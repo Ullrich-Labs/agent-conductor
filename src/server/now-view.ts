@@ -1,7 +1,7 @@
 import { cardLinkHref } from "../card-link.ts";
 import { isOpenRunState, listActivity, type CardSize, type Db, type EventRow, type RunRow } from "../db/index.ts";
 import { assign, NEED_OPTIONS, want, type NeedInfo, type WaitReason } from "../engine/index.ts";
-import { allowedFixRounds, canReleaseHold, decisionPullRequest, publicationReviewHead } from "../engine/want.ts";
+import { allowedFixRounds, canReleaseHold, decisionHeadAvailable, decisionPullRequest, publicationReviewHead } from "../engine/want.ts";
 import { ACTIVITY_LIMIT } from "../now/apply.ts";
 import type { LiveStatus, NowSnapshot, RunView } from "../now/contract.ts";
 import { assembleNeutral, type WCard, type WRun } from "../now/projection.ts";
@@ -163,8 +163,10 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
       const candidate = observed && !rows.cards.some((card) => card.id !== n.card_id &&
         card.project_id === view?.card?.project_id && card.pr_number === observed.number) ? observed : null;
       const options = n.options.filter((option) =>
-        !(startReported && option === "confirm_missing") && (option !== "review_current_head" || candidate !== null));
-      const pullRequest = view && options.map((option) => decisionPullRequest(view, n.kind, option)).find((target) => target !== undefined);
+        !(startReported && option === "confirm_missing") &&
+        (option !== "review_current_head" || candidate !== null) &&
+        (view === undefined || decisionHeadAvailable(view, n.kind, option)));
+      const pullRequest = view && n.options.map((option) => decisionPullRequest(view, n.kind, option)).find((target) => target !== undefined);
       return {
         id: n.id, kind: n.kind, cardId: n.card_id, batchId: n.batch_id, openedAt: n.opened_at,
         summary: startReported ? "A report confirms this run started. Its worker may still be running."

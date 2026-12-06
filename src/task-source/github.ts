@@ -12,6 +12,8 @@ const MAX_COMMIT_PULL_PAGES = 10;
 const CURSOR_OVERLAP_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const COMPARE_RETRY_MS = 10 * 60_000;
+const COMPARE_TIMEOUT_MS = 2_000;
+const POLL_FINISH_MARGIN_MS = 100;
 const MAX_CREDENTIAL_LENGTH = 1024;
 
 export class GitHubRequestError extends Error {
@@ -91,7 +93,8 @@ export class GitHubTaskSource implements TaskSource {
     return response.status;
   }
 
-  async readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal): Promise<TaskSourceBatch> {
+  async readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal,
+    remainingMs?: () => number): Promise<TaskSourceBatch> {
     const root = repositoryPath(repo);
     const listUrl = new URL(`${root}/issues`, API);
     listUrl.search = new URLSearchParams({
@@ -167,6 +170,8 @@ export class GitHubTaskSource implements TaskSource {
 
     const pullRequests: TaskPullRequest[] = [];
     const missingPullRequests: number[] = [];
+    const missedLastPoll = new Set(cursor?.missingPullRequests);
+    const missedThisPoll: number[] = [];
     for (const number of new Set(targets.pullRequests)) {
       const url = new URL(`${root}/pulls/${positiveNumber(number)}`, API);
       const etag = cursor?.validators[url.href];
@@ -177,7 +182,8 @@ export class GitHubTaskSource implements TaskSource {
       }
       if (response.status === 404 || response.status === 410) {
         await discardBody(response);
-        missingPullRequests.push(number);
+        missedThisPoll.push(number);
+        if (missedLastPoll.has(number)) missingPullRequests.push(number);
         continue;
       }
       requireSuccess(response);
@@ -247,14 +253,25 @@ export class GitHubTaskSource implements TaskSource {
     for (const [key, retryAt] of this.#compareRetryAt) {
       if (retryAt <= this.#now()) this.#compareRetryAt.delete(key);
     }
+    const compareRetryAt: Record<string, number> = {};
     for (const candidate of reportedPullRequests) {
       if (candidate.pull !== null && !candidate.containsCommit) {
-        candidate.containsCommit = await this.#verifyAncestry(root, candidate.number, candidate.commit, candidate.pull.headSha, signal);
+        const head = candidate.pull.headSha;
+        const key = `${candidate.number}:${candidate.commit}...${head}`;
+        const remaining = (remainingMs?.() ?? Infinity) - POLL_FINISH_MARGIN_MS;
+        const result = await this.#verifyAncestry(root, key, candidate.commit, head, cursor?.compareRetryAt?.[key],
+          Math.min(COMPARE_TIMEOUT_MS, remaining), signal);
+        candidate.containsCommit = result.contains;
+        if (result.retryAt !== undefined) compareRetryAt[key] = result.retryAt;
       }
     }
 
     return {
-      cursor: { since: malformed ? previousSince : latest, validators },
+      cursor: {
+        since: malformed ? previousSince : latest, validators,
+        ...(missedThisPoll.length > 0 && { missingPullRequests: missedThisPoll }),
+        ...(Object.keys(compareRetryAt).length > 0 && { compareRetryAt }),
+      },
       issues: [...issues.values()],
       unavailable,
       pullRequests,
@@ -264,16 +281,41 @@ export class GitHubTaskSource implements TaskSource {
     };
   }
 
-  async #verifyAncestry(root: string, number: number, commit: string, head: string, signal?: AbortSignal): Promise<boolean> {
-    const key = `${root}/pulls/${number}:${commit}...${head}`;
-    if ((this.#compareRetryAt.get(key) ?? -Infinity) > this.#now()) return false;
+  async #verifyAncestry(root: string, key: string, commit: string, head: string, storedRetryAt: number | undefined,
+    timeoutMs: number, signal?: AbortSignal): Promise<{ contains: boolean; retryAt?: number }> {
+    const fullKey = `${root}:${key}`;
+    const previous = Math.max(storedRetryAt ?? -Infinity, this.#compareRetryAt.get(fullKey) ?? -Infinity);
+    if (previous > this.#now()) return { contains: false, retryAt: previous };
+    if (timeoutMs < 1) return { contains: false };
+
+    // Reserve the retry window before I/O. The returned cursor commits it alongside the other observations.
+    let retryAt = this.#now() + COMPARE_RETRY_MS;
+    this.#compareRetryAt.set(fullKey, retryAt);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const bounded = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    let interrupt!: () => void;
+    const interrupted = new Promise<null>((resolve) => {
+      interrupt = () => resolve(null);
+      bounded.addEventListener("abort", interrupt, { once: true });
+    });
     try {
-      return await this.#containsCommit(root, commit, head, signal);
+      signal?.throwIfAborted();
+      const contains = await Promise.race([this.#containsCommit(root, commit, head, bounded), interrupted]);
+      signal?.throwIfAborted();
+      if (contains === null) return { contains: false, retryAt };
+      this.#compareRetryAt.delete(fullKey);
+      return { contains };
     } catch (error) {
       signal?.throwIfAborted();
-      const retryAt = this.#now() + COMPARE_RETRY_MS;
-      this.#compareRetryAt.set(key, error instanceof GitHubRateLimitError ? Math.max(retryAt, error.retryAt) : retryAt);
-      return false;
+      if (error instanceof GitHubRateLimitError) {
+        retryAt = Math.max(retryAt, error.retryAt);
+        this.#compareRetryAt.set(fullKey, retryAt);
+      }
+      return { contains: false, retryAt };
+    } finally {
+      clearTimeout(timer);
+      bounded.removeEventListener("abort", interrupt);
     }
   }
 

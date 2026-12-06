@@ -182,12 +182,15 @@ back only on the two negative facts named in the table.
   the timer and preserves the pending run. Releasing that hold re-arms the wait across a restart. When the task
   source has observed an open PR, the owner can explicitly choose to review its current head. This records
   the owner's adoption of that observed target. It keeps earlier findings open until review. A missing,
-  closed, or already assigned PR cannot be adopted. A missing observation invalidates the previous observed
-  head immediately (E29). GitHub comparison failures leave that candidate unverified and backed off while
-  other source observations are applied (E30).
+  closed, or already assigned PR cannot be adopted. Two consecutive committed misses for an attached PR
+  invalidate its prior observation (E29). Source comparisons have a short deadline within the remaining
+  poll budget. Failures leave the candidate unverified and store backoff with the other source observations
+  (E30).
 - **Decisions on a PR (E28).** Publication choices, sending back an approval, and replacing a closed PR
   carry the number and head shown with the choice. The engine checks both against its current view before
   resolving the entry. A changed selection leaves the entry and card unchanged and asks the owner to refresh.
+  Choices that act on the current PR head require that head to be known (E31). Checking publication uses the
+  reported commit named in the entry.
 - **A fix goes back to the worker.** The `fix` run points to the `work` run as its parent. If that agent still
   exists, the fix is a message to it and needs a slot on its server. If the agent is gone or its server is switched
   off, a new agent gets the findings.
@@ -353,8 +356,9 @@ every step of a random sequence of facts and passes.
 | E26 | The independent rule contract preserves the run of a publication entry. Owner recovery can recheck, rerun, hold, or adopt an observed open head. |
 | E27 | SQLite enforces same-card, succeeded, stage-matched publication runs and consistent owner holds. Release before publication restores the deadline across a restart. |
 | E28 | A decision for a displayed PR number and head cannot act after either changes. The entry remains open. |
-| E29 | A missing PR observation invalidates its last known open head, blocking owner adoption and review dispatch. |
-| E30 | A failed ancestry comparison backs off for that candidate while the source still applies other cards' observations. |
+| E29 | An attached PR needs two consecutive misses to invalidate its last observed head. One transient miss preserves an approval for the current head. |
+| E30 | A failed or timed-out ancestry comparison backs off that candidate while other observations and the retry time commit. |
+| E31 | The UI hides current-head choices when the head is unknown, and the engine refuses those choices even when a request explicitly sends a null head. |
 
 The walk: two cards, two servers with one worker and one reviewer slot each, a batch limit of 1 and of 2. Visit
 every state reachable by the facts of section 3, with deadlines classified as current, expired or superseded (so

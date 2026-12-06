@@ -994,17 +994,60 @@ test("E29: a missing attached PR invalidates the fix adoption action for both Gi
         assert.ok(url.pathname.endsWith("/issues"), url.pathname);
         return Response.json([]);
       } });
-      await syncProjectTasks(f.db, f.project, source, {
+      const sync = () => syncProjectTasks(f.db, f.project, source, {
         at: f.at, applyFact: (fact) => applyTaskFact(f.db, fact, f.at, f.policy),
       });
+      await sync();
+      f.app.write(() => {});
+      assert.deepEqual((await f.snapshot()).needs.find(({ id }) => id === f.need.id)?.pullRequest, shown.pullRequest);
+      await sync();
       f.app.write(() => {});
       const updated = (await f.snapshot()).needs.find(({ id }) => id === f.need.id)!;
       assert.deepEqual(updated.pullRequest, { number: 1, headSha: null });
-      assert.ok(!updated.options.some(({ id }) => id === "review_current_head"));
-      assert.equal((await f.decide({ optionId: "review_current_head", pullRequest: shown.pullRequest })).statusCode, 409);
-      assert.equal((await f.decide({ optionId: "review_current_head", pullRequest: updated.pullRequest })).statusCode, 422);
+      assert.ok(updated.options.some(({ id }) => id === "check_publication"));
+      for (const optionId of ["review_current_head", "rerun_fix"]) {
+        assert.ok(!updated.options.some(({ id }) => id === optionId));
+        assert.equal((await f.decide({ optionId, pullRequest: shown.pullRequest })).statusCode, 409);
+        assert.equal((await f.decide({ optionId, pullRequest: updated.pullRequest })).statusCode, 422);
+      }
       assert.equal(getCard(f.db, f.card)?.stage, "fix");
       assert.equal(getOpenRun(f.db, f.card), undefined);
+    });
+  }
+});
+
+test("E31: Now hides and HTTP rejects PR decisions when the head is unavailable", async (t) => {
+  for (const [kind, optionId, stage] of [
+    ["ready_to_merge", "send_back", "merge"],
+    ["pr_closed", "continue_new_pr", "review"],
+  ] as const) {
+    await t.test(optionId, async (t) => {
+      const f = engineServer(t);
+      const at = FIXED_CLOCK;
+      let entryId = 0;
+      f.app.write(() => {
+        setCardStage(f.db, f.card, { stage, waiting_on: "owner", at, actor: "test" });
+        setCardPullRequest(f.db, f.card, { pr_number: 8, head_sha: "1".repeat(40) });
+        setCardHold(f.db, f.card, { hold: "owner", reason: kind, at, actor: "test" });
+        const cause = recordEvent(f.db, { at, kind: "need.opened", card_id: f.card, actor: "test" });
+        entryId = openNeedsOwner(f.db, {
+          card_id: f.card, kind, reason: "The pull request needs a decision", cause_event_id: cause,
+          options: kind === "ready_to_merge" ? ["merge_on_github", "send_back"] : ["drop", "continue_new_pr"],
+        }, at);
+        applyFact(f.db, { type: "PullRequestObserved", card_id: f.card, number: 8, state: "missing", head_sha: null },
+          at, defaultPolicy("test"), "github");
+      });
+      const operator = session(f.db, "test-operator", "operator", at);
+      const snapshot = (await dispatch(f.app.handler, "/api/now", operator)).json<NowSnapshot>();
+      const need = snapshot.needs.find(({ id }) => id === entryId)!;
+      assert.deepEqual(need.pullRequest, { number: 8, headSha: null });
+      assert.ok(!need.options.some(({ id }) => id === optionId));
+      const rejected = await f.post(`/api/needs/${entryId}/decide`, { optionId, pullRequest: need.pullRequest, note: "Fix the input" });
+      assert.equal(rejected.statusCode, 422);
+      assert.match(rejected.json<{ error: string }>().error, /known pull request head/i);
+      assert.equal(getNeedsOwner(f.db, entryId)?.resolved_at, null);
+      assert.equal(getCard(f.db, f.card)?.stage, stage);
+      assert.equal(getCard(f.db, f.card)?.pr_number, 8);
     });
   }
 });

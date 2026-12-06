@@ -65,6 +65,7 @@ export class EngineLoop {
   #runtime: RunRuntime;
   #safetyInterval: number;
   #retryBaseMs: number;
+  #portTimeout: number;
   #reportRetries = new Map<number, number>();
   #nextSafety = 0;
   #scheduleRetryAt = 0;
@@ -92,8 +93,8 @@ export class EngineLoop {
     this.#retryBaseMs = positive(options.retryBaseMs ?? 1_000);
     this.#leaseMs = positive(options.ownerLeaseMs ?? 30_000);
     if (this.#leaseMs < 3) throw new RangeError("The engine loop lease must last at least 3 ms");
-    const timeout = positive(options.portTimeoutMs ?? 30_000);
-    this.#call = (call) => callPort(this.#clock, timeout, this.#shutdown!.signal, (signal) => {
+    this.#portTimeout = positive(options.portTimeoutMs ?? 30_000);
+    this.#call = (call) => callPort(this.#clock, this.#portTimeout, this.#shutdown!.signal, (signal) => {
       this.#assertOwner();
       return call(signal);
     });
@@ -466,7 +467,10 @@ export class EngineLoop {
       await this.#tryRead(async () => {
         const at = this.#clock.now();
         await syncProjectTasks(this.#db, project.id, {
-          readChanges: (repo, cursor, targets) => this.#call((signal) => taskSource.readChanges(repo, cursor, targets, signal)),
+          readChanges: (repo, cursor, targets) => {
+            const deadline = this.#clock.now() + this.#portTimeout;
+            return this.#call((signal) => taskSource.readChanges(repo, cursor, targets, signal, () => deadline - this.#clock.now()));
+          },
         }, {
           at,
           beforeWrite: () => {

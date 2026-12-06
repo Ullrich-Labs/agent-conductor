@@ -9,6 +9,8 @@ import {
 } from "../src/task-source/index.ts";
 
 import { applyFact, applyTaskFact } from "../src/loop/facts.ts";
+import { callPort } from "../src/loop/call.ts";
+import { systemClock } from "../src/loop/index.ts";
 import { defaultPolicy } from "../src/engine/index.ts";
 
 const repo = "example/widgets";
@@ -620,4 +622,125 @@ test("E30: one failing ancestry comparison backs off and other cards still sync"
     type: "PublicationDeadlinePassed", card_id: failed.card, run_id: failed.run.id, deadline_at: start + 600_000,
   }, time, policy, "timer").reason, "applied");
   assert.deepEqual(db.prepare("SELECT kind FROM needs_owner WHERE resolved_at IS NULL").all().map((row) => row.kind), ["pr_not_observed"]);
+});
+
+test("E30: a hanging compare fits inside the poll budget and commits healthy observations and backoff", async (t) => {
+  const { db, project } = setup(t);
+  const policy = defaultPolicy("test");
+  const reported = "1".repeat(40);
+  const badHead = "2".repeat(40);
+  const healthyHead = "3".repeat(40);
+  const card = (number: number) => insertCard(db, {
+    project_id: project, source_key: `${number}`, title: "Old title", url: `https://github.com/${repo}/issues/${number}`,
+  }, start, "test");
+  const waiting = card(1);
+  const healthy = card(2);
+  setCardStage(db, waiting, { stage: "working", waiting_on: "merge", at: start, actor: "test" });
+  const run = reserveRun(db, { card_id: waiting, kind: "work", deadline_at: start }, start);
+  transitionRun(db, run.id, "starting", start, "test");
+  transitionRun(db, run.id, "succeeded", start, "test", {
+    head_sha: reported, error_class: "work_unverified", result: { pr_number: 11, head_sha: reported, summary: "Work reported" },
+  });
+  setPublication(db, waiting, run.id, start + 600_000);
+  setCardPullRequest(db, healthy, { pr_number: 12, head_sha: reported });
+
+  let time = start + 1_000;
+  let comparisons = 0;
+  let requestSignal: AbortSignal | null | undefined;
+  const route: Route = (url, options) => {
+    if (url.pathname === issuesPath) return Response.json([1, 2].map((number) => issue(number, {
+      title: `Changed at ${time}`, updated_at: new Date(time).toISOString(),
+    })));
+    if (url.pathname.endsWith("/pulls/11")) return Response.json({ number: 11, state: "open", head: { sha: badHead } });
+    if (url.pathname.endsWith("/pulls/12")) return Response.json({ number: 12, state: "open", head: { sha: healthyHead } });
+    assert.ok(url.pathname.endsWith(`/compare/${reported}...${badHead}`), url.pathname);
+    comparisons++;
+    requestSignal = options.signal;
+    // The port must recover even if a fetch implementation never settles after abort.
+    return new Promise<Response>(() => {});
+  };
+  const pollTimeout = 750;
+  const sync = (source: GitHubTaskSource) => syncProjectTasks(db, project, {
+    readChanges(repo, cursor, targets) {
+      const deadline = systemClock.now() + pollTimeout;
+      return callPort(systemClock, pollTimeout, new AbortController().signal, (signal) =>
+        source.readChanges(repo, cursor, targets, signal, () => deadline - systemClock.now()));
+    },
+  }, { at: time, applyFact: (fact) => applyTaskFact(db, fact, time, policy) });
+
+  await sync(fakeGitHub(route, () => time).source);
+  assert.equal(comparisons, 1);
+  assert.ok(requestSignal?.aborted, "the compare's own timer aborts the request");
+  assert.equal(getCard(db, healthy)?.head_sha, healthyHead);
+  assert.equal(getCard(db, healthy)?.title, `Changed at ${time}`);
+  assert.equal(getCard(db, waiting)?.pr_number, null);
+
+  time += 300_000;
+  // A fresh source has no process-local state, so only the committed cursor can suppress the compare.
+  await sync(fakeGitHub(route, () => time).source);
+  assert.equal(comparisons, 1);
+  assert.equal(getCard(db, healthy)?.title, `Changed at ${time}`);
+});
+
+test("E30: backoff is armed before a compare can lose its poll", async () => {
+  const reported = "1".repeat(40);
+  const head = "2".repeat(40);
+  const close = new AbortController();
+  let comparisons = 0;
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === issuesPath) return Response.json([]);
+    if (url.pathname.endsWith("/pulls/11")) return Response.json({ number: 11, state: "open", head: { sha: head } });
+    assert.ok(url.pathname.endsWith(`/compare/${reported}...${head}`), url.pathname);
+    comparisons++;
+    close.abort();
+    return new Promise<Response>(() => {});
+  });
+  const targets = { ...noTargets, reportedPullRequests: [{ number: 11, commit: reported }] };
+  await assert.rejects(source.readChanges(repo, null, targets, close.signal), { name: "AbortError" });
+  const next = await source.readChanges(repo, null, targets);
+  assert.equal(comparisons, 1);
+  assert.equal(next.reportedPullRequests?.[0]?.containsCommit, false);
+});
+
+test("E29: a single PR miss preserves the active approval path and only consecutive misses invalidate", async (t) => {
+  const { db, project } = setup(t);
+  const policy = defaultPolicy("test");
+  const sha = "a".repeat(40);
+  const card = insertCard(db, { project_id: project, source_key: "1", title: "Review", url: `https://github.com/${repo}/issues/1` }, start, "test");
+  setCardStage(db, card, { stage: "review", waiting_on: "agent", at: start, actor: "test" });
+  setCardPullRequest(db, card, { pr_number: 7, head_sha: sha });
+  const run = reserveRun(db, { card_id: card, kind: "review", base_sha: sha, deadline_at: start + 100 }, start);
+  transitionRun(db, run.id, "starting", start, "test");
+  transitionRun(db, run.id, "running", start, "test");
+
+  let status = 200;
+  let time = start;
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === issuesPath) return Response.json([issue(1)]);
+    assert.ok(url.pathname.endsWith("/pulls/7"), url.pathname);
+    return status === 404 ? new Response(null, { status }) : Response.json({ number: 7, state: "open", head: { sha } });
+  });
+  const sync = () => syncProjectTasks(db, project, source, {
+    at: ++time, applyFact: (fact) => applyTaskFact(db, fact, time, policy),
+  });
+  await sync();
+  status = 404;
+  assert.ok(!(await sync()).some(({ fact }) => fact.kind === "PullRequestObserved"));
+  assert.equal(getCard(db, card)?.task_pull_request, JSON.stringify([7, "open", sha]));
+  const { launch_key } = run;
+  assert.equal(applyFact(db, {
+    type: "RunReported", card_id: card, launch_key, result: { verdict: "approve", reviewed_sha: sha, findings: [] },
+  }, ++time, policy, "agent").reason, "applied");
+  assert.equal(getCard(db, card)?.stage, "merge");
+
+  status = 200;
+  await sync();
+  assert.equal(getCard(db, card)?.task_pull_request, JSON.stringify([7, "open", sha]));
+  assert.equal(db.prepare("SELECT kind FROM needs_owner WHERE resolved_at IS NULL AND card_id = ?").get(card)?.kind, "ready_to_merge");
+
+  status = 404;
+  assert.ok(!(await sync()).some(({ fact }) => fact.kind === "PullRequestObserved"), "200 reset the prior miss");
+  const second = await sync();
+  assert.ok(second.some(({ fact }) => fact.kind === "PullRequestObserved" && fact.state === "missing"));
+  assert.equal(getCard(db, card)?.task_pull_request, JSON.stringify([7, "missing", null]));
 });

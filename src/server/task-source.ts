@@ -12,8 +12,8 @@ export function storedTaskSource(db: Db, keys: Pick<ReturnType<typeof createKeyS
   }, { fetch: fetcher });
 
   return {
-    async readChanges(repo, cursor, targets, signal) {
-      if (getSecretRevision(db, name) !== undefined) return source.readChanges(repo, cursor, targets, signal);
+    async readChanges(repo, cursor, targets, signal, remainingMs) {
+      if (getSecretRevision(db, name) !== undefined) return source.readChanges(repo, cursor, targets, signal, remainingMs);
       return { cursor: cursor ?? { since: null, validators: {} }, issues: [], unavailable: [], pullRequests: [] };
     },
     findComment: (...args) => source.findComment(...args),

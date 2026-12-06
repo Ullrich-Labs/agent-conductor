@@ -510,6 +510,7 @@ export type NoChangeReason =
   | "resolved"
   | "invalid_option"
   | "pull_request_changed"
+  | "pull_request_head_unavailable"
   | "link_option"
   | "batch_mismatch"
   | "batch_finished"

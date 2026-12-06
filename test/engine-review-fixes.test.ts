@@ -679,3 +679,22 @@ test("E28: the rule-test contract rejects selection A after the observed head mo
   }, 110, policy);
   assert.ok(accepted.changes.some((change) => change.kind === "move_card_stage" && change.toStage === "review"));
 });
+
+test("E31: the rule-test contract refuses head-dependent choices with a null head", () => {
+  const policy = makePolicy();
+  for (const [kind, option, stage] of [
+    ["ready_to_merge", "send_back", "merge"],
+    ["pr_closed", "continue_new_pr", "review"],
+  ] as const) {
+    const card = makeCard({ stage, prNumber: 8, headSha: HEAD_A, observedPr: [8, "missing", null],
+      hold: "owner", holdReason: kind });
+    const view = makeView({ card, openNeedsOwner: [{
+      id: 10, cardId: card.id, batchId: null, kind, reason: "Awaiting a decision", recommendedAction: option,
+      options: [option], openedAt: 100, resolvedAt: null,
+    }] });
+    const refused = apply(view, {
+      kind: "OwnerDecision", needsOwnerId: 10, option, userId: 1, pullRequest: { number: 8, headSha: null },
+    }, 110, policy);
+    assert.deepEqual(refused, { reason: "pull_request_head_unavailable", changes: [] });
+  }
+});

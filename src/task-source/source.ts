@@ -3,6 +3,10 @@ export interface TaskCursor {
   since: number | null;
   /** Provider-owned conditional request metadata. Commit only with the observations. */
   validators: Readonly<Record<string, string>>;
+  /** Attached pull requests that returned missing on the last committed poll. */
+  missingPullRequests?: readonly number[];
+  /** Retry times for failed ancestry comparisons of this repository. */
+  compareRetryAt?: Readonly<Record<string, number>>;
 }
 
 export type TaskState = "open" | "closed";
@@ -62,7 +66,8 @@ export interface TaskTargets {
 }
 
 export interface TaskSource {
-  readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal): Promise<TaskSourceBatch>;
+  readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal,
+    remainingMs?: () => number): Promise<TaskSourceBatch>;
   /** A marker identifies one outbox action. Use the same marker for lookup and every delivery attempt. */
   findComment(repo: string, issue: number, marker: string, signal?: AbortSignal): Promise<number | null>;
   postComment(repo: string, issue: number, body: string, marker: string, signal?: AbortSignal): Promise<void>;

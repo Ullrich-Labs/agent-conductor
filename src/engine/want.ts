@@ -224,11 +224,25 @@ export function decisionPullRequest(view: View, kind: NeedKind, option: string):
     const observed = observedPullRequest(card);
     return { number, headSha: observed?.number === number ? observed.headSha : null };
   }
-  if ((kind === "ready_to_merge" && option === "send_back") || (kind === "pr_closed" && option === "continue_new_pr")) {
+  if ((kind === "ready_to_merge" && (option === "send_back" || option === "merge_on_github")) ||
+      (kind === "pr_closed" && option === "continue_new_pr")) {
     const missing = card.task_pull_request === JSON.stringify([card.pr_number, "missing", null]);
     return { number: card.pr_number, headSha: missing ? null : card.head_sha };
   }
   return undefined;
+}
+
+export function decisionHeadAvailable(view: View, kind: NeedKind, option: string): boolean {
+  if (option === "review_current_head") return publicationReviewHead(view) !== null;
+  if (option === "send_back" || option === "merge_on_github" || option === "continue_new_pr" || option === "rerun_fix") {
+    const target = decisionPullRequest(view, kind, option);
+    return target?.number != null && target.headSha !== null;
+  }
+  if (option === "check_publication") {
+    // This checks the immutable commit named in the entry, even when the PR has no observed head.
+    return view.runs.some((run) => run.id === view.card?.publication_run_id && run.head_sha !== null);
+  }
+  return true;
 }
 
 /** An explicit hold can be released when there is no entry to decide. */

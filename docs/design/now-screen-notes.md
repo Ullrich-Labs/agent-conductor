@@ -62,6 +62,7 @@ One line each, with the reason.
 19. Card actions add `release_hold` via `POST /api/cards/{id}/command` so an operator can resume a held card without spending or granting another attempt.
 20. Publication entries offer Review the current head once an open PR is observed, so the owner can explicitly adopt a revised head.
 21. Decisions on a PR send the number and head shown at selection time so a stale decision can be rejected with HTTP 409.
+22. Current-head choices are hidden when the PR head is unavailable so the owner can decide only after a head is observed.
 
 ## Server configuration
 

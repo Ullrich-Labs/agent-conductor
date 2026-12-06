@@ -72,6 +72,9 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold, 
         (result.reason === "resolved" && fact.type === "OwnerDecision" && fact.pull_request !== undefined)) {
       refuse(409, "The pull request changed since you looked. Refresh the card before deciding.", "pullRequest");
     }
+    if (result.reason === "pull_request_head_unavailable") {
+      refuse(422, "This option requires a known pull request head.", "pullRequest");
+    }
     if (result.reason === "invalid_option") refuse(422, "That option is unavailable.", "optionId");
     if (result.reason === "batch_mismatch" || result.reason === "no_card") refuse(404, "No batch or card with that id.");
     refuse(409, "The current state no longer allows this command.");

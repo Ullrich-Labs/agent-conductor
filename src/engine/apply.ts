@@ -10,6 +10,7 @@ import { LINK_OPTIONS, NEED_OPTIONS } from "./policy.ts";
 import {
   canReleaseHold,
   canonical,
+  decisionHeadAvailable,
   decisionPullRequest,
   exhaustion,
   isFinalStage,
@@ -1034,9 +1035,11 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
   if (typeof fact.option !== "string" || !need.options.includes(fact.option)) return "invalid_option";
   if (LINK_OPTIONS.includes(fact.option)) return "link_option";
   if (need.card_id !== null && d.card === null) return "no_card";
-  const displayed = decisionPullRequest(d.view(), need.kind, fact.option);
+  const view = d.view();
+  const displayed = decisionPullRequest(view, need.kind, fact.option);
   if (displayed !== undefined && (fact.pull_request?.number !== displayed.number ||
       fact.pull_request.headSha !== displayed.headSha)) return "pull_request_changed";
+  if (!decisionHeadAvailable(view, need.kind, fact.option)) return "pull_request_head_unavailable";
   const by = fact.user_id ?? null;
   const open = openRunOf(d.runs);
   const option = fact.option;
