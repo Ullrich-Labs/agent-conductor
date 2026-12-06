@@ -202,8 +202,14 @@ test("a failing migration leaves no trace", (t) => {
   assert.throws(() => openDatabase(":memory:", { migrations: [{ ...MIGRATIONS[0]!, version: 2 }] }), /count up from 1/);
 });
 
+function backupDir(directory: string, database: string): string {
+  return join(directory, database + ".migration-backups");
+}
+
 function backups(directory: string, database: string): string[] {
-  return readdirSync(directory).filter((name) => name.startsWith(`${database}.pre-migration-`)).sort();
+  const location = backupDir(directory, database);
+  return readdirSync(location).filter((name) => name.startsWith(`${database}.pre-migration-`) &&
+    name.endsWith(".db") && !name.endsWith(".pending.db")).sort();
 }
 
 test("a pending upgrade keeps a private snapshot of the old schema and committed WAL data", (t) => {
@@ -222,7 +228,7 @@ test("a pending upgrade keeps a private snapshot of the old schema and committed
   const added = backups(dir, "app.db").filter((name) => !existing.includes(name));
   assert.equal(added.length, 1);
   assert.match(added[0]!, /pre-migration-\d{4}-\d{2}-\d{2}T.*Z-/);
-  const snapshot = join(dir, added[0]!);
+  const snapshot = join(backupDir(dir, "app.db"), added[0]!);
   assert.equal(statSync(snapshot).mode & 0o777, 0o600);
   const restored = new DatabaseSync(snapshot, { readOnly: true });
   try {
@@ -243,69 +249,97 @@ test("migration snapshots retain the default three or the configured count for t
   const unrelated = join(dir, "other.db");
   openDatabase(unrelated, { migrations: MIGRATIONS.slice(0, 1) }).close();
   const unrelatedBackups = backups(dir, "other.db");
+  openDatabase(file, { migrations: MIGRATIONS.slice(0, 1) }).close();
   const manual = [
     "app.db.pre-migration-manual.db",
     `app.db.pre-migration-2000-01-01T00-00-00.000Z-${"a".repeat(36)}.db`,
     "app.db.pre-migration-2000-01-01T00-00-00.000Z-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.db",
   ];
-  for (const name of manual) writeFileSync(join(dir, name), "");
+  for (const name of manual) writeFileSync(join(backupDir(dir, "app.db"), name), "");
   const generated = () => backups(dir, "app.db").filter((name) => !manual.includes(name));
-  for (let version = 1; version <= 4; version++) {
+  for (let version = 2; version <= 4; version++) {
     openDatabase(file, { migrations: MIGRATIONS.slice(0, version) }).close();
   }
   assert.equal(generated().length, 3);
   openDatabase(file, { migrationBackupKeep: 1 }).close();
   assert.equal(generated().length, 1);
-  const latest = new DatabaseSync(join(dir, generated()[0]!), { readOnly: true });
+  const latest = new DatabaseSync(join(backupDir(dir, "app.db"), generated()[0]!), { readOnly: true });
   try {
     assert.deepEqual(rows(latest, "SELECT MAX(version) AS version FROM schema_migration"), [{ version: 4 }]);
   } finally {
     latest.close();
   }
   assert.deepEqual(backups(dir, "other.db"), unrelatedBackups);
-  for (const name of manual) assert.ok(existsSync(join(dir, name)), name);
+  for (const name of manual) assert.ok(existsSync(join(backupDir(dir, "app.db"), name)), name);
 });
 
-test("startup reclaims interrupted migration staging and keeps the retained snapshot and manual files", (t) => {
+test("startup reports and preserves manually named files in old staging directories", (t) => {
   const dir = tempDir(t);
   const file = join(dir, "app.db");
   openDatabase(file).close();
-  const retained = backups(dir, "app.db");
-  assert.equal(retained.length, 1);
+  const [retained] = backups(dir, "app.db");
+  assert.ok(retained);
 
-  // An interrupted start had already linked the snapshot into its final name.
   const linked = join(dir, ".migration-backup-Ab1234");
   mkdirSync(linked, 0o700);
-  linkSync(join(dir, retained[0]!), join(linked, "snapshot.db"));
+  const legacyRetained = join(dir, retained);
+  linkSync(join(backupDir(dir, "app.db"), retained), legacyRetained);
+  linkSync(legacyRetained, join(linked, "snapshot.db"));
+  writeFileSync(join(linked, "snapshot.db-wal"), "operator WAL");
 
-  // Another interruption left an unfinished snapshot before it was linked.
   const partial = join(dir, ".migration-backup-app.db.Zt5678");
   mkdirSync(partial, 0o700);
-  writeFileSync(join(partial, "snapshot.db"), "");
+  writeFileSync(join(partial, "snapshot.db"), "operator snapshot");
 
-  const otherDatabase = join(dir, ".migration-backup-other.db.Aa1234");
-  mkdirSync(otherDatabase, 0o700);
-  writeFileSync(join(otherDatabase, "snapshot.db"), "");
-
-  const manual = [
-    join(dir, ".migration-backup-Ab1234-extra"),
-    join(dir, ".migration-backup-app.db.Zt5678-extra"),
-    join(dir, ".migration-backup-app.db.Bb3456"),
-  ];
-  for (const folder of manual) {
-    mkdirSync(folder, 0o700);
-    writeFileSync(join(folder, "notes.txt"), "keep");
-  }
-  writeFileSync(join(manual[1]!, "snapshot.db"), "keep");
-
+  const warn = t.mock.method(console, "warn", () => {});
   openDatabase(file).close();
-  assert.equal(existsSync(linked), false);
-  assert.equal(existsSync(partial), false);
-  assert.deepEqual(backups(dir, "app.db"), retained);
-  assert.equal(statSync(join(dir, retained[0]!)).nlink, 1);
-  assert.ok(existsSync(join(otherDatabase, "snapshot.db")));
-  assert.ok(existsSync(join(manual[1]!, "snapshot.db")));
-  for (const folder of manual) assert.ok(existsSync(join(folder, "notes.txt")));
+  assert.ok(existsSync(legacyRetained));
+  assert.ok(existsSync(join(linked, "snapshot.db")));
+  assert.ok(existsSync(join(linked, "snapshot.db-wal")));
+  assert.ok(existsSync(join(partial, "snapshot.db")));
+  assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [
+    ["Migration backup leftovers require operator review."],
+  ]);
+});
+
+test("retention keeps filenames with impossible timestamps even when the limit is one", (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, "app.db");
+  openDatabase(file, { migrations: MIGRATIONS.slice(0, 1) }).close();
+  const manual = ["2000-99-01T00-00-00.000Z", "2001-02-29T00-00-00.000Z", "2000-01-01T24-00-00.000Z"]
+    .map((stamp) => `app.db.pre-migration-${stamp}-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.db`);
+  for (const name of manual) writeFileSync(join(backupDir(dir, "app.db"), name), "manual");
+  openDatabase(file, { migrationBackupKeep: 1 }).close();
+  const names = backups(dir, "app.db");
+  for (const name of manual) assert.ok(names.includes(name), name);
+  assert.equal(names.filter((name) => !manual.includes(name)).length, 1);
+});
+
+test("restart deletes only generated pending files in its own backup directory", (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, "app.db");
+  openDatabase(file).close();
+  const location = backupDir(dir, "app.db");
+  const [retained] = backups(dir, "app.db");
+  assert.ok(retained);
+  const stem = retained.slice(0, -".db".length);
+  const staged = [".pending.db", ".pending.db-journal", ".pending.db-wal", ".pending.db-shm"]
+    .map((suffix) => stem + suffix);
+  for (const name of staged) writeFileSync(join(location, name), "interrupted");
+
+  const manual = ["snapshot.db", "snapshot.db-wal", stem + ".pending.db-notes", stem + ".pending.DB",
+    "app.db.pre-migration-2001-02-29T00-00-00.000Z-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.pending.db"];
+  for (const name of manual) writeFileSync(join(location, name), "manual");
+  const elsewhere = join(dir, staged[0]!);
+  writeFileSync(elsewhere, "outside");
+
+  const warn = t.mock.method(console, "warn", () => {});
+  openDatabase(file).close();
+  assert.deepEqual(readdirSync(location).sort(), [...manual, retained].sort());
+  assert.ok(existsSync(elsewhere));
+  assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [
+    ["Migration backup leftovers require operator review."],
+  ]);
 });
 
 test("directory sync failure stops migration before pruning any earlier snapshot", (t) => {
@@ -325,10 +359,13 @@ test("directory sync failure stops migration before pruning any earlier snapshot
   });
   syncBuiltinESMExports();
   try {
-    assert.throws(() => openDatabase(file, { migrationBackupKeep: 1 }), {
-      message: /pre-migration database backup failed/,
-      cause: failure,
-    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.throws(() => openDatabase(file, { migrationBackupKeep: 1 }), {
+        message: /pre-migration database backup failed/,
+        cause: failure,
+      });
+      assert.deepEqual(readdirSync(backupDir(dir, "app.db")), [earlier]);
+    }
   } finally {
     mock.mock.restore();
     syncBuiltinESMExports();
@@ -336,7 +373,7 @@ test("directory sync failure stops migration before pruning any earlier snapshot
   const unchanged = new DatabaseSync(file, { readOnly: true });
   try {
     assert.deepEqual(rows(unchanged, "SELECT version FROM schema_migration"), [{ version: 1 }]);
-    assert.ok(existsSync(join(dir, earlier)));
+    assert.ok(existsSync(join(backupDir(dir, "app.db"), earlier)));
   } finally {
     unchanged.close();
   }
@@ -344,7 +381,7 @@ test("directory sync failure stops migration before pruning any earlier snapshot
 
 test("a snapshot write failure refuses the upgrade and leaves the existing database intact", (t) => {
   const dir = tempDir(t);
-  // The database name fits the filesystem limit but the timestamped snapshot name does not.
+  // The database and backup directory names fit, but the timestamped filename does not.
   const file = join(dir, "a".repeat(215) + ".db");
   const existing = new DatabaseSync(file);
   existing.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('before')");
@@ -358,7 +395,7 @@ test("a snapshot write failure refuses the upgrade and leaves the existing datab
   } finally {
     unchanged.close();
   }
-  assert.ok(!readdirSync(dir).some((name) => name.startsWith(".migration-backup-")));
+  assert.deepEqual(readdirSync(backupDir(dir, "a".repeat(215) + ".db")), []);
 });
 
 test("a later migration failure rolls back the whole upgrade and keeps the pre-upgrade snapshot", (t) => {
