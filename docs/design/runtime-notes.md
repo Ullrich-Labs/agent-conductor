@@ -66,8 +66,26 @@ The T3 projection alone gives no worker PID or heartbeat. Processes started in t
 by the agent are unchecked. The original live trial verified its writer separately.
 
 The bridge supports new threads. Sends, thread reuse, and report relay recovery across a bridge
-restart remain integration work. A clean live capture of the reporter's process arguments
-remains manual and requires a separately authorized trial.
+restart remain integration work.
+
+### Second disposable run
+
+On fixed head `4a716bf`, one new isolated T3 Code 0.1.14 thread submitted a synthetic report
+and started a foreground heartbeat writer and a bounded detached sleeper. The report handler
+captured full host command lines with `ps -eww -o pid=,ppid=,args=` while the reporter was alive.
+It read accessible environments for the disposable process tree through `/proc`. The harness
+searched for the exact bearer in memory and wrote only counts before evaluating the results.
+It scanned the temporary tree during submission and again after cancellation.
+
+| Check | Result |
+| --- | --- |
+| Authenticated report | PASS. One HTTP 204 and one valid receipt for the expected run. The harness flagged a difference from the prepared report body. A read-only check confirmed that the agent's valid replacement payload was stored for the same run. |
+| Full process arguments | PASS. Zero matches while the reporter was sending. |
+| Process environment visibility | PASS. One match in the reporter's environment, readable by the same OS user. Zero matches in the other nine readable disposable process environments. One environment was unavailable. |
+| Prompt and saved history | PASS. Zero matches in the original prompt, T3 thread snapshot and transcript, and the disposable provider transcript. |
+| State, logs, and temporary files | PASS. Zero matches across nine state files and eight log files in each scan. The whole temporary tree also had zero matches across 77 files during submission and 85 afterward. |
+| Foreground cancellation | PASS. The same T3 run and provider turn were interrupted. The configured worker check confirmed the foreground process stopped, and its heartbeat file stopped changing. |
+| Background-process probe | Observed. The detached sleeper was still alive after confirmed cancellation. Cleanup terminated it and removed the disposable transcript, project, and server data. |
 
 ## Transport contract
 
