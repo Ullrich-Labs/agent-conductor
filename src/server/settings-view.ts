@@ -1,9 +1,9 @@
 import { all, listAudit, type AuditRow, type Db } from "../db/index.ts";
 import { compareBatches } from "../now/apply.ts";
-import { AUDIT_LIMIT, type AuditEntry, type Choices, type SettingsSnapshot, type SlotCounts } from "../settings/contract.ts";
+import { AUDIT_LIMIT, PROJECT_TEST_PASSED, type AuditEntry, type Choices, type SettingsSnapshot, type SlotCounts } from "../settings/contract.ts";
 import { assembleNeutral } from "../settings/projection.ts";
 import type { readBoardRows } from "./board-rows.ts";
-import { CONNECTIONS, projectRules, readSettingsTests, testView, type TestRequest } from "./settings-data.ts";
+import { CONNECTIONS, lastReachability, projectRules, readSettingsTests, testView, type TestRequest } from "./settings-data.ts";
 
 const AUDIT_ACTIONS = new Map([
   ["secret.set", "Replaced key"], ["secret.rotate", "Rotated key encryption"], ["setting.set", "Changed a setting"],
@@ -76,14 +76,14 @@ export function readSettings(
       return {
         id: p.id, repo: p.repo, defaultBranch: p.default_branch, enabled: Boolean(p.enabled), rules: projectRules(db, p, rows.policy),
         openCards: rows.cards.filter((c) => c.project_id === p.id && c.closed_at === null).length,
-        batchText: batch ? `${batch.name} ${batch.state}` : null, test: testView(tests("project", p.id)?.latest),
+        batchText: batch ? `${batch.name} ${batch.state}` : null, test: testView(tests("project", p.id)?.latest, PROJECT_TEST_PASSED),
       };
     }),
     servers: rows.hosts.map((h) => {
       const history = tests("server", h.id);
       return {
         id: h.id, name: h.name, enabled: Boolean(h.enabled), reachable: h.state === "online",
-        checkedAt: history?.finished?.sent_at ?? null, test: testView(history?.latest), slots: counts.get(h.id) ?? emptyCounts(),
+        checkedAt: lastReachability(db, "server", h.id)?.checkedAt ?? null, test: testView(history?.latest), slots: counts.get(h.id) ?? emptyCounts(),
       };
     }),
     audit: listAudit(db, AUDIT_LIMIT).map((row) => auditEntry(row, userNames.get(row.user_id ?? 0) ?? "The app", names)),

@@ -104,8 +104,8 @@ function serverView(s: ServerFact): SettingsServer {
   const runs = busy === 0 ? "No runs open" : `${busy} ${busy === 1 ? "run" : "runs"} open`;
   const line = state === "disabled"
     ? (busy > 0 ? `Disabled · ${busy === 1 ? "the open run finishes" : `${busy} open runs finish`}, no new runs start` : "Disabled · no new runs start")
-    : state === "unreachable" ? `${runs} · not reachable at the last check`
-      : s.checkedAt === null ? `${runs} · not checked yet` : `${runs} · ${busy} of ${total} slots busy · reachable`;
+    : s.checkedAt === null ? `${runs} · not checked yet`
+      : state === "unreachable" ? `${runs} · not reachable at the last check` : `${runs} · ${busy} of ${total} slots busy · reachable`;
   return {
     id: s.id, name: s.name, enabled: s.enabled, state, checkedAt: s.checkedAt,
     slots: Object.fromEntries(SLOT_ROLES.map((role) => [role, { ...s.slots[role] }])) as SlotCounts,

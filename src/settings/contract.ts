@@ -9,6 +9,7 @@ export type Role = "viewer" | "operator" | "admin";
 
 export const SLOT_ROLES: readonly SlotRole[] = ["worker", "reviewer", "gate"];
 export const AUDIT_LIMIT = 50;
+export const PROJECT_TEST_PASSED = "The GitHub key can read issues in this repository.";
 
 export interface SettingsSnapshot {
   boot: string;

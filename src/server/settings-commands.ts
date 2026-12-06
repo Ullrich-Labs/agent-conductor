@@ -215,8 +215,8 @@ export function finishSettingsTest(db: Db, id: number, outcome: TestOutcome, at:
   if (!moveOutbox(db, id, row.state, passed ? "sent" : "failed", {
     sent_at: finishedAt, last_error: passed ? null : outcome,
   })) return;
-  if (passed && request.target === "server" && typeof request.id === "number") {
-    setHostState(db, request.id, "online");
+  if ((passed || outcome === "unreachable") && request.target === "server" && typeof request.id === "number") {
+    setHostState(db, request.id, passed ? "online" : "offline");
   }
   return request.commandId;
 }

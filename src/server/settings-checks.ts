@@ -1,12 +1,12 @@
-import type { KeyTest } from "../auth/index.ts";
-import { checkT3CodeHealth } from "../runtime/index.ts";
+import type { KeyProbe } from "../auth/index.ts";
+import { probeT3CodeHealth } from "../runtime/index.ts";
 import { GitHubTaskSource } from "../task-source/index.ts";
 
 export interface SettingsChecks {
-  github: KeyTest;
-  project: (repo: string) => KeyTest;
-  runtime?: KeyTest;
-  server?: (name: string) => KeyTest;
+  github: KeyProbe;
+  project: (repo: string) => KeyProbe;
+  runtime?: KeyProbe;
+  server?: (name: string) => KeyProbe;
 }
 
 function configuredEndpoint(value: string | undefined): URL | undefined {
@@ -22,24 +22,17 @@ function configuredEndpoint(value: string | undefined): URL | undefined {
 export function createSettingsChecks(env: NodeJS.ProcessEnv, fetcher: typeof fetch = fetch): SettingsChecks {
   const runtime = configuredEndpoint(env.APP_T3CODE_HEALTH_URL);
   const server = configuredEndpoint(env.APP_T3CODE_SERVER_HEALTH_URL);
-  const github = (repo?: string): KeyTest => (bytes) => new GitHubTaskSource(Buffer.from(bytes).toString(), { fetch: fetcher }).checkAccess(repo);
+  const github = (repo?: string): KeyProbe => (bytes) => {
+    let source: GitHubTaskSource;
+    try {
+      source = new GitHubTaskSource(new TextDecoder().decode(bytes), { fetch: fetcher });
+    } catch {
+      return "credentials_error";
+    }
+    return source.checkAccess(repo);
+  };
 
-  function probe(endpoint: URL): KeyTest {
-    return async (bytes) => {
-      const health = await checkT3CodeHealth({
-        async checkHealth() {
-          const response = await fetcher(endpoint, {
-            redirect: "error",
-            headers: { authorization: `Bearer ${Buffer.from(bytes).toString()}` },
-            signal: AbortSignal.timeout(10_000),
-          });
-          await response.body?.cancel();
-          return response.ok;
-        },
-      });
-      return health.available;
-    };
-  }
+  const probe = (endpoint: URL): KeyProbe => (bytes) => probeT3CodeHealth(endpoint, new TextDecoder().decode(bytes), fetcher);
 
   return {
     github: github(),

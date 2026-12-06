@@ -1,4 +1,4 @@
-import { all, getSettingValue, type Db, type ProjectRow } from "../db/index.ts";
+import { all, getSettingValue, one, type Db, type ProjectRow } from "../db/index.ts";
 import type { Policy } from "../engine/index.ts";
 import type { Choices, ConnectionView, RulesDefaults, TestTarget, TestView } from "../settings/contract.ts";
 
@@ -40,6 +40,9 @@ export interface TestRequest {
 const TEST_MESSAGES = {
   passed: "The check passed.",
   failed: "The check failed.",
+  unreachable: "The endpoint is unreachable.",
+  credentials_error: "The endpoint rejected the credentials.",
+  configuration_error: "Check the endpoint or target configuration.",
   test_timeout: "The check timed out.",
   runtime_not_connected: "The agent runtime is not connected. Configure its health endpoint.",
   server_check_not_connected: "Configure the runtime’s server health endpoint to test this server.",
@@ -77,12 +80,21 @@ export function readSettingsTests(db: Db) {
   return (target: TestTarget, id: number | string) => byTarget.get(`${target}:${id}`);
 }
 
-export function testView(row: TestRow | null | undefined): TestView | null {
+/** A credential error or a queue timeout cannot replace the last reachability observation. */
+export function lastReachability(db: Db, target: "server" | "connection", id: number | string) {
+  return one<{ available: 0 | 1; checkedAt: number }>(db, `SELECT state = 'sent' AS available, sent_at AS checkedAt
+    FROM outbox WHERE kind = 'settings_test' AND sent_at IS NOT NULL
+      AND json_extract(payload, '$.target') = :target AND json_extract(payload, '$.id') = :id
+      AND (state = 'sent' OR last_error = 'unreachable')
+    ORDER BY id DESC LIMIT 1`, { target, id });
+}
+
+export function testView(row: TestRow | null | undefined, success: string = TEST_MESSAGES.passed): TestView | null {
   if (!row) return null;
   if (row.sent_at === null) return { state: "running", startedAt: row.created_at, finishedAt: null, text: "Testing…" };
   return {
     state: row.state === "sent" ? "passed" : "failed", startedAt: row.created_at, finishedAt: row.sent_at,
-    text: row.state === "sent" ? TEST_MESSAGES.passed
+    text: row.state === "sent" ? success
       : row.last_error && Object.hasOwn(TEST_MESSAGES, row.last_error)
         ? TEST_MESSAGES[row.last_error as TestOutcome] : TEST_MESSAGES.failed,
   };

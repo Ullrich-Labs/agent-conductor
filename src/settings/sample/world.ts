@@ -1,6 +1,6 @@
 // Sample facts and scripted replies for the Settings screens.
 import {
-  AUDIT_LIMIT, ROLE_COMMANDS, ROLE_DENIED, SLOT_ROLES, type Choices, type CommandName,
+  AUDIT_LIMIT, PROJECT_TEST_PASSED, ROLE_COMMANDS, ROLE_DENIED, SLOT_ROLES, type Choices, type CommandName,
   type Role, type RulesDefaults, type SettingsCommand, type SettingsMessage, type SettingsSnapshot, type SlotCounts,
   type SlotRole, type TestTarget,
 } from "../contract.ts";
@@ -275,7 +275,7 @@ function finishTest(w: SettingsWorld, target: TestTarget,
     const p = fact as ProjectFact;
     const github = w.connections.find((c) => c.kind === "github");
     failed = github && connectionState(github) === "not_set_up" ? "Connect GitHub first." : p.failText;
-    passed = `The GitHub key can read and write issues in ${p.repo}.`;
+    passed = PROJECT_TEST_PASSED;
   } else {
     const c = fact as ConnectionFact;
     failed = c.failText;

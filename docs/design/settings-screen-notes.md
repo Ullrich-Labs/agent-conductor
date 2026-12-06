@@ -52,12 +52,15 @@ npm run dev:sample          # builds, then serves the app on 127.0.0.1, port 431
   A replacement revision distinguishes two writes in the same millisecond. It stays server-side.
 - Test commands write a `settings_test` action to the existing outbox with the target and optional
   command id. The startup worker resumes pending checks and checks GitHub authentication or project
-  issue read access without writing to GitHub. A project test verifies read access only.
+  issue read access. The connection check accepts user credentials and GitHub App installation
+  tokens. A project test reports issue read access.
 - Set `APP_T3CODE_HEALTH_URL` to the T3 Code bridge’s authenticated GET health endpoint. A 2xx response
   means ready. The optional `APP_T3CODE_SERVER_HEALTH_URL` takes a `server` query parameter and uses the
   same response convention. Use HTTPS or loopback HTTP. The worker reports a missing health endpoint
   as a configuration issue and uses a ten-second timeout for a request. A queued check still
   unfinished after 60 seconds expires at the next heartbeat. Both updates carry the command id.
+- A successful probe or confirmed outage updates the server or runtime reachability shown on Now.
+  Credential and configuration errors have their own result text and preserve reachability.
 - Connection test state is based on the key revision verified by the test. A test result is kept
   for display if the key was replaced while it ran. That result cannot establish connectivity
   for the replacement key.

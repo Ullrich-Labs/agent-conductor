@@ -113,7 +113,7 @@ interface SettingsProject {
   enabled: boolean;
   rules: RulesDefaults;
   line: string;                  // "4 cards open · Batch 7 running", written by the server
-  test: TestView | null;         // can the GitHub key read and write this repository?
+  test: TestView | null;         // can the GitHub key read issues in this repository?
   commands: CommandView[];       // "test", "project.edit"
 }
 
@@ -125,6 +125,8 @@ interface RulesDefaults {
 }
 ```
 
+A project test verifies issue read access. The passing result says that the GitHub key can read issues in the repository.
+
 The rules editor (routing by size and risk) is not part of slice 1; these are the project's plain defaults.
 
 ### 2.3 Servers
@@ -135,7 +137,7 @@ interface SettingsServer {
   name: string;
   enabled: boolean;
   state: "ok" | "unreachable" | "disabled";    // as on the Now screen
-  checkedAt: Ms | null;          // the latest reachability check
+  checkedAt: Ms | null;          // the latest reachability observation
   slots: Record<SlotRole, { total: number; busy: number }>;   // total: not retired; busy: open leases
   line: string;                  // "2 runs open · reachable over SSH", written by the server
   test: TestView | null;         // the latest reachability test started from this screen
@@ -143,7 +145,11 @@ interface SettingsServer {
 }
 ```
 
-### 2.4 Audit log
+#A successful reachability test marks the server reachable. A connection refusal, network timeout,
+or service-unavailable response marks it unreachable. Credential and configuration errors leave
+the last reachability state and timestamp in place. The test text explains the outcome.
+
+## 2.4 Audit log
 
 ```ts
 interface AuditEntry {

@@ -1,4 +1,4 @@
-import type { createKeyStore, KeyTest } from "../auth/index.ts";
+import type { createKeyStore, KeyProbe } from "../auth/index.ts";
 import { getHost, getProject, getSecretRevision, moveOutbox, one, type Db, type Synchronous } from "../db/index.ts";
 import { CONNECTIONS, type TestOutcome, type TestRequest, type TestRow } from "./settings-data.ts";
 import type { SettingsChecks } from "./settings-checks.ts";
@@ -22,7 +22,7 @@ export function createSettingsWorker(db: Db, options: {
 
   async function check(request: TestRequest): Promise<TestOutcome> {
     const { target, id } = request;
-    let check: KeyTest | undefined;
+    let check: KeyProbe | undefined;
     let name: string;
     if (target === "connection" && id === "github") {
       name = CONNECTIONS[0].secretName;
@@ -48,8 +48,8 @@ export function createSettingsWorker(db: Db, options: {
     if (!keys || getSecretRevision(db, name) === undefined) return "key_unavailable";
     const result = await keys.testStored(name, check, request.keyRevision ?? undefined);
     if (result === "unset") return "key_unavailable";
-    if (result === "passed" || result === "superseded") return result;
-    return "failed";
+    if (result === "unknown" || result === "busy") return "failed";
+    return result;
   }
 
   async function drain(): Promise<void> {

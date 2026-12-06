@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type KeyTest, type MasterKeys } from "../auth/index.ts";
+import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type KeyProbe, type MasterKeys } from "../auth/index.ts";
 import { RequestError } from "../auth/http.ts";
 import { all, getSettingValue, type Db } from "../db/index.ts";
 import type { Choices } from "../settings/contract.ts";
@@ -31,7 +31,7 @@ export function createApp(db: Db, options: AppOptions) {
   const timezone = options.timezone ?? getSettingValue<string>(db, "display_timezone") ?? "UTC";
   const choices = options.choices ?? DEFAULT_CHOICES;
   const live = createLiveData(db, { now, timezone, choices, agentLink: options.agentLink });
-  const keyStore = options.masterKeys && createKeyStore(db, options.masterKeys, new Map<string, KeyTest | undefined>([
+  const keyStore = options.masterKeys && createKeyStore(db, options.masterKeys, new Map<string, KeyProbe | undefined>([
     [CONNECTIONS[0].secretName, options.settingsChecks?.github],
     [CONNECTIONS[1].secretName, options.settingsChecks?.runtime],
   ]), now);

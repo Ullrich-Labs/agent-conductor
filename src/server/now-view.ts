@@ -5,7 +5,7 @@ import { ACTIVITY_LIMIT } from "../now/apply.ts";
 import type { LiveStatus, NowSnapshot, RunView } from "../now/contract.ts";
 import { assembleNeutral, type WCard, type WRun } from "../now/projection.ts";
 import type { readBoardRows } from "./board-rows.ts";
-import { projectRules } from "./settings-data.ts";
+import { CONNECTIONS, lastReachability, projectRules } from "./settings-data.ts";
 
 export interface PublishedState {
   timezone: string;
@@ -82,6 +82,18 @@ function runFact(run: RunRow, slot: number | null, findings: WRun["findings"], l
   };
 }
 
+function runtimeHealth(db: Db, published: LiveStatus["runtimes"]): LiveStatus["runtimes"] {
+  const lastCheck = lastReachability(db, "connection", CONNECTIONS[1].id);
+  if (!lastCheck) return published;
+  const name = "T3 Code";
+  const runtimes = new Map(published.map((runtime) => [runtime.name, runtime]));
+  const previous = runtimes.get(name);
+  if (!previous || previous.checkedAt <= lastCheck.checkedAt) {
+    runtimes.set(name, { name, checkedAt: lastCheck.checkedAt, state: lastCheck.available ? "connected" : "down" });
+  }
+  return [...runtimes.values()];
+}
+
 /** The runtime may later supply a public thread link for its opaque reference. */
 export type AgentLink = (runtime: string, externalRef: string) => string | null;
 
@@ -99,7 +111,7 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
   }
 
   return assembleNeutral({
-    boot: "", seq: 0, now: 0, ...state,
+    boot: "", seq: 0, now: 0, ...state, runtimes: runtimeHealth(db, state.runtimes),
     policy: {
       gate: rows.policy.gate, merge: rows.policy.merge, maxFixRounds: rows.policy.max_fix_rounds,
       maxAttempts: { ...rows.policy.max_attempts, gate: 1, merge: 1, triage: 1 },

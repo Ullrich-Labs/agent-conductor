@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
 import {
   acquireLease, enqueueOutbox, getCard, getNeedsOwner, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOutboxInState,
@@ -18,6 +18,7 @@ import type { SettingsMessage, SettingsSnapshot } from "../src/settings/contract
 import { SETTINGS_SCENARIOS } from "../src/settings/sample/scenarios.ts";
 import { assemble as sampleSettings, CHOICES } from "../src/settings/sample/world.ts";
 import { dayStartAt } from "../src/server/now-view.ts";
+import { renderSettingsPage } from "../src/web/settings-view.ts";
 import { cursor, dispatch, fixture, ORIGIN, session } from "./support/server-http.ts";
 import { databaseNowWorld, seedNow, seedSettings } from "./support/server-worlds.ts";
 
@@ -486,4 +487,117 @@ test("startup consumes queued Settings tests and reports missing runtime configu
   assert.equal(calls[1].headers.get("authorization"), "Bearer " + secondValue);
   assert.ok(stream.messages<SettingsMessage>().some((m) => m.type === "change" && m.commandId === "restart"));
   assert.ok(stream.chunks.every((chunk) => !chunk.includes(firstValue) && !chunk.includes(secondValue)));
+});
+
+function settingsChecksFixture(t: TestContext, fetcher: typeof fetch, config: NodeJS.ProcessEnv, seed: (db: Db) => void) {
+  const db = openDatabase(":memory:");
+  let now = FIXED_CLOCK;
+  seed(db);
+  const admin = session(db, "checks-admin", "admin", now);
+  const material = randomBytes(32).toString("base64");
+  const app = createConfiguredApp(db, { origins: [ORIGIN], now: () => now }, {
+    ...config, APP_SECRET_KEYS: JSON.stringify({ 1: material }), APP_SECRET_KEY_VERSION: "1",
+  }, fetcher);
+  t.after(() => { app.close(); db.close(); });
+
+  return {
+    request: (path: string) => dispatch(app.handler, path, admin),
+    post: (body: unknown) => dispatch(app.handler, "/api/settings/command", { ...admin, method: "POST", body }),
+    advance: () => ++now,
+  };
+}
+
+test("confirmed outages and recovery update host and runtime reachability in Settings and Now", async (t) => {
+  let reply = (): Response => new Response(null, { status: 204 });
+  const settings = settingsChecksFixture(t, async () => reply(), {
+    APP_T3CODE_HEALTH_URL: ORIGIN + "/runtime-health",
+    APP_T3CODE_SERVER_HEALTH_URL: ORIGIN + "/server-health",
+  }, (db) => { insertHost(db, { name: "worker-one" }, FIXED_CLOCK, null); });
+  const replacement = randomBytes(24).toString("hex");
+  assert.equal((await settings.post({
+    command: "key.replace", connectionId: "runtime.t3code", key: "token", value: replacement,
+  })).statusCode, 202);
+
+  async function checks() {
+    const at = settings.advance();
+    assert.equal((await settings.post({ command: "test", target: "server", id: 1 })).statusCode, 202);
+    assert.equal((await settings.post({ command: "test", target: "connection", id: "runtime.t3code" })).statusCode, 202);
+    await new Promise<void>((done) => setImmediate(done));
+    const board = (await settings.request("/api/now")).json<NowSnapshot>();
+    const view = (await settings.request("/api/settings")).json<SettingsSnapshot>();
+    return { at, board, host: view.servers[0], runtime: view.connections.find((c) => c.id === "runtime.t3code")! };
+  }
+
+  function reachability(result: Awaited<ReturnType<typeof checks>>, serverState: "ok" | "unreachable", checkedAt: number) {
+    assert.equal(result.board.status.runtimes[0]?.state, serverState === "ok" ? "connected" : "down");
+    assert.equal(result.board.status.runtimes[0]?.checkedAt, checkedAt);
+    assert.equal(result.board.servers[0].state, serverState);
+    assert.equal(result.board.status.serversReachable, serverState === "ok" ? 1 : 0);
+    assert.equal(result.host.state, serverState);
+    assert.equal(result.host.checkedAt, checkedAt);
+  }
+
+  let current = await checks();
+  reachability(current, "ok", current.at);
+  const stream = await settings.request(cursor("now", current.board));
+  const lastReachable = current.at;
+  for (const [status, text] of [[401, /credentials/], [404, /configuration/]] as const) {
+    reply = () => new Response(null, { status });
+    current = await checks();
+    reachability(current, "ok", lastReachable);
+    assert.match(current.host.test?.text ?? "", text);
+    assert.match(current.runtime.test?.text ?? "", text);
+  }
+
+  const refused = new TypeError("Fetch failed", { cause: Object.assign(new Error("Hidden provider detail"), { code: "ECONNREFUSED" }) });
+  for (const unavailable of [
+    () => new Response(null, { status: 503 }),
+    () => { throw new DOMException("Hidden provider detail", "TimeoutError"); },
+    () => { throw refused; },
+  ]) {
+    reply = unavailable;
+    current = await checks();
+    reachability(current, "unreachable", current.at);
+    assert.equal(current.runtime.state, "failing");
+    assert.match(current.runtime.test?.text ?? "", /unreachable/);
+    assert.match(current.host.test?.text ?? "", /unreachable/);
+    assert.ok(!JSON.stringify(current).includes("Hidden provider detail"));
+
+    reply = () => new Response(null, { status: 204 });
+    current = await checks();
+    reachability(current, "ok", current.at);
+    assert.equal(current.runtime.state, "connected");
+  }
+  const messages = stream.messages<StreamMessage>();
+  assert.ok(messages.some((m) => m.type === "change" && m.ops.some((op) =>
+    op.op === "status.put" && op.status.runtimes[0]?.state === "down")));
+  assert.ok(messages.some((m) => m.type === "change" && m.ops.some((op) =>
+    op.op === "server.put" && op.server.state === "unreachable")));
+});
+
+test("a project check verifies issue reads and displays that scope on the Projects screen", async (t) => {
+  const requests: string[] = [];
+  const f = settingsChecksFixture(t, async (input, options) => {
+    assert.ok(input instanceof URL);
+    assert.equal(input.hostname, "api.github.com");
+    assert.equal(options?.method, "GET");
+    requests.push(input.pathname + input.search);
+    return Response.json([]);
+  }, {}, (db) => { insertProject(db, { name: "work", repo: "example/work" }, FIXED_CLOCK); });
+
+  assert.equal((await f.post({
+    command: "key.replace", connectionId: "github", key: "token", value: randomBytes(24).toString("hex"),
+  })).statusCode, 202);
+  assert.equal((await f.post({ command: "test", target: "project", id: 1 })).statusCode, 202);
+  await new Promise<void>((done) => setImmediate(done));
+  const s = (await f.request("/api/settings")).json<SettingsSnapshot>();
+  assert.deepEqual(requests, ["/repos/example/work/issues?per_page=1"]);
+  assert.equal(s.projects[0].test?.state, "passed");
+  const html = renderSettingsPage({
+    view: "board", state: s, connection: { kind: "live" }, now: FIXED_CLOCK, clockOffset: 0, section: "projects",
+    form: null, pending: new Map(), brand: "", sample: null,
+  });
+  assert.match(html, /Can read issues in this repository/i);
+  assert.match(html, /Test issue read access for work/);
+  assert.doesNotMatch(html, /read and write/i);
 });

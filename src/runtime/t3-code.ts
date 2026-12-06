@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import {
   RuntimeError, type AgentRuntime, type ReportReader, type RuntimeHandle, type RuntimeObservation,
   type RuntimeRun, type RuntimeStart, type RuntimeStatus,
@@ -71,6 +72,21 @@ export function checkT3CodeHealth(transport: Pick<T3CodeTransport, "checkHealth"
     if (typeof available !== "boolean") throw new RuntimeError("unclear");
     return { available };
   });
+}
+
+/** Probe a transport bridge while retaining the distinction between health and request errors. */
+export async function probeT3CodeHealth(endpoint: URL, bearer: string, fetcher: typeof fetch): Promise<CheckOutcome> {
+  try {
+    const response = await fetcher(endpoint, {
+      redirect: "manual",
+      headers: { authorization: `Bearer ${bearer}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    void response.body?.cancel().catch(() => undefined);
+    return checkHttpStatus(response.status);
+  } catch (error) {
+    return checkTransportError(error);
+  }
 }
 
 export class T3CodeRuntime implements AgentRuntime {

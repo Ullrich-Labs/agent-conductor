@@ -83,7 +83,8 @@ API and offline bootstrap serve their existing roles.
 
 - The process owns the database connection. Future engine and runtime adapters should use
   `app.write` for each transaction and `app.setRuntimeHealth` for published health. Maintenance
-  writes run with the HTTP process stopped.
+  writes run with the HTTP process stopped. Now also uses reachability recorded by Settings tests
+  for servers and the runtime. A newer adapter observation takes precedence for the runtime.
 - The shared need-kind type now includes `awaiting_pr` and `task_closed`, which the design and engine
   already specify. An open-PR link is disabled until the branch is known. Agent links also need a
   runtime adapter that can turn an opaque reference into a safe URL.
