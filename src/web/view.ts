@@ -8,7 +8,7 @@ import type {
   SlotRole, Stage, WaitingOn,
 } from "../now/contract.ts";
 import type { Connection, View } from "./client.ts";
-import { renderBrand, renderNav, renderSampleTag } from "./chrome.ts";
+import { renderBrand, renderNav } from "./chrome.ts";
 import { clock, escapeHtml as h, plural, safeHref, span } from "./format.ts";
 
 export interface Pending { state: "pending" | "failed"; text: string | null }
@@ -31,7 +31,6 @@ export interface ViewModel {
   /** Whether the activity log is open. */
   activityOpen: boolean;
   brand: string;
-  sample: { scenario: string; scenarios: readonly string[] } | null;
 }
 
 export type Place = "board" | "drawer";
@@ -76,19 +75,18 @@ function attr(value: string | number): string {
 
 /** The whole page for #app. */
 export function renderPage(m: ViewModel): string {
-  if (m.view === "sign_in") return renderSignIn(m);
+  if (m.view === "sign_in") return renderSignIn();
   if (m.view === "loading" || m.state === null) {
     return `${renderTop(m)}<p class="loading" role="status">Loading the Now screen…</p>`;
   }
   return renderTop(m) + renderNow(m, m.state) + renderDrawer(m, m.state);
 }
 
-function renderSignIn(m: ViewModel): string {
+function renderSignIn(): string {
   return `<main class="signin panel" aria-labelledby="signin-title">
   <h1 id="signin-title">Signed out</h1>
   <p>Sign in to see the Now screen.</p>
-  ${m.sample ? `<p class="dim">Sample mode has no sign-in. Reload the page to continue.</p>` : ""}
-  <a class="btn pri" href="${m.sample ? "./" : "/sign-in"}">Sign in</a>
+  <a class="btn pri" href="/sign-in">Sign in</a>
 </main>`;
 }
 
@@ -97,8 +95,7 @@ function renderTop(m: ViewModel): string {
   const needs = s?.needs.length ?? 0;
   return `<header class="top">
   ${renderBrand(m.brand)}
-  ${renderSampleTag(m.sample)}
-  ${renderNav("now", m.sample, needs)}
+  ${renderNav("now", needs)}
   ${s ? renderBatchSummary(s) : `<div class="batch"></div>`}
   ${renderLive(m)}
 </header>`;
@@ -206,7 +203,9 @@ function renderNoteForm(m: ViewModel, n: Need, place: Place): string {
 
 function renderLane(m: ViewModel, s: NowSnapshot, lane: LaneMeta): string {
   const cards = s.cards.filter((c) => c.lane === lane.lane);
-  const body = cards.length === 0 ? `<p class="empty">No cards</p>`
+  const needsSetup = lane.lane === "up_next" && s.cards.length === 0 && s.projects.length === 0;
+  const empty = needsSetup ? 'No cards yet. <a href="/settings#projects">Add a project in Settings</a> to get started.' : "No cards";
+  const body = cards.length === 0 ? `<p class="empty">${empty}</p>`
     : `<ul class="lane-body">${cards.map((c) => `<li>${renderCard(m, s, c)}</li>`).join("")}</ul>`;
   const foot: string[] = [];
   if (lane.backlog !== null && lane.backlog > 0) foot.push(`${lane.backlog} in backlog`);
@@ -294,7 +293,7 @@ function renderServers(s: NowSnapshot): string {
   });
   return `<section class="panel" aria-labelledby="servers-title">
   <div class="ph"><h2 id="servers-title">Servers</h2><span>${w.total > 0 ? `${w.busy} of ${plural(w.total, "worker slot")} busy` : ""}</span></div>
-  ${items.length ? `<ul class="list">${items.join("")}</ul>` : `<p class="empty pad">No servers yet. Add one in Settings.</p>`}
+  ${items.length ? `<ul class="list">${items.join("")}</ul>` : `<p class="empty pad">No servers yet. <a href="/settings#servers">Add servers in Settings</a>.</p>`}
 </section>`;
 }
 

@@ -1,8 +1,8 @@
 // Rendering of the Settings screens from sample snapshots: docs/design/settings-screen-data.md section 6.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SETTINGS_SCENARIOS } from "../src/settings/sample/scenarios.ts";
-import { assemble } from "../src/settings/sample/world.ts";
+import { SETTINGS_SCENARIOS } from "./fixtures/settings/scenarios.ts";
+import { assemble } from "./fixtures/settings/world.ts";
 import { formKey, pendingKey, renderSettingsPage, SECTIONS } from "../src/web/settings-view.ts";
 
 const snapshots = Object.fromEntries(Object.entries(SETTINGS_SCENARIOS).map(([name, make]) => [name, assemble(make())]));
@@ -10,7 +10,7 @@ const snapshots = Object.fromEntries(Object.entries(SETTINGS_SCENARIOS).map(([na
 function model(state, extra = {}) {
   return {
     view: "board", state, connection: { kind: "live" }, now: state?.serverTime ?? 0, clockOffset: 0, section: "connections",
-    form: null, pending: new Map(), brand: "Brand", sample: { scenario: "edges", scenarios: Object.keys(SETTINGS_SCENARIOS) }, ...extra,
+    form: null, pending: new Map(), brand: "Brand", ...extra,
   };
 }
 
@@ -31,7 +31,7 @@ test("every section of every scenario renders what the snapshot holds", () => {
     for (const section of SECTIONS) {
       const html = page(s, { section: section.id });
       assert.ok(html.includes(`href="#${section.id}" aria-current="page"`), `${name}: ${section.id} is current`);
-      assert.ok(html.includes("Sample data"));
+      assert.doesNotMatch(html, /Sample data/);
     }
   }
 });

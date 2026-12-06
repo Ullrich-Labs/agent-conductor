@@ -5,16 +5,14 @@
 import type { Id, Op } from "../now/contract.ts";
 import { NowClient } from "./client.ts";
 import { span } from "./format.ts";
-import { browserTransport, sampleMode, urlBuilder } from "./transport.ts";
+import { browserTransport } from "./transport.ts";
 import { actionKey, liveText, noteDraftKey, renderPage, type Pending, type Place, type ViewModel } from "./view.ts";
 
 const root = document.getElementById("app")!;
 const brand = document.querySelector(`meta[name="app-name"]`)?.getAttribute("content") ?? "";
-const sample = sampleMode();
-const apiUrl = urlBuilder(sample);
 
 const client: NowClient = new NowClient(
-  browserTransport(() => client, { snapshot: "/api/now", stream: "/api/now/stream", url: apiUrl }), () => Date.now());
+  browserTransport(() => client, { snapshot: "/api/now", stream: "/api/now/stream" }), () => Date.now());
 
 // ---- Screen-local state: the open drawer, posts in flight, the note being written ------------------
 
@@ -121,7 +119,7 @@ function render(): void {
   const scroll = saveScroll();
   const model: ViewModel = {
     view: client.view, state, connection: client.connection, now: client.serverNow(), clockOffset: client.clockOffset,
-    openCardId, pending, noteFor, drafts, activityOpen, brand, sample,
+    openCardId, pending, noteFor, drafts, activityOpen, brand,
   };
   root.innerHTML = renderPage(model);
   document.body.classList.toggle("drawer-open", openCardId !== null);
@@ -202,19 +200,19 @@ root.addEventListener("click", (event) => {
         focusNote(place);
         return;
       }
-      void post(actionId, apiUrl(`/api/needs/${needId}/decide`), { optionId: d.option });
+      void post(actionId, `/api/needs/${needId}/decide`, { optionId: d.option });
       return;
     }
     case "note-cancel": noteFor = null; render(); return;
     case "command": {
       const batchId = Number(d.batch);
-      void post(actionKey.command(batchId, d.command!), apiUrl(`/api/batches/${batchId}/command`), { command: d.command });
+      void post(actionKey.command(batchId, d.command!), `/api/batches/${batchId}/command`, { command: d.command });
       return;
     }
     case "remove": {
       const batchId = Number(d.batch);
       const cardId = Number(d.card);
-      void post(actionKey.remove(batchId, cardId), apiUrl(`/api/batches/${batchId}/command`), { command: "remove", cardId });
+      void post(actionKey.remove(batchId, cardId), `/api/batches/${batchId}/command`, { command: "remove", cardId });
       return;
     }
     case undefined:
@@ -233,7 +231,7 @@ root.addEventListener("submit", (event) => {
   if (!note) return;
   drafts.delete(noteDraftKey(form.dataset.place as Place, actionKey.decide(needId, optionId)));
   noteFor = null;
-  void post(actionKey.decide(needId, optionId), apiUrl(`/api/needs/${needId}/decide`), { optionId, note });
+  void post(actionKey.decide(needId, optionId), `/api/needs/${needId}/decide`, { optionId, note });
 });
 
 root.addEventListener("input", (event) => {
@@ -246,11 +244,6 @@ root.addEventListener("toggle", (event) => {
   const target = event.target as HTMLDetailsElement;
   if (target.dataset.act === "activity") activityOpen = target.open;
 }, true);
-
-root.addEventListener("change", (event) => {
-  const target = event.target as HTMLSelectElement;
-  if (target.dataset.act === "scenario") location.search = `?scenario=${encodeURIComponent(target.value)}`;
-});
 
 function moveBetweenCards(card: HTMLElement, key: string): boolean {
   const lanes = [...root.querySelectorAll<HTMLElement>(".board .lane")];

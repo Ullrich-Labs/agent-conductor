@@ -2,9 +2,24 @@
 // a screen against a scripted server. Messages are diffs of the scripted server's world, so every
 // message lists every object the write changed (section 3.2, rule 2).
 
-import type { NowSnapshot, StreamFixture, StreamFixtureStep, StreamMessage } from "../contract.ts";
+import type { NowSnapshot, StreamMessage } from "../../../src/now/contract.ts";
 import { DAY, MINUTE, ScriptedServer, addActivity, cloneWorld, type World, type WCard } from "./world.ts";
 import { edgesWorld, normalWorld } from "./scenarios.ts";
+
+export interface StreamFixture {
+  name: string;
+  steps: StreamFixtureStep[];
+}
+
+export type StreamFixtureStep =
+  | { step: "snapshot"; snapshot: NowSnapshot }
+  | { step: "expect_open"; boot: string; after: number; access: string }
+  | { step: "message"; message: StreamMessage }
+  | { step: "close"; cause: "network" | "server" }
+  | { step: "refuse"; status: 401 }
+  | { step: "silence"; ms: number }
+  | { step: "expect_state"; snapshot: NowSnapshot }
+  | { step: "expect_sign_in" };
 
 const card = (w: World, id: number): WCard => w.cards.find((c) => c.id === id)!;
 const open = (snapshot: NowSnapshot): StreamFixtureStep =>

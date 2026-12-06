@@ -1,19 +1,15 @@
-// Sample mode: serves the Now screen on sample data, so the owner can look at it before the real
-// server (task 9) exists. One Node process, node:http, snapshot over HTTP, changes as server-sent
-// events, following docs/design/now-screen-data.md sections 1 and 3. Run: npm run dev:sample
-//
-// Not for production: no sign-in, binds to 127.0.0.1, and the replies to posts are scripted.
+// Loopback-only HTTP fixture for tests of the scripted command routes.
 
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { NowSnapshot, StreamMessage } from "../contract.ts";
+import type { NowSnapshot, StreamMessage } from "../../../src/now/contract.ts";
 import { commandReply, decideReply, LIVE_SCRIPT, type Reply } from "./live.ts";
 import { FIXED_CLOCK, SCENARIOS, type ScenarioName } from "./scenarios.ts";
 import { guardHandler } from "./guard.ts";
 import { personalizeMessage, ScriptedServer, type World } from "./world.ts";
-import { pickSettingsScenario, SETTINGS_SCENARIO_NAMES, settingsSample } from "../../settings/sample/routes.ts";
+import { pickSettingsScenario, settingsSample } from "../settings/routes.ts";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const staticDir = join(root, "src", "web", "static");
@@ -115,13 +111,11 @@ const settings = settingsSample(sampleNow);
 function page(screen: "Now" | "Settings"): string {
   const html = readFileSync(join(staticDir, "index.html"), "utf8");
   const esc = (v: string) => v.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
-  const scenarios = screen === "Now" ? scenarioNames : SETTINGS_SCENARIO_NAMES;
   return html
     .replace("%APP_NAME%", esc(brand.name))
     .replace("%APP_TITLE%", `${esc(brand.name)} · ${screen} · sample data`)
     .replace("%APP_SCRIPT%", screen === "Now" ? "/app/web/main.js" : "/app/web/settings-main.js")
-    .replace("%APP_SCREEN%", screen === "Now" ? "The Now screen" : "Settings")
-    .replace("%APP_META%", `<meta name="app-sample-scenarios" content="${scenarios.join(",")}">`);
+    .replace("%APP_SCREEN%", screen === "Now" ? "The Now screen" : "Settings");
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown> | null> {

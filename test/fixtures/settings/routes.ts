@@ -3,7 +3,7 @@
 // Not for production: no sign-in; replies are scripted.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Ms, Role, SettingsMessage } from "../contract.ts";
+import type { Ms, Role, SettingsMessage } from "../../../src/settings/contract.ts";
 import { SETTINGS_LIVE_LOOP, SETTINGS_SCENARIOS, type SettingsScenarioName } from "./scenarios.ts";
 import { commandIdOf, personalizeMessage, runCommand, ScriptedSettingsServer, type CommandReply, type Write } from "./world.ts";
 

@@ -21,7 +21,7 @@ export function loadAssets(root: URL) {
     ["/", "Now", "main", "The Now screen"], ["/settings", "Settings", "settings-main", "Settings"],
   ]) {
     const body = template.replace("%APP_NAME%", () => name).replace("%APP_TITLE%", () => `${name} · ${screen}`)
-      .replace("%APP_SCRIPT%", `/app/web/${module}.js`).replace("%APP_SCREEN%", description).replace("%APP_META%", "");
+      .replace("%APP_SCRIPT%", `/app/web/${module}.js`).replace("%APP_SCREEN%", description);
     files.set(path, { type: "text/html; charset=utf-8", body });
   }
   return (path: string) => files.get(path);

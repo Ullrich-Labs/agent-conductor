@@ -1,8 +1,8 @@
 // Sample scenarios for the Settings screens: docs/design/settings-screen-data.md section 7.
 // Invented names only. One fixed clock; every time is relative to it.
 
-import { FIXED_CLOCK } from "../../now/sample/scenarios.ts";
-import { PROJECT_TEST_PASSED, type Ms, type Role, type RulesDefaults, type SlotCounts } from "../contract.ts";
+import { FIXED_CLOCK } from "../now/scenarios.ts";
+import { PROJECT_TEST_PASSED, type Ms, type Role, type RulesDefaults, type SlotCounts } from "../../../src/settings/contract.ts";
 import { addAudit, type ConnectionFact, type ProjectFact, type ServerFact, type SettingsWorld, type Write } from "./world.ts";
 
 export { FIXED_CLOCK };

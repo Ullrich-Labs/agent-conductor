@@ -575,7 +575,7 @@ The design documents win for slice 1 in every row. The draft remains the target 
 
 ## 7. Sample data rules for task 10
 
-Task 10's sample data is the contract in use. It follows these rules exactly.
+The running app serves SQLite snapshots. The scenario and stream fixtures under `test/fixtures/now/` exercise the same contract.
 
 1. **Same types.** Snapshot files are typed as `NowSnapshot`, stream files as `StreamFixture` (below), from the
    module task 9 exports. A test checks every sample file against those types at build time.

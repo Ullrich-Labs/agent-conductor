@@ -7,7 +7,7 @@ import type {
   TestView,
 } from "../settings/contract.ts";
 import { SLOT_ROLES } from "../settings/contract.ts";
-import { renderBrand, renderNav, renderSampleTag, type Sample } from "./chrome.ts";
+import { renderBrand, renderNav } from "./chrome.ts";
 import type { Connection, View } from "./client.ts";
 import { clock, dateTime, escapeHtml as h, plural, safeHref, span } from "./format.ts";
 
@@ -53,7 +53,6 @@ export interface SettingsModel {
   form: Form | null;
   pending: ReadonlyMap<string, Pending>;
   brand: string;
-  sample: Sample;
 }
 
 const attr = (value: string | number) => h(String(value));
@@ -63,8 +62,7 @@ export function renderSettingsPage(m: SettingsModel): string {
     return `<main class="signin panel" aria-labelledby="signin-title">
   <h1 id="signin-title">Signed out</h1>
   <p>Sign in to see Settings.</p>
-  ${m.sample ? `<p class="dim">Sample mode has no sign-in. Reload the page to continue.</p>` : ""}
-  <a class="btn pri" href="${m.sample ? "./settings" : "/sign-in"}">Sign in</a>
+  <a class="btn pri" href="/sign-in">Sign in</a>
 </main>`;
   }
   const top = renderTop(m);
@@ -94,8 +92,7 @@ function renderTop(m: SettingsModel): string {
         : ["bad", `Offline since ${clock(c.since + m.clockOffset, tz)}`];
   return `<header class="top">
   ${renderBrand(m.brand)}
-  ${renderSampleTag(m.sample)}
-  ${renderNav("settings", m.sample, null)}
+  ${renderNav("settings", null)}
   <div class="batch"></div>
   <div class="live"><span class="dot ${dot}" aria-hidden="true"></span>${h(text)}</div>
 </header>`;
@@ -295,7 +292,7 @@ function renderProjects(m: SettingsModel, s: SettingsSnapshot): string {
   return `<section class="panel" aria-labelledby="section-title">
   <div class="ph"><h2 id="section-title" tabindex="-1">Projects</h2><div class="acts">${add}</div></div>
   ${isOpen(m, { kind: "project.add" }) ? `<div class="pad">${projectForm(m, s, null)}</div>` : ""}
-  ${rows ? `<ul class="rows-list">${rows}</ul>` : `<p class="empty pad">No projects yet. Add the repository whose issues the app should work on.</p>`}
+  ${rows ? `<ul class="rows-list">${rows}</ul>` : `<p class="empty pad">No projects yet. Add a GitHub repository to track its issues.</p>`}
 </section>`;
 }
 
@@ -330,7 +327,7 @@ function renderServers(m: SettingsModel, s: SettingsSnapshot): string {
   return `<section class="panel" aria-labelledby="section-title">
   <div class="ph"><h2 id="section-title" tabindex="-1">Servers</h2><div class="acts">${add}</div></div>
   ${isOpen(m, { kind: "server.add" }) ? `<div class="pad">${serverForm(m, s, null)}</div>` : ""}
-  ${rows ? `<ul class="rows-list">${rows}</ul>` : `<p class="empty pad">No servers yet. Add one, then give it worker and reviewer slots.</p>`}
+  ${rows ? `<ul class="rows-list">${rows}</ul>` : `<p class="empty pad">No servers yet. Add a worker server and a separate reviewer server.</p>`}
 </section>`;
 }
 

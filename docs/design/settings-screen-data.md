@@ -263,7 +263,9 @@ The Now contract's section 5 applies. In addition:
 - Links from the server (`url`) follow only http(s) and same-origin paths, as on the Now screen.
 - Lines that do not fit end with an ellipsis; the full text is in a tooltip.
 
-## 7. Sample data rules for task 11
+## 7. Sample data rules for tests
+
+The running app serves SQLite snapshots. The scenarios under `test/fixtures/settings/` exercise the same contract.
 
 1. **Same types**, from `src/settings/contract.ts`. Scenarios: `normal` (admin), `edges` (admin), `operator` and
    `viewer` (the `edges` data with that role), `empty` (admin, a fresh installation).

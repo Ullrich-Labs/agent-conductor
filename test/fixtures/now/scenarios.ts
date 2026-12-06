@@ -1,7 +1,7 @@
 // Named sample scenarios (docs/design/now-screen-data.md section 7). Invented names only.
 // Every scenario takes the clock reading `now`; all other times are relative to it.
 
-import type { Finding, Id, Project, Severity } from "../contract.ts";
+import type { Finding, Id, Project, Severity } from "../../../src/now/contract.ts";
 import { makeCard, makeRun, MINUTE, POLICY, utcDayStart, type WCard, type World, type WRun, type WServer } from "./world.ts";
 
 /** The one fixed clock of the sample data: 2026-03-10 14:10 UTC. */
