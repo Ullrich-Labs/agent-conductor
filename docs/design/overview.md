@@ -1,6 +1,6 @@
 # Design overview
 
-Status: design, agreed in outline on 2026-12-06. Nothing here is built yet.
+Status: design, agreed in outline on 2026-12-06. The project skeleton and checks are in place.
 
 "The app" below means this project. Its name lives in `config/brand.json`.
 

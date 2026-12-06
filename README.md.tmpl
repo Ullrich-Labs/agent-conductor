@@ -2,9 +2,8 @@
 
 **{{brand.tagline}}.**
 
-> **Status: design phase. There is no code to run yet.**
-> This repository holds the design, a clickable UI draft and the roadmap. Building starts with slice 1 of the
-> [roadmap](docs/roadmap.md).
+> **Status: project skeleton.** The design, clickable UI draft and [roadmap](docs/roadmap.md)
+> describe the planned app.
 
 ![The Now screen of the UI draft](docs/design/screenshots/now.png)
 
@@ -75,11 +74,35 @@ A private prototype ran the core loop (start, review, fix rounds) on real work. 
 has to change. This repository is the clean rewrite; the lessons are in the
 [design overview](docs/design/overview.md).
 
+## Development
+
+Use npm and Git with Node.js 22 (22.18 or later) or Node.js 24 and up.
+
+```sh
+npm ci
+npm run check
+npm run build
+```
+
+`npm run check` runs type checks, lint, tests, the name check, the privacy scan and the append-only log check.
+GitHub Actions runs the same gate. The build compiles `src/` to `dist/`.
+
+The privacy scan reads tracked and unignored working-tree files. It checks paths and UTF-8 text for
+contact details, private host and path patterns, common credential formats and URLs outside the approved
+public hosts. It checks the locally configured Git author's full name and machine host name when available.
+Set `PRIVACY_DENYLIST` to newline-separated private names or hosts for additional coverage. Keep that list
+outside the repository. Review screenshots and other binary assets for private details before adding them.
+
+Source lives in `src/`, scripts in `scripts/dev/`, `scripts/ops/` and `scripts/release/`, and shared
+configuration in `config/`. See the [decision register](docs/decisions.md) for architecture decisions
+and [project logs](logs/README.md) for the append-only log format.
+
 ## The name
 
-The name is a working title. It is written in one place, [config/brand.json](config/brand.json).
-`node scripts/dev/brand.mjs` renders it into the files that show it, and `node scripts/dev/brand.mjs --check`
-fails if the name appears in any other file or file name. Screenshots are taken with the name hidden.
+The working title is defined in [config/brand.json](config/brand.json). Run `node scripts/dev/brand.mjs`
+after changing the brand configuration to regenerate the README, NOTICE and design drafts from their templates.
+`node scripts/dev/brand.mjs --check` detects stale output and checks for hardcoded names and aliases outside
+the brand configuration and generated text. It also checks file paths. Screenshots are taken with the name hidden.
 
 ## Licence
 
