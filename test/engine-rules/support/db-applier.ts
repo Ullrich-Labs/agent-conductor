@@ -1,3 +1,4 @@
+import { toEngineSha } from "../../support/engine-contract.ts";
 // Applies engine Change lists to a real in-memory task-3 SQLite database (src/db) and verifies
 // database rules 7, 13, 19 and 20 (rule E20).
 
@@ -202,7 +203,7 @@ export function commitChangesToDb(
               runtime: change.runtime,
               model: change.model,
               effort: change.effort,
-              base_sha: change.baseSha,
+              base_sha: toEngineSha(change.baseSha),
             },
             now,
             change.cause,
@@ -226,7 +227,7 @@ export function commitChangesToDb(
           const dbRunId = ctx.runIds.get(change.runId)!;
           transitionRun(ctx.db, dbRunId, change.toState, change.at, change.cause, {
             ...(change.externalRef !== undefined ? { external_ref: change.externalRef } : {}),
-            ...(change.headSha !== undefined ? { head_sha: change.headSha } : {}),
+            ...(change.headSha !== undefined ? { head_sha: toEngineSha(change.headSha) } : {}),
             ...(change.deadlineAt !== undefined ? { deadline_at: change.deadlineAt } : {}),
             ...(change.result !== undefined ? { result: change.result } : {}),
             ...(change.errorClass !== undefined ? { error_class: change.errorClass } : {}),
@@ -277,7 +278,7 @@ export function commitChangesToDb(
           const dbCardId = ctx.cardIds.get(change.cardId)!;
           setCardPullRequest(ctx.db, dbCardId, {
             pr_number: change.prNumber,
-            head_sha: change.headSha,
+            head_sha: toEngineSha(change.headSha),
           });
           break;
         }
@@ -401,17 +402,6 @@ export function commitChangesToDb(
         case "set_host_enabled": {
           const dbHostId = ctx.hostIds.get(change.hostId)!;
           setHostEnabled(ctx.db, dbHostId, change.enabled, change.at, ctx.userId);
-          break;
-        }
-        case "record_extra_allowance": {
-          // Recorded in audit log for traceability; no separate table in slice 1.
-          recordEvent(ctx.db, {
-            at: now,
-            kind: "card.extra_allowance",
-            card_id: ctx.cardIds.get(change.cardId) ?? null,
-            actor: "owner",
-            data: change,
-          });
           break;
         }
       }

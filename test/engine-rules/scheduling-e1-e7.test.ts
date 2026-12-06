@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, assign, want } from "../../src/engine/index.ts";
+import { apply, assign, want } from "../support/engine-contract.ts";
 import {
   BATCH_STATES,
   CARD_STAGES,
@@ -414,7 +414,7 @@ test("E3: pausing a batch lets an open run complete, then grants nothing until r
   assertE3Grants(world, resumedPass.assignResult.grants);
 });
 
-test("E3 (property): seeded random sequences toggling holds and batch pause/resume never grant held or non-running cards", { skip: "D4: the contract keeps owner grants as counts without the run each was granted for; some seeds reach a state where the adapter cannot tell an expired grant from a current one and refuses (docs/design/engine-notes.md, D4)" }, () => {
+test("E3 (property): seeded random sequences toggling holds and batch pause/resume never grant held or non-running cards", () => {
   runSeededProperty("E3", { baseSeed: 303, runs: 25 }, (rng) => {
     const world = createWorld({
       cardCount: 4,
@@ -583,7 +583,7 @@ test("E4: working retry is also blocked from work grant when an undone dependenc
   assert.notEqual(w.kind, "run", "E4: working retry must not grant work while a dependency is not done");
 });
 
-test("E4 (property): seeded random DAG sequences never grant work before all dependencies are done", { skip: "D4: the contract keeps owner grants as counts without the run each was granted for; some seeds reach a state where the adapter cannot tell an expired grant from a current one and refuses (docs/design/engine-notes.md, D4)" }, () => {
+test("E4 (property): seeded random DAG sequences never grant work before all dependencies are done", () => {
   runSeededProperty("E4", { baseSeed: 404, runs: 25 }, (rng) => {
     const deps: Array<[number, number]> = [];
     // Strict topological edges i -> j where j < i (guaranteed acyclic)
@@ -681,7 +681,7 @@ test("E5: after fix succeeds on a different host (even with backwards clock), re
   assert.equal(out.grants[0]!.hostId, 1, "E5: latest work/fix by run id is fix on host 2, so review must use host 1");
 });
 
-test("E5 (property): seeded random work/review/fix rounds with clock jumps never run review on latest work/fix host", { skip: "D4: the contract keeps owner grants as counts without the run each was granted for; some seeds reach a state where the adapter cannot tell an expired grant from a current one and refuses (docs/design/engine-notes.md, D4)" }, () => {
+test("E5 (property): seeded random work/review/fix rounds with clock jumps never run review on latest work/fix host", () => {
   runSeededProperty("E5", { baseSeed: 505, runs: 25 }, (rng) => {
     const policy = makePolicy({ maxFixRounds: 5, maxAttempts: 5 });
     const world = createWorld({

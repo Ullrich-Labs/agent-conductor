@@ -1,4 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import { closeSync, fchmodSync, fsyncSync, linkSync, mkdtempSync, openSync, readdirSync, rmSync, unlinkSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { types } from "node:util";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { migrate } from "./migrate.ts";
@@ -12,6 +15,8 @@ export interface OpenOptions {
   readonly migrations?: readonly Migration[];
   /** Clock for the applied-at time of migrations. */
   readonly now?: () => number;
+  /** Number of pre-migration snapshots to keep beside a file database. */
+  readonly migrationBackupKeep?: number;
 }
 
 /**
@@ -20,18 +25,24 @@ export interface OpenOptions {
  * after its transaction() ended (see there).
  */
 export function openDatabase(file: string, options: OpenOptions = {}): Db {
+  const onDisk = file !== ":memory:" && file !== "";
+  const keep = options.migrationBackupKeep ?? 3;
+  if (!Number.isSafeInteger(keep) || keep < 1) {
+    throw new MigrationBackupError("Migration backup retention must be a positive integer.");
+  }
   const db = new DatabaseSync(file, { enableForeignKeyConstraints: true });
   try {
     db.exec("PRAGMA foreign_keys = ON");
     // REPLACE deletes conflicting rows; with recursive triggers on, those deletes meet the delete guards.
     db.exec("PRAGMA recursive_triggers = ON");
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-    if (file !== ":memory:" && file !== "") {
+    if (onDisk) {
       enableWal(db);
       // An outbox claim must survive loss of power before its outside action is sent.
       db.exec("PRAGMA synchronous = FULL");
     }
-    migrate(db, options.migrations ?? MIGRATIONS, options.now ?? Date.now);
+    migrate(db, options.migrations ?? MIGRATIONS, options.now ?? Date.now,
+      onDisk ? () => backupBeforeMigration(resolve(file), keep) : undefined);
     return guarded(db);
   } catch (error) {
     db.close();
@@ -65,11 +76,56 @@ function isBusy(error: unknown): boolean {
 }
 
 /**
- * Writes a consistent copy of the open database to a new file (VACUUM INTO). The target must not exist.
+ * Writes a consistent copy of the open database to a new or empty file (VACUUM INTO).
  * The copy opens with openDatabase like the original.
  */
 export function exportDatabase(db: Db, target: string): void {
   db.prepare("VACUUM INTO ?").run(target);
+}
+
+export class MigrationBackupError extends Error {}
+
+function backupBeforeMigration(file: string, keep: number): void {
+  const directory = dirname(file);
+  const prefix = `${basename(file)}.pre-migration-`;
+  const timestamp = new Date().toISOString().replaceAll(":", "-");
+  const filename = `${prefix}${timestamp}-${randomUUID()}.db`;
+  try {
+    const staging = mkdtempSync(join(directory, ".migration-backup-"));
+    try {
+      // VACUUM cannot run inside the migration transaction. WAL lets this reader see
+      // the committed database while the other connection holds the migration write lock.
+      const source = new DatabaseSync(file, { readOnly: true });
+      try {
+        const target = join(staging, "snapshot.db");
+        const fd = openSync(target, "wx", 0o600);
+        try {
+          fchmodSync(fd, 0o600);
+          exportDatabase(source, target);
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+        linkSync(target, join(directory, filename));
+      } finally {
+        source.close();
+      }
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
+    const previous = readdirSync(directory, { withFileTypes: true }).filter((entry) =>
+      entry.isFile() && entry.name !== filename && entry.name.startsWith(prefix) &&
+      /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z-[a-f0-9-]{36}\.db$/.test(entry.name.slice(prefix.length)),
+    ).map((entry) => entry.name).sort();
+    for (const name of previous.slice(0, Math.max(0, previous.length - keep + 1))) {
+      unlinkSync(join(directory, name));
+    }
+  } catch (error) {
+    throw new MigrationBackupError(
+      "The pre-migration database backup failed. Check the database directory permissions and available space.",
+      { cause: error },
+    );
+  }
 }
 
 /** A callback result that is not a promise: a transaction ends when its callback returns. */

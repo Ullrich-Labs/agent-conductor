@@ -19,7 +19,7 @@ function configuredEndpoint(value: string | undefined): URL | undefined {
   return url;
 }
 
-export function createSettingsChecks(env: NodeJS.ProcessEnv, fetcher: typeof fetch = fetch): SettingsChecks {
+export function createSettingsChecks(env: NodeJS.ProcessEnv, fetcher: typeof fetch = fetch, healthFetch = fetcher): SettingsChecks {
   const runtime = configuredEndpoint(env.APP_T3CODE_HEALTH_URL);
   const server = configuredEndpoint(env.APP_T3CODE_SERVER_HEALTH_URL);
   const github = (repo?: string): KeyProbe => (bytes) => {
@@ -32,7 +32,7 @@ export function createSettingsChecks(env: NodeJS.ProcessEnv, fetcher: typeof fet
     return source.checkAccess(repo);
   };
 
-  const probe = (endpoint: URL): KeyProbe => (bytes) => probeT3CodeHealth(endpoint, new TextDecoder().decode(bytes), fetcher);
+  const probe = (endpoint: URL): KeyProbe => (bytes) => probeT3CodeHealth(endpoint, new TextDecoder().decode(bytes), healthFetch);
 
   return {
     github: github(),

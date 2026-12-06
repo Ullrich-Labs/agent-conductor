@@ -1,6 +1,6 @@
 # Design overview
 
-Status: design, agreed in outline on 2026-12-06. The project skeleton and checks are in place.
+Status: slice 1 provides the foundation. Later slices are described in the roadmap.
 
 "The app" below means this project. Its name lives in `config/brand.json`.
 
@@ -63,28 +63,30 @@ What has to change:
 | Scheduler | Server slots as explicit leases. Fix rounds go before new cards. |
 | Outbox | Records each outside action (start an agent, send an alert, merge) before sending it, and checks an unclear delivery before any retry. |
 | Agent runtimes | One small interface: start, send, status, result, cancel, list, health. T3 Code first. |
-| Gate and merge train | Runs the full test gate on the exact commit and merges one card at a time. |
-| Server collector | Reads load, disk, worktrees, branches and containers over SSH. Proposes cleanups. |
-| Task source | Reads tasks from GitHub Issues and writes status back. Kept behind one small interface. |
-| Forecast | Built from measured durations. Each forecast is stored and compared with the outcome. |
+| Gate and merge train (planned) | Runs the full test gate on the exact commit and merges one card at a time. |
+| Server collector (planned) | Reads load, disk, worktrees, branches and containers over SSH. Proposes cleanups. |
+| Task source | Reads tasks from GitHub Issues and writes status back through a task-source interface. |
+| Forecast (planned) | Built from measured durations. Each forecast is stored and compared with the outcome. |
 | Settings and keys | Projects, servers, rules and connections in the UI. Keys encrypted, write-only, with a test button. |
-| Judgement on demand | A language model is asked only for test-failure triage and a weekly report. |
+| Judgement on demand (planned) | A language model is asked only for test-failure triage and a weekly report. |
 
 ## 5. Data
 
-Facts are tables, not free-form log entries:
+Slice 1 stores these facts in SQLite:
 
-- `runs`: one row per agent run, with role, server, model, thinking level, times, tokens and cost.
-- `run_transitions` and `stage_intervals`: when a run or a card changed state, and how long each stage took.
-- `review_findings`: what the reviewer found, by severity.
-- `owner_actions`: every time a person had to step in, and how long it took.
-- `slot_leases`: which run holds which slot on which server.
-- `outbox`: outside actions and their delivery state.
-- `host_samples` and `host_inventory`: load, disk, worktrees, branches and containers per server.
-- `forecasts`: what was predicted and what happened.
-- `settings`, `secrets` and an audit log.
+- `run` records each agent run with role, server, model, thinking level and times. The schema
+  has fields for tokens and cost. Collecting those measurements is planned.
+- `run_transition` and `stage_interval` record run and card state changes and their timing.
+- `review_finding` records findings by severity.
+- `needs_owner` and `owner_action` record requests for owner decisions and the owner's responses.
+- `slot_lease` records which run holds each slot.
+- `outbox` records outside actions and their delivery state.
+- `setting`, `secret`, and `audit` store configuration, encrypted keys, and audit records.
+- The append-only `event` table records what happened. The engine reads current state from
+  the tables that own it.
 
-An append-only event log stays as the audit record. It is never read back to find out the current state.
+The `host_samples` and `host_inventory` tables are planned for server load and inventory.
+The `forecasts` table is planned for predictions and their outcomes.
 
 ## 6. Card stages
 

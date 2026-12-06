@@ -1,18 +1,8 @@
-// Adapter for the independent rule tests (test/engine-rules/): their camelCase contract (./contract-types.ts) in,
-// the engine's own functions (./apply.ts, ./want.ts, ./assign.ts, ./due.ts) in between, the contract out. Only
-// names, shapes and identifiers are translated here; every decision is the engine's. Pure like the rest of the
-// engine: no clock, no random values, no module state. Each place where the contract cannot carry what the engine
-// needs is listed in docs/design/engine-notes.md ("Independent rule tests").
-
-import { apply as engineApply } from "./apply.ts";
-import { assign as engineAssign } from "./assign.ts";
-import { due as engineDue } from "./due.ts";
-import { ATTEMPT_GRANTS, launchKey, NEED_OPTIONS } from "./policy.ts";
-import { isOpen, needOfStage, NOT_COUNTED, stepStart, want as engineWant } from "./want.ts";
-import type * as C from "./contract-types.ts";
-import type * as E from "./types.ts";
-
-const AGENT_KINDS: readonly E.AgentKind[] = ["work", "review", "fix"];
+// Translates the independent rule tests' camelCase contract to and from the production engine.
+import { apply as engineApply, assign as engineAssign, due as engineDue, launchKey, want as engineWant } from "../../src/engine/index.ts";
+import { isOpen } from "../../src/engine/want.ts";
+import type * as C from "../../src/engine/contract-types.ts";
+import type * as E from "../../src/engine/types.ts";
 
 // Commits -----------------------------------------------------------------------------------------------------------
 // The tests use short names ("sha-1") where the engine and the database take 40 or 64 hex digits. A name becomes
@@ -77,10 +67,6 @@ function fromEngineOption(kind: E.NeedKind | undefined, option: string): string 
 
 // Policy, views, facts ---------------------------------------------------------------------------------------------
 
-export function isContractPolicy(policy: unknown): policy is C.Policy {
-  return typeof policy === "object" && policy !== null && "installationId" in policy;
-}
-
 function toEnginePolicy(policy: C.Policy): E.Policy {
   const d = policy.deadlinesMs;
   return {
@@ -112,7 +98,7 @@ function toEngineNeed(n: C.NeedsOwnerSnapshot): E.NeedInfo {
     options: n.options.map(toEngineOption),
     opened_at: n.openedAt,
     resolved_at: n.resolvedAt,
-    resolution: null,
+    resolution: n.resolution == null ? null : toEngineOption(n.resolution),
     run_id: n.runId ?? null,
     dependency_ids: n.kind === "blocked" ? namedDependencies(n.reason) : null,
   };
@@ -152,66 +138,13 @@ function toEngineRun(r: C.RunSnapshot): E.RunInfo {
 }
 
 /** Synthetic ids for rows the contract does not carry; far below any id the engine hands out within one list. */
-const SYNTHETIC_NEED = -1_000_000;
 const SYNTHETIC_RUN = -2_000_000;
 const SYNTHETIC_LAUNCH = "synthetic:batch-run";
 
 function toEngineView(view: C.CardView): E.View {
   const card = view.card;
   const runs = view.runs.map(toEngineRun);
-  const needs: E.NeedInfo[] = view.openNeedsOwner.map(toEngineNeed);
-  if (card !== null) {
-    // The contract keeps owner grants as counters per kind, without the run each was granted for; production ties a
-    // grant to that run (needs_owner.run_id), so it lapses when the step moves on (E14). The adapter binds a grant
-    // only where the run history alone makes its run certain, never from a limit, which may have changed since
-    // (docs/design/engine-notes.md, D4). A grant is about a failed run ("retry"), a run whose cancel was requested
-    // ("cancel and retry"), or the latest try of a step whose tries ran out ("one more"; every step allows at least
-    // one try, so that run is never the one that ended an earlier step). So a succeeded run that moved the card
-    // without a cancel request carries none, and every other run of the kind may. When those runs all lie in the
-    // current step, every grant counts; when all lie before it, every grant lapsed; the latest stands for them.
-    // Otherwise the run link is missing and the adapter refuses rather than guess.
-    let id = SYNTHETIC_NEED;
-    const start = stepStart(runs);
-    const movesStep = (r: E.RunInfo) => r.state === "succeeded" && (r.error_class === null || !NOT_COUNTED.includes(r.error_class));
-    const mayCarryGrant = (r: E.RunInfo): boolean => r.cancel_requested_at !== null || !movesStep(r);
-    for (const kind of AGENT_KINDS) {
-      const grants = view.extraAttempts?.[kind] ?? 0;
-      if (grants === 0) continue;
-      const ofKind = runs.filter((r) => r.kind === kind && mayCarryGrant(r));
-      const before = ofKind.filter((r) => r.id <= start).length;
-      if (ofKind.length === 0 || (before > 0 && before < ofKind.length)) {
-        throw new Error(
-          `contract adapter: ${grants} ${kind} grant(s) of card ${card.id} cannot be bound to the run they were granted for ` +
-            "(the contract keeps no run per grant; see docs/design/engine-notes.md, D4)",
-        );
-      }
-      const latest = ofKind.reduce((max, r) => Math.max(max, r.id), 0);
-      for (let i = 0; i < grants; i++) {
-        needs.push({
-          id: id--,
-          card_id: card.id,
-          batch_id: null,
-          kind: "attempts_used",
-          options: [...NEED_OPTIONS.attempts_used],
-          resolved_at: 0,
-          resolution: "one_more",
-          run_id: latest,
-        });
-      }
-    }
-    for (let i = 0; i < (view.extraFixRounds ?? 0); i++) {
-      needs.push({
-        id: id--,
-        card_id: card.id,
-        batch_id: null,
-        kind: "fix_rounds_used",
-        options: [...NEED_OPTIONS.fix_rounds_used],
-        resolved_at: 0,
-        resolution: "one_more",
-        run_id: null,
-      });
-    }
-  }
+  const needs = [...view.openNeedsOwner, ...(view.resolvedNeedsOwner ?? [])].map(toEngineNeed);
 
   let batch: E.BatchInfo | null = null;
   if (view.batch !== null) {
@@ -406,24 +339,11 @@ function toEngineFact(view: C.CardView, engineView: E.View, fact: C.Fact, policy
 
 // Changes ----------------------------------------------------------------------------------------------------------
 
-interface ChangeContext {
-  readonly view: E.View;
-  readonly needKinds: ReadonlyMap<number, E.NeedKind>;
-}
-
 function synthetic(runId: number | null): boolean {
   return runId !== null && runId <= SYNTHETIC_RUN;
 }
 
-/** The run kind an owner grant is for: the card's latest run for a failed or overdue run, else the stage's kind. */
-function grantKind(view: E.View, kind: E.NeedKind): C.ActiveRunKind | null {
-  const latest = view.runs.reduce<E.RunInfo | undefined>((found, r) => (r.id > (found?.id ?? 0) ? r : found), undefined);
-  if (kind !== "attempts_used" && latest !== undefined && AGENT_KINDS.includes(latest.kind as E.AgentKind)) return latest.kind as C.ActiveRunKind;
-  const need = view.card === null ? "nothing" : needOfStage(view.card.stage);
-  return need === "work" || need === "review" || need === "fix" ? need : null;
-}
-
-function fromEngineChange(change: E.Change, ctx: ChangeContext): C.Change[] {
+function fromEngineChange(change: E.Change, needKinds: ReadonlyMap<number, E.NeedKind>): C.Change[] {
   switch (change.type) {
     case "run_reserve":
       return [
@@ -520,24 +440,12 @@ function fromEngineChange(change: E.Change, ctx: ChangeContext): C.Change[] {
         },
       ];
     }
-    case "need_resolve": {
-      const kind = ctx.needKinds.get(change.need_id);
-      const out: C.Change[] = [
-        { kind: "resolve_needs_owner", needsOwnerId: change.need_id, resolution: fromEngineOption(kind, change.resolution), resolvedBy: change.resolved_by, at: change.at },
-      ];
-      // The contract records owner grants as allowances instead of resolved entries.
-      const card = ctx.view.card;
-      if (kind !== undefined && card !== null) {
-        if ((kind === "fix_rounds_used" && change.resolution === "one_more") || (kind === "fix_not_published" && change.resolution === "rerun_fix")) {
-          out.push({ kind: "record_extra_allowance", cardId: card.id, allowance: "fix_round" });
-        }
-        if (ATTEMPT_GRANTS.some(([k, r]) => k === kind && r === change.resolution)) {
-          const runKind = grantKind(ctx.view, kind);
-          out.push({ kind: "record_extra_allowance", cardId: card.id, allowance: "attempt", ...(runKind === null ? {} : { runKind }) });
-        }
-      }
-      return out;
-    }
+    case "need_resolve":
+      return [{
+        kind: "resolve_needs_owner", needsOwnerId: change.need_id,
+        resolution: fromEngineOption(needKinds.get(change.need_id), change.resolution),
+        resolvedBy: change.resolved_by, at: change.at,
+      }];
     case "outbox":
       if (change.dedupe_key.includes(SYNTHETIC_LAUNCH)) return [];
       return [{ kind: "enqueue_outbox", outboxKind: change.kind, dedupeKey: change.dedupe_key, payload: change.payload, runId: change.run_id, cardId: change.card_id, nextAttemptAt: null }];
@@ -558,7 +466,7 @@ export function apply(view: C.CardView, fact: C.Fact, now: number, policy: C.Pol
   const needKinds = new Map<number, E.NeedKind>();
   for (const n of [...engineView.needs, ...(engineView.batch?.needs ?? [])]) needKinds.set(n.id, n.kind);
   const result = engineApply(engineView, toEngineFact(view, engineView, fact, enginePolicy), now, enginePolicy);
-  const changes = result.changes.flatMap((c) => fromEngineChange(c, { view: engineView, needKinds }));
+  const changes = result.changes.flatMap((c) => fromEngineChange(c, needKinds));
   if (changes.length > 0) return { changes, reason: result.reason };
   return { changes: [], reason: result.reason === "applied" ? "unchanged" : result.reason };
 }

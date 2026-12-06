@@ -17,28 +17,31 @@ Running several coding agents on several machines turns you into the dispatcher:
 - Agents review and merge on their own word.
 - Nothing is recorded, so next week you guess again.
 
-## What this will do
+## Available in slice 1
 
-- **Dispatch.** Take tasks from GitHub Issues and start them on free slots of your own servers. A second agent
-  on another server reviews the work; fix rounds go back to the first agent.
-- **Own the pipeline.** Run the full test gate on the exact commit and merge in order. No merge on an agent's word.
-- **No silent stalls.** Every wait has a deadline. It ends in progress or in a "Needs you" entry with a phone alert.
-- **Facts, not guesses.** Record every agent run: model, thinking level, server, duration, tokens, cost and review
-  findings. Forecast from measured durations and show how far off the forecast was.
-- **Know your servers.** Slots, load, disk, worktrees, branches and containers per server, with cleanup proposals
-  that you approve.
-- **Settings in the UI.** Connections, keys (encrypted and write-only), projects, servers and routing rules, with a
-  test button for each connection.
+- **Dispatch.** Start work from GitHub Issues on free T3 Code slots. A second agent on another server entry
+  reviews the work. Fix rounds can return to the original worker.
+- **Run tracking.** Record each run's model, thinking level, server, times and review findings.
+  Deadlines on open runs and PR publication surface stalled work in **Needs you**.
+- **Settings.** Manage connections, encrypted write-only keys, projects, server slots and routing rules.
+  Test a configured connection from the UI. The owner handles merges.
+
+## Planned
+
+- **Pipeline.** Run the test gate on the exact commit and merge in order.
+- **Waits and alerts.** Add deadlines for all remaining waits and phone alerts.
+- **Server inventory.** Read load, disk, worktrees, branches and containers over SSH and propose cleanups.
+- **Insights.** Collect tokens and cost, forecast from measured durations, and compare predictions with outcomes.
 
 It is one process with one SQLite file, on your own machine. No cloud service.
 
-## The UI in three screens
+## Screens
 
 | Screen | For |
 |---|---|
 | **Now** | What needs you, what is running, what is next, and how the servers are doing. Fits one screen. |
-| **Insights** | Where time goes, which model and thinking level work best, how the servers are used. |
-| **Settings** | Connections, projects, servers, rules, cleanup and the activity log. |
+| **Insights** (planned) | Where time goes, which model and thinking level work best, how the servers are used. |
+| **Settings** | Connections, projects, servers and rules. Cleanup is planned. |
 
 - To run the database-backed screens, follow the [startup and first-admin steps](docs/design/now-screen-notes.md#run-it).
 - Clickable draft: download [docs/design/ui-draft.html](docs/design/ui-draft.html) and open it in a browser. It
@@ -55,7 +58,7 @@ It is one process with one SQLite file, on your own machine. No cloud service.
 - Every outside action is recorded before it is sent, and an unclear delivery is checked before any retry.
 - Agent tools sit behind one small interface. [T3 Code](https://github.com/pingdotgg/t3code) comes first; Claude
   Code and Codex over SSH follow.
-- Servers are read over SSH. Nothing has to be installed on them.
+- Server collection over SSH is planned.
 
 More: [design overview](docs/design/overview.md), [decisions](docs/decisions.md).
 

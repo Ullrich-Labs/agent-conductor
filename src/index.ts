@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { loadMasterKeys } from "./auth/index.ts";
-import { getHost, getRunByLaunchKey, isOpenRunState, listHosts, listOpenRuns, openDatabase, type Db, type HostRow } from "./db/index.ts";
+import { getHost, getRunByLaunchKey, isOpenRunState, listHosts, listOpenRuns, MigrationBackupError, openDatabase, type Db, type HostRow } from "./db/index.ts";
 import {
   createAgentReports, REPORT_PATH, REPORT_RELAY_RECOVERY_MS, T3CodeConfigurationError, T3CodeRuntime,
   type ReportRelayRecovery, type T3CodeTransport,
@@ -19,9 +19,11 @@ import { createSettingsChecks } from "./server/settings-checks.ts";
 
 type TransportFactory = (host: HostRow) => T3CodeTransport;
 const RELAY_STARTUP_WAIT_MS = 250;
-type ConfiguredOptions = Omit<AppOptions, "bearerPost" | "masterKeys" | "settingsChecks"> & {
+interface TransportModule {
   createTransport?: TransportFactory;
-};
+  settingsHealthFetch?: typeof fetch;
+}
+type ConfiguredOptions = Omit<AppOptions, "bearerPost" | "masterKeys" | "settingsChecks"> & TransportModule;
 
 export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   env: NodeJS.ProcessEnv = process.env, fetcher: typeof fetch = fetch) {
@@ -40,7 +42,7 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
       material.fill(0);
     }
   }
-  const { createTransport, ...appOptions } = options;
+  const { createTransport, settingsHealthFetch, ...appOptions } = options;
   if (createTransport !== undefined && reports === undefined) {
     throw new Error("The runtime requires an agent report signing key.");
   }
@@ -56,7 +58,7 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   });
   const app = createApp(db, {
     ...appOptions, engine: engine && { ...engine, reporting }, masterKeys, bearerPost: reports?.route,
-    settingsChecks: createSettingsChecks(env, fetcher), taskSourceFetch: fetcher,
+    settingsChecks: createSettingsChecks(env, fetcher, settingsHealthFetch), taskSourceFetch: fetcher,
   });
   if (bridge === undefined) return app;
   let closing: Promise<void> | undefined;
@@ -145,11 +147,14 @@ function runtimeProvider(db: Db, createTransport: TransportFactory, reports: Ret
   };
 }
 
-async function configuredTransport(file: string | undefined): Promise<TransportFactory | undefined> {
-  if (file === undefined) return;
-  const module = await import(pathToFileURL(resolve(file)).href) as { createTransport?: TransportFactory };
-  if (typeof module.createTransport !== "function") throw new Error("Missing T3 Code transport factory.");
-  return module.createTransport;
+async function configuredTransport(file: string | undefined): Promise<TransportModule> {
+  if (file === undefined) return {};
+  const { createTransport, settingsHealthFetch } = await import(pathToFileURL(resolve(file)).href) as TransportModule;
+  if (typeof createTransport !== "function") throw new Error("Missing T3 Code transport factory.");
+  if (settingsHealthFetch !== undefined && typeof settingsHealthFetch !== "function") {
+    throw new Error("Invalid T3 Code Settings health fetch hook.");
+  }
+  return { createTransport, settingsHealthFetch };
 }
 
 /** Serve an app owned by this process, including signal handling and the final shutdown deadline. */
@@ -196,11 +201,14 @@ async function start(): Promise<void> {
   const authority = host.includes(":") ? `[${host}]` : host;
   const origins = process.env.APP_ORIGINS?.split(",").map((origin) => origin.trim()) ??
     [new URL("http://" + authority + ":" + port).origin];
-  const createTransport = await configuredTransport(process.env.APP_T3CODE_TRANSPORT_MODULE);
+  const transport = await configuredTransport(process.env.APP_T3CODE_TRANSPORT_MODULE);
   const asset = loadAssets(new URL("../", import.meta.url));
-  const db = openDatabase(process.env.APP_DB_FILE ?? "app.db");
+  const keep = process.env.APP_DB_MIGRATION_BACKUP_KEEP;
+  const db = openDatabase(process.env.APP_DB_FILE ?? "app.db", {
+    migrationBackupKeep: keep === undefined ? undefined : Number(keep),
+  });
   try {
-    const app = createConfiguredApp(db, { origins, timezone: process.env.APP_TIMEZONE, asset, createTransport });
+    const app = createConfiguredApp(db, { origins, timezone: process.env.APP_TIMEZONE, asset, ...transport });
     serve(db, app, host, port);
   } catch (error) {
     db.close();
@@ -209,8 +217,10 @@ async function start(): Promise<void> {
 }
 
 if (import.meta.main) {
-  void start().catch(() => {
-    console.error("The app could not start. Check the database, assets and startup configuration.");
+  void start().catch((error: unknown) => {
+    console.error(error instanceof MigrationBackupError
+      ? error.message
+      : "The app could not start. Check the database, assets and startup configuration.");
     process.exitCode = 1;
   });
 }

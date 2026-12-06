@@ -2,9 +2,10 @@
 // database, and opening a migrated database is fast.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
 import {
@@ -200,6 +201,103 @@ test("a failing migration leaves no trace", (t) => {
   assert.throws(() => openDatabase(":memory:", { migrations: [{ ...MIGRATIONS[0]!, version: 2 }] }), /count up from 1/);
 });
 
+function backups(directory: string, database: string): string[] {
+  return readdirSync(directory).filter((name) => name.startsWith(`${database}.pre-migration-`)).sort();
+}
+
+test("a pending upgrade keeps a private snapshot of the old schema and committed WAL data", (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, "app.db");
+  const previous = MIGRATIONS.slice(0, 1);
+  openDatabase(file, { migrations: previous }).close();
+  const writer = new DatabaseSync(file);
+  t.after(() => writer.close());
+  writer.exec("PRAGMA wal_autocheckpoint = 0");
+  insertProject(writer, { name: "before", repo: "example/before" }, 1);
+  assert.ok(statSync(file + "-wal").size > 0);
+
+  const existing = backups(dir, "app.db");
+  openDatabase(file).close();
+  const added = backups(dir, "app.db").filter((name) => !existing.includes(name));
+  assert.equal(added.length, 1);
+  assert.match(added[0]!, /pre-migration-\d{4}-\d{2}-\d{2}T.*Z-/);
+  const snapshot = join(dir, added[0]!);
+  assert.equal(statSync(snapshot).mode & 0o777, 0o600);
+  const restored = new DatabaseSync(snapshot, { readOnly: true });
+  try {
+    assert.deepEqual(rows(restored, "SELECT repo FROM project"), [{ repo: "example/before" }]);
+    assert.deepEqual(rows(restored, "SELECT version FROM schema_migration"), [{ version: 1 }]);
+    assert.deepEqual(rows(restored, "PRAGMA integrity_check"), [{ integrity_check: "ok" }]);
+  } finally {
+    restored.close();
+  }
+  const afterUpgrade = backups(dir, "app.db");
+  openDatabase(file).close();
+  assert.deepEqual(backups(dir, "app.db"), afterUpgrade);
+});
+
+test("migration snapshots retain the default three or the configured count for their own database", (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, "app.db");
+  const unrelated = join(dir, "other.db");
+  openDatabase(unrelated, { migrations: MIGRATIONS.slice(0, 1) }).close();
+  const unrelatedBackups = backups(dir, "other.db");
+  writeFileSync(join(dir, "app.db.pre-migration-manual.db"), "");
+  const generated = () => backups(dir, "app.db").filter((name) => !name.includes("-manual."));
+  for (let version = 1; version <= 4; version++) {
+    openDatabase(file, { migrations: MIGRATIONS.slice(0, version) }).close();
+  }
+  assert.equal(generated().length, 3);
+  openDatabase(file, { migrationBackupKeep: 1 }).close();
+  assert.equal(generated().length, 1);
+  const latest = new DatabaseSync(join(dir, generated()[0]!), { readOnly: true });
+  try {
+    assert.deepEqual(rows(latest, "SELECT MAX(version) AS version FROM schema_migration"), [{ version: 4 }]);
+  } finally {
+    latest.close();
+  }
+  assert.deepEqual(backups(dir, "other.db"), unrelatedBackups);
+  assert.ok(existsSync(join(dir, "app.db.pre-migration-manual.db")));
+});
+
+test("a snapshot write failure refuses the upgrade and leaves the existing database intact", (t) => {
+  const dir = tempDir(t);
+  // The database name fits the filesystem limit but the timestamped snapshot name does not.
+  const file = join(dir, "a".repeat(215) + ".db");
+  const existing = new DatabaseSync(file);
+  existing.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('before')");
+  existing.close();
+
+  assert.throws(() => openDatabase(file), /pre-migration database backup failed/);
+  const unchanged = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.deepEqual(rows(unchanged, "SELECT value FROM retained"), [{ value: "before" }]);
+    assert.deepEqual(rows(unchanged, "SELECT name FROM sqlite_schema"), [{ name: "retained" }]);
+  } finally {
+    unchanged.close();
+  }
+  assert.ok(!readdirSync(dir).some((name) => name.startsWith(".migration-backup-")));
+});
+
+test("a later migration failure rolls back the whole upgrade and keeps the pre-upgrade snapshot", (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, "app.db");
+  const previous = MIGRATIONS.slice(0, 1);
+  openDatabase(file, { migrations: previous }).close();
+  const existing = backups(dir, "app.db");
+
+  assert.throws(() => openDatabase(file, { migrations: [
+    ...MIGRATIONS.slice(0, 2), { version: 3, name: "broken", sql: "SELECT * FROM missing" },
+  ] }), /migration 3 \(broken\) failed/);
+  const unchanged = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.deepEqual(rows(unchanged, "SELECT version FROM schema_migration"), [{ version: 1 }]);
+  } finally {
+    unchanged.close();
+  }
+  assert.equal(backups(dir, "app.db").filter((name) => !existing.includes(name)).length, 1);
+});
+
 test("concurrent opens of a new database apply each migration once", async (t) => {
   const dir = tempDir(t);
   for (let round = 0; round < 6; round++) {
@@ -224,6 +322,7 @@ test("concurrent opens of a new database apply each migration once", async (t) =
     const outcomes = await Promise.all(results);
     await Promise.all(workers.map((worker) => worker.terminate()));
     assert.deepEqual(outcomes.filter((o) => !o.ok), [], `round ${round}`);
+    assert.equal(backups(dir, `concurrent-${round}.db`).length, 1);
     const db = openDatabase(file);
     assert.deepEqual(rows(db, "SELECT version FROM schema_migration"), MIGRATIONS.map(({ version }) => ({ version })));
     db.close();

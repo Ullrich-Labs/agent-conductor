@@ -8,40 +8,31 @@ export interface AppliedMigration {
 }
 
 /**
- * Applies pending migrations in order and records them in schema_migration.
- *
- * Procedure for each migration (the SQLite procedure for schema changes, so a migration may rebuild a table):
- * 1. Turn foreign keys off. The setting cannot change inside a transaction, so this happens before BEGIN.
- * 2. BEGIN IMMEDIATE, then read the applied versions again. Another connection may have migrated meanwhile; the
- *    write lock makes the read and the change one step.
- * 3. Run the migration, record it, and run PRAGMA foreign_key_check. Any broken reference rolls everything back.
- * 4. COMMIT, then turn foreign keys on again (also after a failure).
- *
- * Refuses a database that is newer than this app or whose recorded migrations differ from the known list.
+ * Applies pending migrations and records them in schema_migration. The write lock covers the
+ * backup and the whole upgrade, so another starter cannot change the schema between them.
+ * Foreign keys are disabled for table rebuilds and checked after each migration.
  */
-export function migrate(db: DatabaseSync, migrations: readonly Migration[], now: () => number): void {
+export function migrate(
+  db: DatabaseSync, migrations: readonly Migration[], now: () => number, beforeUpgrade?: () => void,
+): void {
   migrations.forEach((migration, index) => {
-    if (migration.version !== index + 1) throw new Error(`migration versions must count up from 1 without gaps`);
+    if (migration.version !== index + 1) throw new Error("migration versions must count up from 1 without gaps");
   });
-  db.exec(`CREATE TABLE IF NOT EXISTS schema_migration (
-    version    INTEGER PRIMARY KEY,
-    name       TEXT    NOT NULL,
-    applied_at INTEGER NOT NULL
-  ) STRICT`);
-  // Fast path for the usual open: everything is applied already.
   if (checkApplied(db, migrations) === migrations.length) return;
 
-  const record = db.prepare("INSERT INTO schema_migration (version, name, applied_at) VALUES (?, ?, ?)");
-  for (;;) {
-    db.exec("PRAGMA foreign_keys = OFF");
-    try {
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        const next = migrations[checkApplied(db, migrations)];
-        if (next === undefined) {
-          db.exec("COMMIT");
-          return;
-        }
+  db.exec("PRAGMA foreign_keys = OFF");
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const applied = checkApplied(db, migrations);
+    if (applied < migrations.length) {
+      beforeUpgrade?.();
+      db.exec(`CREATE TABLE IF NOT EXISTS schema_migration (
+        version    INTEGER PRIMARY KEY,
+        name       TEXT    NOT NULL,
+        applied_at INTEGER NOT NULL
+      ) STRICT`);
+      const record = db.prepare("INSERT INTO schema_migration (version, name, applied_at) VALUES (?, ?, ?)");
+      for (const next of migrations.slice(applied)) {
         try {
           db.exec(next.sql);
           record.run(next.version, next.name, now());
@@ -50,19 +41,22 @@ export function migrate(db: DatabaseSync, migrations: readonly Migration[], now:
         } catch (error) {
           throw new Error(`migration ${next.version} (${next.name}) failed`, { cause: error });
         }
-        db.exec("COMMIT");
-      } catch (error) {
-        if (db.isTransaction) db.exec("ROLLBACK");
-        throw error;
       }
-    } finally {
-      db.exec("PRAGMA foreign_keys = ON");
     }
+    db.exec("COMMIT");
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON");
   }
 }
 
 /** Checks the recorded migrations against the known list and returns how many are applied. */
 function checkApplied(db: DatabaseSync, migrations: readonly Migration[]): number {
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migration'").get() === undefined) {
+    return 0;
+  }
   const applied = db
     .prepare("SELECT version, name, applied_at FROM schema_migration ORDER BY version")
     .all() as unknown as AppliedMigration[];
