@@ -20,9 +20,11 @@ export function openDatabase(file: string, options: OpenOptions = {}): Db {
   const db = new DatabaseSync(file, { enableForeignKeyConstraints: true });
   try {
     db.exec("PRAGMA foreign_keys = ON");
-    db.exec("PRAGMA busy_timeout = 5000");
+    // REPLACE deletes conflicting rows; with recursive triggers on, those deletes meet the delete guards.
+    db.exec("PRAGMA recursive_triggers = ON");
+    db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     if (file !== ":memory:" && file !== "") {
-      db.exec("PRAGMA journal_mode = WAL");
+      enableWal(db);
       db.exec("PRAGMA synchronous = NORMAL");
     }
     migrate(db, options.migrations ?? MIGRATIONS, options.now ?? Date.now);
@@ -33,6 +35,31 @@ export function openDatabase(file: string, options: OpenOptions = {}): Db {
   }
 }
 
+const BUSY_TIMEOUT_MS = 5000;
+
+/**
+ * Switches a file database to WAL. While several connections create the same new file, the switch can report
+ * "database is locked" without waiting for the busy timeout, so it is retried here until that timeout.
+ */
+function enableWal(db: Db): void {
+  const giveUp = Date.now() + BUSY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      const { journal_mode: mode } = db.prepare("PRAGMA journal_mode = WAL").get() as { journal_mode: string };
+      if (mode !== "wal") throw new Error(`could not switch the database to WAL (journal mode ${mode})`);
+      return;
+    } catch (error) {
+      if (!isBusy(error) || Date.now() > giveUp) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+}
+
+function isBusy(error: unknown): boolean {
+  const code = (error as { errcode?: unknown }).errcode;
+  return typeof code === "number" && (code & 0xff) === 5; // SQLITE_BUSY and its extended codes
+}
+
 /**
  * Writes a consistent copy of the open database to a new file (VACUUM INTO). The target must not exist.
  * The copy opens with openDatabase like the original.
@@ -41,33 +68,46 @@ export function exportDatabase(db: Db, target: string): void {
   db.prepare("VACUUM INTO ?").run(target);
 }
 
+/** A callback result that is not a promise: a transaction ends when its callback returns. */
+export type Synchronous<T> = T extends PromiseLike<unknown> ? never : T;
+
 /**
  * Runs fn in one transaction and returns its result. Nested calls use savepoints, so a caller can group several
  * data-access calls into one transaction. Any error rolls back the innermost level and is re-thrown.
+ *
+ * fn must be synchronous. A transaction cannot span an await: writes after it would land outside the
+ * transaction. The type refuses an async callback, and at run time a returned promise rolls back and throws.
  */
-export function transaction<T>(db: Db, fn: () => T): T {
-  if (db.isTransaction) {
-    const name = `sp_${++savepointCounter}`;
-    db.exec(`SAVEPOINT ${name}`);
-    try {
-      const result = fn();
-      db.exec(`RELEASE ${name}`);
-      return result;
-    } catch (error) {
-      db.exec(`ROLLBACK TO ${name}`);
-      db.exec(`RELEASE ${name}`);
-      throw error;
-    }
-  }
-  db.exec("BEGIN IMMEDIATE");
+export function transaction<T>(db: Db, fn: () => Synchronous<T>): Synchronous<T> {
+  const nested = db.isTransaction;
+  const name = `sp_${++savepointCounter}`;
+  db.exec(nested ? `SAVEPOINT ${name}` : "BEGIN IMMEDIATE");
   try {
     const result = fn();
-    db.exec("COMMIT");
+    if (isThenable(result)) {
+      // Keep the rejection from going unhandled; the caller gets the TypeError below instead.
+      Promise.resolve(result).catch(() => undefined);
+      throw new TypeError("transaction callback returned a promise; it must be synchronous");
+    }
+    db.exec(nested ? `RELEASE ${name}` : "COMMIT");
     return result;
   } catch (error) {
-    if (db.isTransaction) db.exec("ROLLBACK");
+    if (nested) {
+      db.exec(`ROLLBACK TO ${name}`);
+      db.exec(`RELEASE ${name}`);
+    } else if (db.isTransaction) {
+      db.exec("ROLLBACK");
+    }
     throw error;
   }
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
 }
 
 let savepointCounter = 0;

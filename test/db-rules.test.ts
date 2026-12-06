@@ -45,7 +45,7 @@ test("rule 1: a card has at most one open run", () => {
   db.exec(`INSERT INTO run (card_id, kind, attempt, launch_key, state, ended_at, created_at)
            VALUES (1, 'review', 1, 'key-closed', 'failed', 1, 0)`);
   db.exec("UPDATE slot_lease SET released_at = 1 WHERE run_id = 1");
-  db.exec("UPDATE run SET state = 'cancelled', ended_at = 1 WHERE id = 1");
+  db.exec("UPDATE run SET state = 'cancelled', ended_at = 1, deadline_at = NULL WHERE id = 1");
   db.exec(`INSERT INTO run (card_id, kind, attempt, launch_key, state, deadline_at, created_at)
            VALUES (1, 'work', 2, 'key-2', 'reserved', 10, 0)`);
   refuses(db, "UPDATE run SET state = 'reserved', ended_at = NULL, deadline_at = 5 WHERE launch_key = 'key-closed'", /closed run/);
@@ -120,8 +120,14 @@ test("rule 6: capacity cannot drop below what is in use", () => {
   db.exec(`INSERT INTO run (id, card_id, kind, attempt, launch_key, state, deadline_at, created_at)
            VALUES (2, 2, 'work', 1, 'key-2', 'reserved', 10, 0)`);
   refuses(db, "INSERT INTO slot_lease (host_slot_id, run_id, acquired_at) VALUES (2, 2, 6)", /retired/);
-  // A retired slot stays retired, and a released lease cannot be reopened or moved onto it.
+  // A retired slot stays retired.
   refuses(db, "UPDATE host_slot SET retired_at = NULL WHERE id = 2", /stays retired/);
+  // An open lease never moves: not to a free slot, not to another run, not to another start time.
+  db.exec("INSERT INTO host_slot (id, host_id, role, slot_no, created_at) VALUES (3, 1, 'worker', 3, 0)");
+  refuses(db, "UPDATE slot_lease SET host_slot_id = 3 WHERE id = 1", /released, once/);
+  refuses(db, "UPDATE slot_lease SET run_id = 2 WHERE id = 1", /released, once/);
+  refuses(db, "UPDATE slot_lease SET acquired_at = 1 WHERE id = 1", /released, once/);
+  // A released lease cannot be reopened or moved onto the retired slot.
   db.exec("UPDATE slot_lease SET released_at = 7 WHERE id = 1");
   refuses(db, "UPDATE slot_lease SET released_at = NULL WHERE id = 1", /released, once/);
   refuses(db, "UPDATE slot_lease SET host_slot_id = 2 WHERE id = 1", /released, once/);
@@ -173,7 +179,7 @@ test("rule 11: a batch only holds cards of its own project", () => {
   refuses(db, "INSERT INTO batch_card (batch_id, card_id, project_id, position, created_at) VALUES (1, 3, 1, 0, 0)", FOREIGN_KEY);
   refuses(db, "INSERT INTO batch_card (batch_id, card_id, project_id, position, created_at) VALUES (1, 3, 2, 0, 0)", FOREIGN_KEY);
   db.exec("INSERT INTO batch_card (id, batch_id, card_id, project_id, position, created_at) VALUES (1, 1, 1, 1, 0, 0)");
-  refuses(db, "UPDATE batch_card SET card_id = 3 WHERE id = 1", FOREIGN_KEY);
+  refuses(db, "UPDATE batch_card SET card_id = 3 WHERE id = 1", /keeps its batch and card/);
   refuses(db, "UPDATE card SET project_id = 2, source_key = '99' WHERE id = 1", FOREIGN_KEY);
 });
 
@@ -202,15 +208,15 @@ test("rule 14: log tables are never changed or deleted", () => {
   const db = rawFixture();
   db.exec("INSERT INTO run_transition (run_id, from_state, to_state, at, cause) VALUES (1, NULL, 'reserved', 0, 'granted')");
   db.exec("INSERT INTO audit (at, user_id, action, target) VALUES (0, 1, 'setting.set', 'setting:x')");
-  refuses(db, "UPDATE event SET kind = 'other'", /append-only/);
-  refuses(db, "DELETE FROM event", /append-only/);
-  refuses(db, "UPDATE run_transition SET cause = 'other'", /append-only/);
-  refuses(db, "DELETE FROM run_transition", /append-only/);
-  refuses(db, "UPDATE audit SET action = 'other'", /append-only/);
-  refuses(db, "DELETE FROM audit", /append-only/);
-  refuses(db, "INSERT OR REPLACE INTO event (id, at, kind, actor) VALUES (1, 0, 'replaced', 'test')", /append-only/);
-  refuses(db, "REPLACE INTO run_transition (id, run_id, to_state, at, cause) VALUES (1, 1, 'running', 0, 'x')", /append-only/);
-  refuses(db, "INSERT OR REPLACE INTO audit (id, at, action, target) VALUES (1, 0, 'x', 'y')", /append-only/);
+  refuses(db, "UPDATE event SET kind = 'other'", /append-only|never deleted/);
+  refuses(db, "DELETE FROM event", /append-only|never deleted/);
+  refuses(db, "UPDATE run_transition SET cause = 'other'", /append-only|never deleted/);
+  refuses(db, "DELETE FROM run_transition", /append-only|never deleted/);
+  refuses(db, "UPDATE audit SET action = 'other'", /append-only|never deleted/);
+  refuses(db, "DELETE FROM audit", /append-only|never deleted/);
+  refuses(db, "INSERT OR REPLACE INTO event (id, at, kind, actor) VALUES (1, 0, 'replaced', 'test')", /append-only|never deleted/);
+  refuses(db, "REPLACE INTO run_transition (id, run_id, to_state, at, cause) VALUES (1, 1, 'running', 0, 'x')", /append-only|never deleted/);
+  refuses(db, "INSERT OR REPLACE INTO audit (id, at, action, target) VALUES (1, 0, 'x', 'y')", /append-only|never deleted/);
   assert.equal((db.prepare("SELECT kind FROM event WHERE id = 1").get() as { kind: string }).kind, "test");
   db.exec("INSERT INTO event (at, kind, actor) VALUES (1, 'next', 'test')");
 });
@@ -364,7 +370,7 @@ test("further guards: closed runs, run identity, card closing, resolutions, JSON
   refuses(db, "UPDATE run SET card_id = 2 WHERE id = 1", /keeps its card/);
   refuses(db, "UPDATE run SET launch_key = 'other' WHERE id = 1", /keeps its card/);
   refuses(db, "UPDATE run SET state = 'running' WHERE id = 1", CHECK); // running needs started_at
-  db.exec("UPDATE run SET state = 'succeeded', ended_at = 1 WHERE id = 1");
+  db.exec("UPDATE run SET state = 'succeeded', ended_at = 1, deadline_at = NULL WHERE id = 1");
   refuses(db, "UPDATE run SET state = 'failed' WHERE id = 1", /closed run/);
   // A card is closed exactly while it is done or dropped; a hold reason only while held.
   refuses(db, "UPDATE card SET stage = 'done' WHERE id = 2", CHECK);
@@ -385,5 +391,5 @@ test("further guards: closed runs, run identity, card closing, resolutions, JSON
   db.exec(`UPDATE card SET head_sha = '${"a".repeat(40)}' WHERE id = 1`);
   // Foreign keys are on.
   refuses(db, "INSERT INTO run (card_id, kind, attempt, launch_key, state, deadline_at, created_at) VALUES (99, 'work', 1, 'k9', 'reserved', 1, 0)", FOREIGN_KEY);
-  refuses(db, "DELETE FROM card WHERE id = 1", FOREIGN_KEY);
+  refuses(db, "DELETE FROM card WHERE id = 1", /never deleted/);
 });

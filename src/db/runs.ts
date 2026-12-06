@@ -142,8 +142,9 @@ export function reserveRun(db: Db, newRun: NewRun, at: number, cause = "granted"
 
 /**
  * Moves a run to another state and writes the transition, in one transaction. Leaving `reserved` stamps
- * `started_at`; closing stamps `ended_at` (raised to `started_at` if the clock went back) and releases the run's
- * slot lease. `patch` sets other fields in the same write, for example the next deadline or the result.
+ * `started_at`; closing stamps `ended_at` (raised to `started_at` if the clock went back), clears the deadline
+ * (a closed run has none) and releases the run's slot lease. `patch` sets other fields in the same write, for
+ * example the next deadline or the result.
  */
 export function transitionRun(
   db: Db,
@@ -158,7 +159,7 @@ export function transitionRun(
     if (current.state === to) throw new Error(`run ${runId} is already ${to}`);
     const closing = CLOSED_RUN_STATES.includes(to);
     const starting = OPEN_RUN_STATES.includes(to) && to !== "reserved";
-    const { assignments, params } = patchSql(patch);
+    const { assignments, params } = patchSql(closing ? { ...patch, deadline_at: null } : patch);
     run(
       db,
       `UPDATE run SET

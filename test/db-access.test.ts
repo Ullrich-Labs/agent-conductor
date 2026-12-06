@@ -89,7 +89,7 @@ test("runs: attempts, launch keys, transitions and lease release on close", () =
   const closed = db.transitionRun(conn, first.id, "failed", 5, "errored", { error_class: "transient" });
   assert.deepEqual(
     [closed.state, closed.started_at, closed.ended_at, closed.deadline_at, closed.external_ref, closed.tokens_in, closed.nudges],
-    ["failed", 21, 21, 200, "thread-1", 10, 1],
+    ["failed", 21, 21, null, "thread-1", 10, 1],
   );
   assert.equal(db.getOpenLease(conn, first.id), undefined);
   assert.equal(db.listFreeSlots(conn, "worker").length, 1);
@@ -250,6 +250,30 @@ test("nested transactions roll back the inner part only", () => {
     /CHECK/,
   );
   assert.equal(db.getCard(conn, card)!.stage, "up_next");
+  assert.equal(conn.isTransaction, false);
+});
+
+test("a transaction refuses an async callback and rolls back, also when nested", async () => {
+  const { conn, card } = setup();
+  const kinds = () => db.listCardHistory(conn, card).map((e) => e.kind);
+  const asyncWrite = async (kind: string) => {
+    db.recordEvent(conn, { at: 1, kind, card_id: card, actor: "test" });
+    await null;
+    throw new Error("rejected later");
+  };
+  // @ts-expect-error: the callback must be synchronous
+  assert.throws(() => db.transaction(conn, () => asyncWrite("outer-async")), /must be synchronous/);
+  assert.equal(conn.isTransaction, false);
+  db.transaction(conn, () => {
+    db.recordEvent(conn, { at: 1, kind: "outer", card_id: card, actor: "test" });
+    // @ts-expect-error: the callback must be synchronous
+    assert.throws(() => db.transaction(conn, () => asyncWrite("inner-async")), /must be synchronous/);
+    // A thenable that is not a promise counts as well.
+    const thenable = { then: () => undefined };
+    assert.throws(() => db.transaction(conn, () => thenable as never), /must be synchronous/);
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(kinds(), ["card.created", "outer"]);
   assert.equal(conn.isTransaction, false);
 });
 

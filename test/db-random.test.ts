@@ -495,6 +495,13 @@ function verify(driver: Driver): void {
     }
   }
 
+  // A closed run has no deadline; an open one has one (rule 3, engine.md section 4).
+  assert.deepEqual(
+    rows("SELECT id FROM run WHERE (state IN ('succeeded', 'failed', 'cancelled')) = (deadline_at IS NOT NULL)"),
+    [],
+    "closed runs have no deadline",
+  );
+
   // Every run was started through exactly one launch row.
   assert.deepEqual(rows("SELECT id FROM run WHERE launch_key NOT IN (SELECT dedupe_key FROM outbox WHERE kind = 'launch')"), []);
   assert.deepEqual(rows("PRAGMA foreign_key_check"), []);

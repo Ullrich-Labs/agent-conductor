@@ -7,6 +7,29 @@
 // - Enumerations are CHECK constraints (rule 18). The lists match src/db/enums.ts; a test keeps them in step.
 // - Foreign keys default to RESTRICT behaviour (no action clauses). Nothing is deleted in normal use.
 // - Rule numbers refer to section 4 of the data model.
+// - Trigger conditions are NULL-safe (IS / IS NOT): UPDATE OR REPLACE swaps a NULL for the column default only after
+//   the BEFORE triggers have seen the NULL.
+// - No row is ever deleted, and no insert may reuse an existing id (guards at the end of this file). With
+//   PRAGMA recursive_triggers = ON (set by openDatabase) this also refuses every REPLACE that would delete a row.
+
+/** Every table of this migration. Each gets the row guards below; a test checks that none is missing. */
+const TABLES = [
+  "user", "project", "card", "card_dependency", "batch", "batch_card", "host", "host_slot", "run", "run_transition",
+  "review_finding", "stage_interval", "slot_lease", "event", "outbox", "needs_owner", "owner_action", "setting",
+  "secret", "audit",
+] as const;
+
+// Nothing is deleted in normal use (data-model.md section 2). Refusing every delete also refuses the delete that
+// INSERT OR REPLACE and UPDATE OR REPLACE perform on a conflicting row, when recursive_triggers is on (it is on
+// every connection opened by openDatabase). Refusing an insert that reuses an existing id closes the most direct
+// REPLACE also on a connection without that setting.
+const rowGuards = TABLES.map(
+  (table) => `CREATE TRIGGER ${table}_no_delete BEFORE DELETE ON ${table}
+BEGIN SELECT RAISE(ABORT, '${table}: rows are never deleted or replaced'); END;
+CREATE TRIGGER ${table}_no_reused_id BEFORE INSERT ON ${table}
+WHEN EXISTS (SELECT 1 FROM ${table} WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, '${table}: rows are never deleted or replaced'); END;`,
+).join("\n");
 
 export const sql = `
 -- Users and sessions are defined in task 7. The user table exists now so foreign keys have a target.
@@ -118,11 +141,20 @@ BEGIN
 END;
 
 CREATE TRIGGER batch_card_finished_batch_update
-BEFORE UPDATE OF batch_id, state ON batch_card
-WHEN NEW.state IN ('queued', 'active')
+BEFORE UPDATE OF state ON batch_card
+WHEN (NEW.state IS NULL OR NEW.state IN ('queued', 'active'))
  AND (SELECT state FROM batch WHERE id = NEW.batch_id) IN ('done', 'stopped')
 BEGIN
   SELECT RAISE(ABORT, 'batch is finished and takes no new cards');
+END;
+
+-- A membership never moves to another batch or card; leaving and joining are new rows. Without this, moving a
+-- membership would add a card to a finished batch.
+CREATE TRIGGER batch_card_identity_fixed
+BEFORE UPDATE OF batch_id, card_id, project_id ON batch_card
+WHEN NEW.batch_id IS NOT OLD.batch_id OR NEW.card_id IS NOT OLD.card_id OR NEW.project_id IS NOT OLD.project_id
+BEGIN
+  SELECT RAISE(ABORT, 'a membership keeps its batch and card');
 END;
 
 -- 3.3 Servers and slots (before runs, which reference hosts) -----------------------------------------
@@ -155,9 +187,9 @@ CREATE TABLE run (
   attempt             INTEGER NOT NULL CHECK (attempt >= 1),
   parent_run_id       INTEGER REFERENCES run (id),
   host_id             INTEGER REFERENCES host (id),
-  runtime             TEXT,
-  model               TEXT,
-  effort              TEXT,
+  runtime             TEXT    CHECK (runtime <> ''),
+  model               TEXT    CHECK (model <> ''),
+  effort              TEXT    CHECK (effort <> ''),
   launch_key          TEXT    NOT NULL CHECK (launch_key <> ''),
   external_ref        TEXT,
   state               TEXT    NOT NULL DEFAULT 'reserved'
@@ -171,13 +203,13 @@ CREATE TABLE run (
   nudges              INTEGER NOT NULL DEFAULT 0 CHECK (nudges >= 0),
   last_observation_id TEXT,
   result              TEXT    CHECK (json_valid(result)),
-  error_class         TEXT,
+  error_class         TEXT    CHECK (error_class <> ''),
   tokens_in           INTEGER CHECK (tokens_in >= 0),
   tokens_out          INTEGER CHECK (tokens_out >= 0),
   cost                REAL    CHECK (cost >= 0),
   created_at          INTEGER NOT NULL,
-  -- Rule 3: an open run always has a deadline.
-  CHECK (state NOT IN ('reserved', 'starting', 'running', 'unknown') OR deadline_at IS NOT NULL),
+  -- Rule 3: an open run always has a deadline, and a closed run has none (engine.md section 4).
+  CHECK ((state IN ('reserved', 'starting', 'running', 'unknown')) = (deadline_at IS NOT NULL)),
   -- Rule 4: a closed run has an end time, not before its start; an open run has none.
   CHECK ((state IN ('succeeded', 'failed', 'cancelled')) = (ended_at IS NOT NULL)),
   CHECK (ended_at IS NULL OR started_at IS NULL OR ended_at >= started_at),
@@ -196,15 +228,15 @@ CREATE INDEX run_state_deadline ON run (state, deadline_at);
 -- One row per agent run: a closed run never reopens, and a run never changes identity.
 CREATE TRIGGER run_closed_is_final
 BEFORE UPDATE OF state ON run
-WHEN OLD.state IN ('succeeded', 'failed', 'cancelled') AND NEW.state <> OLD.state
+WHEN OLD.state IN ('succeeded', 'failed', 'cancelled') AND NEW.state IS NOT OLD.state
 BEGIN
   SELECT RAISE(ABORT, 'a closed run does not change state');
 END;
 
 CREATE TRIGGER run_identity_fixed
 BEFORE UPDATE OF card_id, kind, attempt, launch_key ON run
-WHEN NEW.card_id <> OLD.card_id OR NEW.kind <> OLD.kind OR NEW.attempt <> OLD.attempt
-  OR NEW.launch_key <> OLD.launch_key
+WHEN NEW.card_id IS NOT OLD.card_id OR NEW.kind IS NOT OLD.kind OR NEW.attempt IS NOT OLD.attempt
+  OR NEW.launch_key IS NOT OLD.launch_key
 BEGIN
   SELECT RAISE(ABORT, 'a run keeps its card, kind, attempt and launch key');
 END;
@@ -296,7 +328,8 @@ END;
 CREATE TRIGGER slot_lease_release_only
 BEFORE UPDATE ON slot_lease
 WHEN OLD.released_at IS NOT NULL
-  OR NEW.host_slot_id <> OLD.host_slot_id OR NEW.run_id <> OLD.run_id OR NEW.acquired_at <> OLD.acquired_at
+  OR NEW.host_slot_id IS NOT OLD.host_slot_id OR NEW.run_id IS NOT OLD.run_id
+  OR NEW.acquired_at IS NOT OLD.acquired_at
 BEGIN
   SELECT RAISE(ABORT, 'a lease can only be released, once');
 END;
@@ -409,26 +442,14 @@ CREATE TABLE audit (
 -- Rule 14: log tables are never changed or deleted. The audit trail is kept the same way.
 CREATE TRIGGER event_no_update BEFORE UPDATE ON event
 BEGIN SELECT RAISE(ABORT, 'event is append-only'); END;
-CREATE TRIGGER event_no_delete BEFORE DELETE ON event
-BEGIN SELECT RAISE(ABORT, 'event is append-only'); END;
 CREATE TRIGGER run_transition_no_update BEFORE UPDATE ON run_transition
-BEGIN SELECT RAISE(ABORT, 'run_transition is append-only'); END;
-CREATE TRIGGER run_transition_no_delete BEFORE DELETE ON run_transition
 BEGIN SELECT RAISE(ABORT, 'run_transition is append-only'); END;
 CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
 BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
-CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
-BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
--- INSERT OR REPLACE deletes the old row without firing delete triggers, so an insert may not reuse an id.
-CREATE TRIGGER event_no_replace BEFORE INSERT ON event
-WHEN EXISTS (SELECT 1 FROM event WHERE id = NEW.id)
-BEGIN SELECT RAISE(ABORT, 'event is append-only'); END;
-CREATE TRIGGER run_transition_no_replace BEFORE INSERT ON run_transition
-WHEN EXISTS (SELECT 1 FROM run_transition WHERE id = NEW.id)
-BEGIN SELECT RAISE(ABORT, 'run_transition is append-only'); END;
-CREATE TRIGGER audit_no_replace BEFORE INSERT ON audit
-WHEN EXISTS (SELECT 1 FROM audit WHERE id = NEW.id)
-BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
+
+-- Rule 14 for deletes, and every other table too: see the guards below.
+
+${rowGuards}
 
 -- The installation's own id, part of every launch key. A copy of the database is the same installation.
 INSERT INTO setting (key, value, updated_at, updated_by, created_at)

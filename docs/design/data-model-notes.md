@@ -16,7 +16,7 @@ section 7. Code: `src/db/` (migrations in `src/db/migrations/`). Tests: `test/db
 - **Enumerations the document does not list:** `card.size` (`xs`–`xl`, from the UI draft), `card.risk`
   (`low`, `medium`, `high`), `review_finding.severity` (`blocker`, `major`, `minor`, `nit`), `host.state`
   (`unknown`, `online`, `offline`). Rule 18 asks for a CHECK on every enumeration.
-- **Free text (non-empty) instead of a CHECK:** `needs_owner.kind`, `event.kind`, `owner_action.kind`,
+- **Free text instead of an enumeration (a CHECK refuses the empty string):** `needs_owner.kind`, `event.kind`, `owner_action.kind`,
   `run.error_class`, `run.runtime`, `run.model`, `run.effort`. Tasks 4 and 5 own these lists and they will grow. In
   SQLite a changed CHECK needs a table rebuild, so they get one when the lists are settled.
 - **`batch.parallel_limit >= 1`, not `>= 0`.** A limit of 0 would stall a running batch silently.
@@ -27,10 +27,17 @@ section 7. Code: `src/db/` (migrations in `src/db/migrations/`). Tests: `test/db
 - **`setting` has a unique `key`.** Migration 1 writes `installation_id` with a random value. A copy of the
   database is the same installation, so its launch keys stay the same. The data-access layer refuses to change it.
 - **Migrations are recorded in `schema_migration`.** Opening refuses a database that is newer than the app or whose
-  recorded migrations differ.
+  recorded migrations differ. Each migration runs with foreign keys off, which must be set before the transaction.
+  It reads the applied versions again under `BEGIN IMMEDIATE`, so concurrent opens apply each migration once. It
+  runs `foreign_key_check` before commit, so a migration may rebuild a referenced table. Switching a new file to
+  WAL is retried while another connection creates the same file.
+- **`transaction()` is synchronous.** Its type refuses an async callback. At run time a returned promise rolls
+  back and throws, because writes after an `await` would land outside the transaction.
 - **An exported copy is made with `VACUUM INTO`** (`exportDatabase`). The copy opens with the same code.
+- **Rule 3 is two-way: a closed run has no deadline** (engine.md section 4). Closing a run clears it.
 - **Rule 20: "finished batch" means `done` or `stopped`.** The trigger refuses any insert into such a batch and
-  refuses re-activating a member. The random test checks rule 20 like this: `done` or `stopped` means every card is
+  refuses re-activating a member. A membership never changes batch or card (leaving and joining are new rows), so
+  no update can move a card into a finished batch. The random test checks rule 20 like this: `done` or `stopped` means every card is
   finished or removed; `running` or `paused` means at least one card is queued or active. Empty `draft` batches are
   allowed.
 - **Rule 19 for cards:** a stage change closes the open `stage_interval`, opens the next one and writes a
@@ -39,8 +46,14 @@ section 7. Code: `src/db/` (migrations in `src/db/migrations/`). Tests: `test/db
   - Runs: a closed run never reopens; card, kind, attempt and launch key never change; `(card, kind, attempt)` is
     unique.
   - Slots: a slot retirement is final, and a lease can only be released, once.
-  - Logs: `audit` is append-only like `event` and `run_transition`. All three refuse `INSERT OR REPLACE`, which
-    would otherwise delete a row without firing the delete triggers.
+  - Logs: `audit` is append-only like `event` and `run_transition`.
+  - No row of any table is deleted ("nothing is deleted in normal use"). Every table has a delete guard and a guard
+    against an insert that reuses an existing id. `openDatabase` turns `recursive_triggers` on, so the delete
+    behind `INSERT OR REPLACE` and `UPDATE OR REPLACE` also meets the delete guard. A connection without that
+    setting is still refused a REPLACE on an existing id, but not one on another unique index. Future retention
+    needs a migration that relaxes the guard.
+  - Trigger conditions are NULL-safe: `UPDATE OR REPLACE ... SET x = NULL` swaps in the column default only
+    after the triggers have run.
   - Rows stay consistent: `closed_at` is set exactly while a card is `done` or `dropped`; `hold_reason` is set
     only while a card is held; a "needs you" entry has a resolution exactly when it is resolved; batch start and
     finish times follow the state.

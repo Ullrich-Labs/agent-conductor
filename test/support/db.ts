@@ -13,8 +13,7 @@ export function memoryDb(): Db {
  * host 1 with worker slots 1 and 2; batch 1 (project 1, running) and batch 2 (project 1, draft); run 1 (card 1,
  * reserved, holding slot 1); event 1.
  */
-export function rawFixture(): Db {
-  const db = memoryDb();
+export function rawFixture(db: Db = memoryDb()): Db {
   db.exec(`
     INSERT INTO user (id, name, created_at) VALUES (1, 'owner', 0);
     INSERT INTO project (id, name, repo, created_at) VALUES (1, 'one', 'acme/one', 0), (2, 'two', 'acme/two', 0);
