@@ -8,6 +8,8 @@ import type {
   FindingInfo,
   Id,
   NeedInfo,
+  NeedKind,
+  PullRequestSelection,
   Policy,
   RunInfo,
   RunKind,
@@ -184,17 +186,49 @@ export function isObservedHead(card: CardInfo, head: string | null, state: "open
     card.task_pull_request === JSON.stringify([card.pr_number, state, head]);
 }
 
-/** The last open PR observation the owner can explicitly adopt for a publication wait. */
-export function publicationReviewHead(view: View): { number: number; head: string } | null {
-  const card = view.card;
-  if (card?.publication_run_id == null || card.task_pull_request == null) return null;
+function observedPullRequest(card: CardInfo): { number: number; state: "open" | "closed" | "merged"; headSha: string } | null {
+  if (card.task_pull_request == null) return null;
   let raw: unknown;
   try { raw = JSON.parse(card.task_pull_request); } catch { return null; }
-  if (!Array.isArray(raw) || raw[1] !== "open" || !Number.isSafeInteger(raw[0]) || raw[0] <= 0 ||
+  if (!Array.isArray(raw) || (raw[1] !== "open" && raw[1] !== "closed" && raw[1] !== "merged") ||
+      !Number.isSafeInteger(raw[0]) || raw[0] <= 0 ||
       typeof raw[2] !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(raw[2])) return null;
-  if (card.stage === "fix") return card.pr_number === raw[0] && card.head_sha === raw[2] ? { number: raw[0], head: raw[2] } : null;
+  return { number: raw[0], state: raw[1], headSha: raw[2] };
+}
+
+export function publicationPullRequestNumber(view: View): number | null {
+  const card = view.card;
+  if (card?.publication_run_id == null) return null;
+  if (card.stage === "fix") return card.pr_number;
+  if (card.stage !== "working") return null;
   const result = view.runs.find((r) => r.id === card.publication_run_id)?.result as { pr_number?: number } | null;
-  return card.stage === "working" && result?.pr_number === raw[0] ? { number: raw[0], head: raw[2] } : null;
+  return result?.pr_number ?? null;
+}
+
+/** The last open PR observation the owner can explicitly adopt for a publication wait. */
+export function publicationReviewHead(view: View): { number: number; headSha: string } | null {
+  const card = view.card;
+  if (card === null) return null;
+  const observed = observedPullRequest(card);
+  if (observed?.state !== "open" || observed.number !== publicationPullRequestNumber(view)) return null;
+  if (card.stage === "fix" && card.head_sha !== observed.headSha) return null;
+  return { number: observed.number, headSha: observed.headSha };
+}
+
+/** The PR identity and head shown with a decision. An absent observation has a null SHA. */
+export function decisionPullRequest(view: View, kind: NeedKind, option: string): PullRequestSelection | undefined {
+  const card = view.card;
+  if (card === null) return undefined;
+  if (kind === "pr_not_observed" || kind === "fix_not_published") {
+    const number = publicationPullRequestNumber(view);
+    const observed = observedPullRequest(card);
+    return { number, headSha: observed?.number === number ? observed.headSha : null };
+  }
+  if ((kind === "ready_to_merge" && option === "send_back") || (kind === "pr_closed" && option === "continue_new_pr")) {
+    const missing = card.task_pull_request === JSON.stringify([card.pr_number, "missing", null]);
+    return { number: card.pr_number, headSha: missing ? null : card.head_sha };
+  }
+  return undefined;
 }
 
 /** An explicit hold can be released when there is no entry to decide. */

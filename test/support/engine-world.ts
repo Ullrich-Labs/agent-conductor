@@ -308,7 +308,6 @@ export class World {
       }
       case "RunReported":
       case "PublicationDeadlinePassed":
-      case "ReportedPullRequestMissing":
       case "ReleaseHold":
       case "PullRequestObserved":
       case "TaskChanged":

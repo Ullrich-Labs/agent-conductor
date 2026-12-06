@@ -47,6 +47,7 @@ export interface TaskSourceBatch {
   issues: readonly TaskIssue[];
   unavailable: readonly TaskIssueUnavailable[];
   pullRequests: readonly TaskPullRequest[];
+  missingPullRequests?: readonly number[];
   /** For `TaskTargets.headCommits`: the open pull request found for each commit, if any. */
   replacements?: readonly TaskPullRequestForCommit[];
   reportedPullRequests?: readonly ObservedReportedPullRequest[];

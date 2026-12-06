@@ -1408,6 +1408,7 @@ export function pickRandomTargetAndFact(
             kind: "OwnerDecision",
             needsOwnerId: entry.id,
             option,
+            pullRequest: { number: card.prNumber, headSha: card.headSha },
             note: option === "send_back" ? "please revise" : undefined,
             userId: 1,
           },

@@ -1,7 +1,7 @@
 import { cardLinkHref } from "../card-link.ts";
 import { isOpenRunState, listActivity, type CardSize, type Db, type EventRow, type RunRow } from "../db/index.ts";
 import { assign, NEED_OPTIONS, want, type NeedInfo, type WaitReason } from "../engine/index.ts";
-import { allowedFixRounds, canReleaseHold, publicationReviewHead } from "../engine/want.ts";
+import { allowedFixRounds, canReleaseHold, decisionPullRequest, publicationReviewHead } from "../engine/want.ts";
 import { ACTIVITY_LIMIT } from "../now/apply.ts";
 import type { LiveStatus, NowSnapshot, RunView } from "../now/contract.ts";
 import { assembleNeutral, type WCard, type WRun } from "../now/projection.ts";
@@ -164,10 +164,12 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
         card.project_id === view?.card?.project_id && card.pr_number === observed.number) ? observed : null;
       const options = n.options.filter((option) =>
         !(startReported && option === "confirm_missing") && (option !== "review_current_head" || candidate !== null));
+      const pullRequest = view && options.map((option) => decisionPullRequest(view, n.kind, option)).find((target) => target !== undefined);
       return {
         id: n.id, kind: n.kind, cardId: n.card_id, batchId: n.batch_id, openedAt: n.opened_at,
         summary: startReported ? "A report confirms this run started. Its worker may still be running."
-          : candidate ? `${n.reason} The current head of PR #${candidate.number} is ${candidate.head}.` : n.reason,
+          : n.reason,
+        pullRequest,
         options,
         optionLabels: n.kind === "run_overdue" ? { wait_longer: "Wait longer" } : undefined,
       };

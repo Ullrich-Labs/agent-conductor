@@ -20,7 +20,7 @@ export type ActiveRunKind = "work" | "review" | "fix";
 export type ReviewVerdict = "approve" | "changes";
 export type StartRefusedErrorClass = "transient" | "permanent";
 export type ObservedRunStatus = "active" | "idle" | "errored" | "gone";
-export type ObservedPrState = "open" | "merged" | "closed";
+export type ObservedPrState = "open" | "merged" | "closed" | "missing";
 
 export type NeedsOwnerKind =
   | "ready_to_merge"
@@ -152,7 +152,7 @@ export interface CardSnapshot {
   readonly holdReason: string | null;
   readonly prNumber: number | null;
   readonly headSha: string | null;
-  readonly observedPr?: readonly [number, ObservedPrState, string] | null;
+  readonly observedPr?: readonly [number, ObservedPrState, string | null] | null;
   readonly publication?: { readonly runId: number; readonly deadlineAt: number | null } | null;
   readonly ownerHeld?: 0 | 1;
   readonly orderKey: number;
@@ -418,7 +418,7 @@ export interface PullRequestObservedFact {
   readonly cardId: number;
   readonly prNumber: number;
   readonly state: ObservedPrState;
-  readonly headSha: string;
+  readonly headSha: string | null;
 }
 
 export interface TaskChangedFact {
@@ -432,6 +432,7 @@ export interface OwnerDecisionFact {
   readonly kind: "OwnerDecision";
   readonly needsOwnerId: number;
   readonly option: OwnerDecisionOption;
+  readonly pullRequest?: { readonly number: number | null; readonly headSha: string | null };
   readonly note?: string;
   readonly dependencyCardId?: number;
   readonly userId?: number | null;

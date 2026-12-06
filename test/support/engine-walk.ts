@@ -238,7 +238,9 @@ function moves(w: World, opts: WalkOptions): Move[] {
     for (const option of n.options) {
       if (LINK.has(option)) continue;
       if (GRANTING.has(`${n.kind}:${option}`)) continue;
-      out.push({ fact: { type: "OwnerDecision", need_id: n.id, option, note: "note", user_id: null } });
+      const card = n.card_id === null ? undefined : w.cards.get(n.card_id);
+      const pull_request = card && { number: card.pr_number, headSha: card.head_sha };
+      out.push({ fact: { type: "OwnerDecision", need_id: n.id, option, pull_request, note: "note", user_id: null } });
     }
   }
   if (opts.startDraft && batch.state === "draft") {

@@ -63,7 +63,7 @@ function applyToSubject(
   }
   if (fact.type === "OwnerDecision" && fact.user_id != null && result.reason === "applied") {
     db.recordOwnerAction(conn, { user_id: fact.user_id, kind: "decide", card_id: view.card?.id,
-      needs_owner_id: fact.need_id, at, detail: { option: fact.option } });
+      needs_owner_id: fact.need_id, at, detail: { option: fact.option, ...(fact.pull_request && { pullRequest: fact.pull_request }) } });
   }
   writeEngineChanges(conn, result.changes, at, actor);
   notifyDependents(conn, result.changes, at, policy);
@@ -93,10 +93,9 @@ export function applyTaskFact(conn: db.Db, fact: TaskFact, at: number, policy: F
       engineFact = { type: fact.kind, card_id, closed: fact.closed };
       break;
     case "PullRequestObserved":
-      engineFact = { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: fact.headSha, contains_sha: fact.containsSha };
-      break;
-    case "ReportedPullRequestMissing":
-      engineFact = { type: fact.kind, card_id, run_id: fact.runId };
+      engineFact = fact.state === "missing"
+        ? { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: null }
+        : { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: fact.headSha, contains_sha: fact.containsSha };
       break;
     case "TaskIssueAccessChanged":
       engineFact = fact.status === "needs_owner"

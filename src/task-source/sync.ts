@@ -19,7 +19,7 @@ export type TaskFact =
       observations: number; firstSeenAt: number }
   | { kind: "TaskIssueAccessChanged"; cardId: number; status: "restored" | "removed" }
   | ({ kind: "PullRequestObserved"; cardId: number; containsSha?: string } & TaskPullRequest)
-  | { kind: "ReportedPullRequestMissing"; cardId: number; runId: number };
+  | { kind: "PullRequestObserved"; cardId: number; number: number; state: "missing"; headSha: null };
 
 export interface RecordedTaskFact {
   eventId: number;
@@ -99,6 +99,12 @@ export async function syncProjectTasks(
       const card = findCardBySource(db, projectId, String(access.number));
       if (card !== undefined && syncIssueAccess(db, card, access.reason, at, report)) issueWritten = true;
     }
+    const observeMissing = (card: CardRow, number: number) => {
+      const observation = JSON.stringify([number, "missing", null]);
+      if (card.task_pull_request === observation) return;
+      if (applyFact === undefined) updateCardTaskPullRequest(db, card.id, observation);
+      report({ kind: "PullRequestObserved", cardId: card.id, number, state: "missing", headSha: null });
+    };
     const observePull = (card: CardRow, pull: TaskPullRequest) => {
       const observation = JSON.stringify([pull.number, pull.state, pull.headSha]);
       if (card.task_pull_request === observation && (applyFact === undefined || card.head_sha === pull.headSha)) return;
@@ -110,13 +116,17 @@ export async function syncProjectTasks(
       if (card === undefined || card.stage === "done") continue;
       observePull(card, pull);
     }
+    for (const number of batch.missingPullRequests ?? []) {
+      const card = findCardByPullRequest(db, projectId, number);
+      if (card !== undefined && card.stage !== "done" && card.stage !== "dropped") observeMissing(card, number);
+    }
     for (const target of pending) {
       const card = getCard(db, target.cardId);
       if (card?.publication_run_id !== target.runId || card.stage !== "working") continue;
       const observed = batch.reportedPullRequests?.find(({ number, commit }) => number === target.number && commit === target.commit);
       if (observed === undefined) continue;
       if (observed.pull === null) {
-        if (card.task_pull_request !== null) report({ kind: "ReportedPullRequestMissing", cardId: card.id, runId: target.runId });
+        observeMissing(card, target.number);
         continue;
       }
       const { pull } = observed;

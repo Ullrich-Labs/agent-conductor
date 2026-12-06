@@ -13,7 +13,7 @@ import {
   acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getInstallationId, getNeedsOwner, getOpenRun, getRun,
   getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listCardRuns,
   listOpenNeedsOwner, listOutboxInState, listOwnerActions, moveOutbox, openDatabase, openNeedsOwner, putSecret, readTransaction,
-  recordEvent, reserveRun, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, transitionRun, writeSettingValue, type Db,
+  recordEvent, reserveRun, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, setPublication, transitionRun, writeSettingValue, type Db,
 } from "../src/db/index.ts";
 import { updateCardTaskPullRequest } from "../src/db/task-source.ts";
 import { acquireLoopOwner } from "../src/db/loop-owner.ts";
@@ -21,7 +21,8 @@ import { createConfiguredApp } from "../src/index.ts";
 import {
   createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, T3CodeBridge, type ReportRelayRecovery, type RuntimeStart,
 } from "../src/runtime/index.ts";
-import { applyFact } from "../src/loop/facts.ts";
+import { applyFact, applyTaskFact } from "../src/loop/facts.ts";
+import { GitHubTaskSource, syncProjectTasks } from "../src/task-source/index.ts";
 import { defaultPolicy } from "../src/engine/index.ts";
 import { applyOps } from "../src/now/apply.ts";
 import type { NowSnapshot, StreamMessage } from "../src/now/contract.ts";
@@ -318,7 +319,7 @@ test("Now commands go through engine facts and queue any required outside action
   assert.ok(removed.ops.some((op) => op.op === "card.drop" && op.id === 102));
   assert.ok(removed.ops.some((op) => op.op === "lanes.put"));
   assert.equal((await post("/api/needs/410/decide", { optionId: "send_back" })).statusCode, 422);
-  assert.equal((await post("/api/needs/410/decide", { optionId: "send_back", note: "Please cover the anonymous state." })).statusCode, 202);
+  assert.equal((await post("/api/needs/410/decide", { optionId: "send_back", note: "Please cover the anonymous state.", pullRequest: s.needs.find((need) => need.id === 410)?.pullRequest })).statusCode, 202);
   assert.equal(getCard(f.db, 128)?.stage, "fix");
   assert.equal(getNeedsOwner(f.db, 410)?.resolved_by, f.admin.id);
   assert.equal(listOwnerActions(f.db, 128).length, 1);
@@ -921,6 +922,91 @@ test("enabling the only worker in Settings clears cannot_place and starts the ca
   await f.settle();
   assert.equal(getNeedsOwner(f.db, need.id)?.resolution, "host_enabled");
   assert.equal(getOpenRun(f.db, f.card)?.state, "running");
+});
+
+function publicationDecisionFixture(t: TestContext) {
+  const f = engineServer(t);
+  const firstHead = "1".repeat(40);
+  const reportedHead = "3".repeat(40);
+  const policy = defaultPolicy("test");
+  const at = FIXED_CLOCK;
+  const cardId = f.card;
+  f.app.write(() => {
+    setCardStage(f.db, cardId, { stage: "fix", waiting_on: "merge", at, actor: "test" });
+    setCardPullRequest(f.db, cardId, { pr_number: 1, head_sha: firstHead });
+    const run = reserveRun(f.db, { card_id: cardId, kind: "fix", base_sha: firstHead, deadline_at: at }, at);
+    transitionRun(f.db, run.id, "starting", at, "test");
+    transitionRun(f.db, run.id, "succeeded", at, "test", {
+      head_sha: reportedHead, error_class: "fix_unverified", result: { head_sha: reportedHead, addressed: [] },
+    });
+    setPublication(f.db, cardId, run.id, at);
+    applyFact(f.db, { type: "PullRequestObserved", card_id: cardId, number: 1, state: "open", head_sha: firstHead }, at, policy, "github");
+    applyFact(f.db, { type: "PublicationDeadlinePassed", card_id: cardId, run_id: run.id, deadline_at: at }, at, policy, "timer");
+  });
+  const operator = session(f.db, "test-operator", "operator", at);
+  const need = listOpenNeedsOwner(f.db).find((entry) => entry.kind === "fix_not_published")!;
+  const path = `/api/needs/${need.id}/decide`;
+  const snapshot = async () => (await dispatch(f.app.handler, "/api/now", operator)).json<NowSnapshot>();
+  const decide = (body: unknown) => dispatch(f.app.handler, path, { ...operator, method: "POST", body });
+  return { ...f, at, firstHead, policy, need, snapshot, decide };
+}
+
+test("E28: HTTP rejects a decision after the displayed PR head moves", async (t) => {
+  const f = publicationDecisionFixture(t);
+  await f.app.start();
+  assert.equal((await f.post(`/api/batches/${f.batch}/command`, { command: "start" })).statusCode, 202);
+  const shown = (await f.snapshot()).needs.find(({ id }) => id === f.need.id)!.pullRequest;
+  assert.deepEqual(shown, { number: 1, headSha: f.firstHead });
+  const nextHead = "2".repeat(40);
+  f.app.write(() => {
+    applyFact(f.db, { type: "PullRequestObserved", card_id: f.card, number: 1, state: "open", head_sha: nextHead },
+      f.at, f.policy, "github");
+  });
+  const before = await f.snapshot();
+  const updated = before.needs.find(({ id }) => id === f.need.id)!.pullRequest;
+  assert.deepEqual(updated, { number: 1, headSha: nextHead });
+  for (const optionId of ["review_current_head", "check_publication", "rerun_fix", "hold"]) {
+    const rejected = await f.decide({ optionId, pullRequest: shown });
+    assert.equal(rejected.statusCode, 409, optionId);
+    assert.match(rejected.json<{ error: string }>().error, /changed since you looked.*refresh/i);
+  }
+  assert.equal((await f.decide({ optionId: "review_current_head", pullRequest: { ...updated, number: 2 } })).statusCode, 409);
+  assert.equal((await f.decide({ optionId: "review_current_head" })).statusCode, 409);
+  assert.equal((await f.snapshot()).seq, before.seq);
+  assert.equal(listOwnerActions(f.db, f.card).length, 0);
+  assert.equal(getNeedsOwner(f.db, f.need.id)?.resolved_at, null);
+  assert.equal(getOpenRun(f.db, f.card), undefined);
+  assert.equal((await f.decide({ optionId: "review_current_head", pullRequest: updated })).statusCode, 202);
+  await f.settle();
+  assert.equal(getOpenRun(f.db, f.card)?.base_sha, nextHead);
+});
+
+test("E29: a missing attached PR invalidates the fix adoption action for both GitHub statuses", async (t) => {
+  for (const status of [404, 410]) {
+    await t.test(String(status), async (t) => {
+      const f = publicationDecisionFixture(t);
+      const shown = (await f.snapshot()).needs.find(({ id }) => id === f.need.id)!;
+      assert.ok(shown.options.some(({ id }) => id === "review_current_head"));
+      const source = new GitHubTaskSource("synthetic", { fetch: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith("/pulls/1")) return Response.json({}, { status });
+        if (url.pathname.endsWith("/issues/1")) return new Response(null, { status: 404 });
+        assert.ok(url.pathname.endsWith("/issues"), url.pathname);
+        return Response.json([]);
+      } });
+      await syncProjectTasks(f.db, f.project, source, {
+        at: f.at, applyFact: (fact) => applyTaskFact(f.db, fact, f.at, f.policy),
+      });
+      f.app.write(() => {});
+      const updated = (await f.snapshot()).needs.find(({ id }) => id === f.need.id)!;
+      assert.deepEqual(updated.pullRequest, { number: 1, headSha: null });
+      assert.ok(!updated.options.some(({ id }) => id === "review_current_head"));
+      assert.equal((await f.decide({ optionId: "review_current_head", pullRequest: shown.pullRequest })).statusCode, 409);
+      assert.equal((await f.decide({ optionId: "review_current_head", pullRequest: updated.pullRequest })).statusCode, 422);
+      assert.equal(getCard(f.db, f.card)?.stage, "fix");
+      assert.equal(getOpenRun(f.db, f.card), undefined);
+    });
+  }
 });
 
 test("E22: release a legacy attempt-limit hold after the fix is published by hand", async (t) => {

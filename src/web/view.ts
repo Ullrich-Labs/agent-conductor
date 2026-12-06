@@ -25,7 +25,7 @@ export interface ViewModel {
   /** Posts in flight or failed, by action key (see actionKey). */
   pending: ReadonlyMap<string, Pending>;
   /** The option waiting for its note, and where its form shows: the board or the drawer. */
-  noteFor: { actionId: string; place: Place } | null;
+  noteFor: { actionId: string; place: Place; pullRequest?: Need["pullRequest"] } | null;
   /** Unsent notes by noteDraftKey, so a redraw never erases one. */
   drafts: ReadonlyMap<string, string>;
   /** Whether the activity log is open. */
@@ -175,7 +175,9 @@ export function renderNeed(m: ViewModel, s: NowSnapshot, n: Need, place: Place):
   <div class="what">
     <div class="kind">Needs you · ${h(KIND_LABEL[n.kind])} · <span data-since="${n.openedAt}">${span(m.now - n.openedAt)}</span></div>
     ${n.cardId !== null && !compact ? `<button class="link" data-card="${n.cardId}"><b>${h(n.title)}</b></button>` : `<b>${h(n.title)}</b>`}
-    ${h(n.summary)}${stuck}
+    ${h(n.summary)}${n.pullRequest?.number == null ? "" : n.pullRequest.headSha === null
+      ? ` The head of PR #${n.pullRequest.number} is unavailable.`
+      : ` PR #${n.pullRequest.number} was observed at ${h(n.pullRequest.headSha)}.`}${stuck}
     ${failed ? `<p class="err" role="alert">${h(failed.text ?? "The request failed.")}</p>` : ""}
   </div>
   <div class="acts">${opts}</div>
@@ -192,7 +194,8 @@ function renderOption(m: ViewModel, n: Need, o: NeedOption): string {
   }
   const actionId = actionKey.decide(n.id, o.id);
   const pending = m.pending.get(actionId)?.state === "pending";
-  return `<button class="${cls}" data-act="decide" data-need="${n.id}" data-option="${attr(o.id)}"${o.needsNote ? ` data-note="1"` : ""}${!o.enabled || pending ? " disabled" : ""}${pending ? ` aria-busy="true"` : ""}>${h(o.label)}${pending ? " …" : ""}</button>`;
+  const selection = n.pullRequest === undefined ? "" : ` data-pull-request="${attr(JSON.stringify(n.pullRequest))}"`;
+  return `<button class="${cls}" data-act="decide" data-need="${n.id}" data-option="${attr(o.id)}"${o.needsNote ? ` data-note="1"` : ""}${selection}${!o.enabled || pending ? " disabled" : ""}${pending ? ` aria-busy="true"` : ""}>${h(o.label)}${pending ? " …" : ""}</button>`;
 }
 
 function renderNoteForm(m: ViewModel, n: Need, place: Place): string {

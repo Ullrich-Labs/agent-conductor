@@ -198,7 +198,9 @@ commit to the head branch of the card's pull request. Both report the full pushe
 `head_sha` and report blocked if they cannot publish. The report records what the worker claims.
 The task source confirms the PR head independently before review can start. For work reports it compares the
 reported commit against the observed PR head, using the exact SHAs so an intervening push cannot change the
-comparison. For reviews, a report must name the exact commit the core assigned.
+comparison. A comparison failure pauses that exact PR and commit pair for 10 minutes and leaves the usual
+publication deadline in charge of escalation. Existing observations for other cards still reach the engine.
+For reviews, a report must name the exact commit the core assigned.
 
 Mount `createAgentReports(...).route` as the `bearerPost` option of the authenticated HTTP
 listener. The sample server serves sample app data. The runtime's result reader can use

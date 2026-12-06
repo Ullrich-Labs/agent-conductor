@@ -1,5 +1,5 @@
 import { findCardByPullRequest, getNeedsOwner, recordEvent, recordOwnerAction, type Db } from "../db/index.ts";
-import { apply, LINK_OPTIONS, type BatchCommand, type OwnerDecision, type ReleaseHold } from "../engine/index.ts";
+import { apply, LINK_OPTIONS, type BatchCommand, type OwnerDecision, type PullRequestSelection, type ReleaseHold } from "../engine/index.ts";
 import { publicationReviewHead } from "../engine/want.ts";
 import { readBoardRows } from "./board-rows.ts";
 import { isId, refuse } from "./command-error.ts";
@@ -19,8 +19,20 @@ export function decide(db: Db, id: number, body: Body, userId: number, at: numbe
   if (LINK_OPTIONS.includes(body.optionId)) refuse(422, "Open the link to take that action.", "optionId");
   const row = getNeedsOwner(db, id);
   if (!row) refuse(404, "No decision with that id.");
-  const fact: OwnerDecision = { type: "OwnerDecision", need_id: id, option: body.optionId, note, user_id: userId };
+  const pullRequest = readPullRequestSelection(body.pullRequest);
+  const fact: OwnerDecision = { type: "OwnerDecision", need_id: id, option: body.optionId, pull_request: pullRequest, note, user_id: userId };
   applyCommand(db, fact, row.card_id ?? undefined, row.batch_id ?? undefined, userId, at);
+}
+
+function readPullRequestSelection(value: unknown): PullRequestSelection | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) refuse(400, "Send a pull request number and head.", "pullRequest");
+  const { number, headSha } = value as Record<string, unknown>;
+  if ((number !== null && !isId(number)) ||
+      (headSha !== null && (typeof headSha !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(headSha)))) {
+    refuse(400, "Send a valid pull request number and head.", "pullRequest");
+  }
+  return { number, headSha };
 }
 
 export function batchCommand(db: Db, id: number, body: Body, userId: number, at: number): void {
@@ -56,6 +68,10 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold, 
   const result = apply(view, fact, at, policy);
   if (result.reason !== "applied") {
     if (result.reason === "empty_batch") refuse(409, "Add cards to the batch first.");
+    if (result.reason === "pull_request_changed" ||
+        (result.reason === "resolved" && fact.type === "OwnerDecision" && fact.pull_request !== undefined)) {
+      refuse(409, "The pull request changed since you looked. Refresh the card before deciding.", "pullRequest");
+    }
     if (result.reason === "invalid_option") refuse(422, "That option is unavailable.", "optionId");
     if (result.reason === "batch_mismatch" || result.reason === "no_card") refuse(404, "No batch or card with that id.");
     refuse(409, "The current state no longer allows this command.");
@@ -65,7 +81,7 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold, 
   const kind = decision
     ? (result.changes.some((change) => change.type === "cancel_retry") ? "need.retry_requested" : "need.resolved")
     : fact.type === "ReleaseHold" ? "card.hold_released" : `batch.${fact.command}`;
-  const detail = decision ? { option: fact.option }
+  const detail = decision ? { option: fact.option, ...(fact.pull_request && { pullRequest: fact.pull_request }) }
     : fact.type === "ReleaseHold" ? { reason: "Owner requested to resume the card within its existing limits." }
       : { batch_id: fact.batch_id };
   recordOwnerAction(db, { user_id: userId, kind, card_id: cardId,

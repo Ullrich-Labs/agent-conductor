@@ -185,6 +185,7 @@ export interface Need {
   openedAt: Ms;
   title: string;
   summary: string;
+  pullRequest?: { number: number | null; headSha: string | null };
   options: NeedOption[];
   stuck: { cardId: Id; key: string; waiting: Waiting }[] | null;
 }

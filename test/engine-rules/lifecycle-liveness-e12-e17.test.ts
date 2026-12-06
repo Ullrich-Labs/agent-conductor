@@ -252,7 +252,7 @@ test("E13: happy forward path and all three allowed backward moves (review->fix,
   applyFactToWorld(
     world,
     { kind: "card", id: 1 },
-    { kind: "OwnerDecision", needsOwnerId: readyEntry.id, option: "send_back", note: "rename helper", userId: 1 },
+    { kind: "OwnerDecision", needsOwnerId: readyEntry.id, option: "send_back", pullRequest: { number: 7, headSha: "sha-3" }, note: "rename helper", userId: 1 },
     6_500,
     DEFAULT_POLICY,
   );
@@ -811,7 +811,7 @@ test("E16: card with TWO simultaneous open needs_owner entries keeps hold=owner 
   applyFactToWorld(
     world,
     { kind: "card", id: 1 },
-    { kind: "OwnerDecision", needsOwnerId: 2, option: "continue_new_pr", userId: 1 },
+    { kind: "OwnerDecision", needsOwnerId: 2, option: "continue_new_pr", pullRequest: { number: world.cards.get(1)!.prNumber, headSha: world.cards.get(1)!.headSha }, userId: 1 },
     6_000,
     DEFAULT_POLICY,
   );

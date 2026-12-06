@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import {
   addDependency, findCardBySource, getCard, getProject, insertCard, insertProject, listCardHistory,
-  listProjectCards, openDatabase, setCardExternalLink, setCardPullRequest, setCardStage, type Db,
+  listProjectCards, openDatabase, reserveRun, setCardExternalLink, setCardPullRequest, setCardStage, setPublication, transitionRun, type Db,
 } from "../src/db/index.ts";
 import {
   GitHubRateLimitError, GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskSource,
 } from "../src/task-source/index.ts";
+
+import { applyFact, applyTaskFact } from "../src/loop/facts.ts";
+import { defaultPolicy } from "../src/engine/index.ts";
 
 const repo = "example/widgets";
 const issuesPath = `/repos/${repo}/issues`;
@@ -546,4 +549,75 @@ test("E25: GitHub checks ancestry against the observed immutable PR head and rep
     [8, true, observed], [9, false, observed], [10, false, undefined], [11, false, undefined],
   ]);
   assert.equal(seen.filter((path) => path.includes("/compare/")).length, 2);
+});
+
+test("E30: one failing ancestry comparison backs off and other cards still sync", async (t) => {
+  const { db, project } = setup(t);
+  const policy = defaultPolicy("test");
+  const reported = "1".repeat(40);
+  const failedHead = "2".repeat(40);
+  const goodHead = "3".repeat(40);
+  function insert(number: number) {
+    return insertCard(db, { project_id: project, source_key: `${number}`, title: "Before sync", url: `https://github.com/${repo}/issues/${number}` }, start, "test");
+  }
+  function pending(issueNumber: number, prNumber: number) {
+    const card = insert(issueNumber);
+    setCardStage(db, card, { stage: "working", waiting_on: "merge", at: start, actor: "test" });
+    const run = reserveRun(db, { card_id: card, kind: "work", deadline_at: start }, start);
+    transitionRun(db, run.id, "starting", start, "test");
+    transitionRun(db, run.id, "succeeded", start, "test", {
+      head_sha: reported, error_class: "work_unverified", result: { pr_number: prNumber, head_sha: reported, summary: "Work reported" },
+    });
+    setPublication(db, card, run.id, start + 600_000);
+    return { card, run };
+  }
+  const failed = pending(1, 11);
+  const healthy = pending(2, 12);
+  const tracked = insert(3);
+  setCardPullRequest(db, tracked, { pr_number: 13, head_sha: reported });
+  let time = start + 1_000;
+  let trackedHead = "4".repeat(40);
+  let failures = 0;
+  let healthyComparisons = 0;
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === issuesPath) return Response.json([1, 2, 3].map((number) => issue(number, {
+      title: `Updated ${number} at ${time}`, updated_at: new Date(time).toISOString(),
+    })));
+    if (url.pathname.endsWith("/pulls/11")) return Response.json({ number: 11, state: "open", head: { sha: failedHead } });
+    if (url.pathname.endsWith("/pulls/12")) return Response.json({ number: 12, state: "open", head: { sha: goodHead } });
+    if (url.pathname.endsWith("/pulls/13")) return Response.json({ number: 13, state: "open", head: { sha: trackedHead } });
+    if (url.pathname.endsWith(`/compare/${reported}...${failedHead}`)) {
+      failures++;
+      return Response.json({}, { status: 500 });
+    }
+    assert.ok(url.pathname.endsWith(`/compare/${reported}...${goodHead}`), url.pathname);
+    healthyComparisons++;
+    return Response.json({ status: "ahead", merge_base_commit: { sha: reported } });
+  }, () => time);
+  const sync = () => syncProjectTasks(db, project, source, { at: time, applyFact: (fact) => applyTaskFact(db, fact, time, policy) });
+
+  await sync();
+  assert.equal(failures, 1);
+  assert.equal(healthyComparisons, 1);
+  assert.equal(getCard(db, failed.card)?.pr_number, null);
+  assert.equal(getCard(db, failed.card)?.task_pull_request, JSON.stringify([11, "open", failedHead]));
+  assert.equal(getCard(db, healthy.card)?.pr_number, 12);
+  assert.equal(getCard(db, tracked)?.head_sha, trackedHead);
+  assert.equal(getCard(db, tracked)?.title, `Updated 3 at ${time}`);
+
+  time += 300_000;
+  trackedHead = "5".repeat(40);
+  await sync();
+  assert.equal(failures, 1, "a polling cycle during backoff skips only the failing comparison");
+  assert.equal(getCard(db, tracked)?.head_sha, trackedHead);
+  assert.equal(getCard(db, tracked)?.title, `Updated 3 at ${time}`);
+
+  time += 300_000;
+  await sync();
+  assert.equal(failures, 2, "the comparison is retried after backoff");
+  assert.equal(getCard(db, tracked)?.title, `Updated 3 at ${time}`);
+  assert.equal(applyFact(db, {
+    type: "PublicationDeadlinePassed", card_id: failed.card, run_id: failed.run.id, deadline_at: start + 600_000,
+  }, time, policy, "timer").reason, "applied");
+  assert.deepEqual(db.prepare("SELECT kind FROM needs_owner WHERE resolved_at IS NULL").all().map((row) => row.kind), ["pr_not_observed"]);
 });

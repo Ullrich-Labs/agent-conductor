@@ -10,11 +10,13 @@ import { LINK_OPTIONS, NEED_OPTIONS } from "./policy.ts";
 import {
   canReleaseHold,
   canonical,
+  decisionPullRequest,
   exhaustion,
   isFinalStage,
   isOpen,
   isObservedHead,
   publicationReviewHead,
+  publicationPullRequestNumber,
   needOfStage,
   openFindingsOf,
   openNeedsOf,
@@ -590,13 +592,6 @@ function handle(d: Draft, fact: Fact): Outcome {
       d.openNeed(work ? "pr_not_observed" : "fix_not_published", reason, runScope(run), Math.max(d.now, fact.deadline_at));
       return null;
     }
-    case "ReportedPullRequestMissing": {
-      if (d.card === null) return "no_card";
-      if (fact.card_id !== d.card.id) return "wrong_card";
-      if (d.stage !== "working" || d.card.publication_run_id !== fact.run_id) return "superseded";
-      d.observePr(null);
-      return null;
-    }
     case "ReleaseHold": {
       const card = d.card;
       if (card === null) return "no_card";
@@ -948,13 +943,19 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
   const card = d.card;
   if (card === null) return "no_card";
   if (fact.card_id !== card.id) return "wrong_card";
-  if (!isId(fact.number) || !isSha(fact.head_sha) || !["open", "merged", "closed"].includes(fact.state)) return "invalid";
+  if (!isId(fact.number) || (fact.state === "missing" ? fact.head_sha !== null
+    : !isSha(fact.head_sha) || !["open", "merged", "closed"].includes(fact.state))) return "invalid";
   if (isFinalStage(card.stage)) return "card_final";
+  const observation = JSON.stringify([fact.number, fact.state, fact.head_sha]);
+  if (fact.state === "missing") {
+    if (card.pr_number !== fact.number && publicationPullRequestNumber(d.view()) !== fact.number) return "invalid";
+    d.observePr(observation);
+    return null;
+  }
   // Another card of the project already has this number: storing it would break the database's one card per
   // number. Nothing changes; the task source must settle which card the pull request belongs to.
   if (d.prTaken()) return "pr_conflict";
   if (card.pr_number !== null && card.pr_number !== fact.number) return "invalid";
-  const observation = JSON.stringify([fact.number, fact.state, fact.head_sha]);
   if (d.stage === "working" && card.publication_run_id != null) {
     const run = d.runs.find((candidate) => candidate.id === card.publication_run_id);
     if (run === undefined || !validWork(run.result) || run.result.pr_number !== fact.number) return "invalid";
@@ -1033,6 +1034,9 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
   if (typeof fact.option !== "string" || !need.options.includes(fact.option)) return "invalid_option";
   if (LINK_OPTIONS.includes(fact.option)) return "link_option";
   if (need.card_id !== null && d.card === null) return "no_card";
+  const displayed = decisionPullRequest(d.view(), need.kind, fact.option);
+  if (displayed !== undefined && (fact.pull_request?.number !== displayed.number ||
+      fact.pull_request.headSha !== displayed.headSha)) return "pull_request_changed";
   const by = fact.user_id ?? null;
   const open = openRunOf(d.runs);
   const option = fact.option;
@@ -1069,7 +1073,7 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
         const run = d.runs.find((candidate) => candidate.id === runId);
         const current = publicationReviewHead(d.view());
         if (!isId(by) || run === undefined || current === null || d.prTaken()) return "invalid_option";
-        d.setPr(current.number, current.head);
+        d.setPr(current.number, current.headSha);
         // An amended head gets a new review with the previous findings still open.
         d.acceptPublication(run, option);
       }

@@ -526,7 +526,11 @@ test("section 5: gate is skipped in slice 1; merge moves on merged -> done, head
   assert.ok(headMoved.changes.some((c) => c.type === "need_resolve" && c.need_id === 50 && c.resolution === "head_changed"));
 
   // Owner send_back -> finding added + moves to fix
-  const sentBack = apply(vMerge, { type: "OwnerDecision", need_id: 50, option: "send_back", note: "Rename helper", user_id: 7 }, T0, POLICY);
+  const decision: Fact = { type: "OwnerDecision", need_id: 50, option: "send_back",
+    pull_request: { number: 77, headSha: SHA1 }, note: "Rename helper", user_id: 7 };
+  const missing = { ...vMerge, card: { ...vMerge.card!, task_pull_request: JSON.stringify([77, "missing", null]) } };
+  assert.deepEqual(apply(missing, decision, T0, POLICY), { reason: "pull_request_changed", changes: [] });
+  const sentBack = apply(vMerge, decision, T0, POLICY);
   assert.ok(sentBack.changes.some((c) => c.type === "finding_add" && c.title === "Rename helper"));
   assert.ok(sentBack.changes.some((c) => c.type === "card_stage" && c.from === "merge" && c.to === "fix"));
 
@@ -615,7 +619,7 @@ test("section 5: every 'needs you' entry kind opens with recommended option firs
   const prClosed = apply(mkView({ card: mkCard({ stage: "review", pr_number: 77, head_sha: SHA1 }) }), { type: "PullRequestObserved", card_id: 1, number: 77, state: "closed", head_sha: SHA1 }, T0, POLICY);
   assert.ok(prClosed.changes.some((c) => c.type === "need_open" && c.kind === "pr_closed"));
   const vPrClosed = mkView({ card: mkCard({ stage: "review", hold: "owner", pr_number: 77, head_sha: SHA1 }), needs: [mkNeed({ id: 8, kind: "pr_closed" })] });
-  assert.ok(apply(vPrClosed, { type: "OwnerDecision", need_id: 8, option: "continue_new_pr", user_id: 1 }, T0, POLICY).changes.some((c) => c.type === "card_pr" && c.pr_number === null && c.head_sha === SHA1));
+  assert.ok(apply(vPrClosed, { type: "OwnerDecision", need_id: 8, option: "continue_new_pr", pull_request: { number: 77, headSha: SHA1 }, user_id: 1 }, T0, POLICY).changes.some((c) => c.type === "card_pr" && c.pr_number === null && c.head_sha === SHA1));
   assert.ok(apply(vPrClosed, { type: "OwnerDecision", need_id: 8, option: "drop", user_id: 1 }, T0, POLICY).changes.some((c) => c.type === "card_stage" && c.to === "dropped"));
 
   // 9. blocked (dropped dependency or cycle)

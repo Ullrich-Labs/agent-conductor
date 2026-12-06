@@ -58,7 +58,9 @@ function openNeeds(w: World, cardId: Id, kind?: string) {
 function decide(w: World, cardId: Id, kind: string, option: string): void {
   const need = openNeeds(w, cardId, kind)[0];
   assert.ok(need !== undefined, `card ${cardId} has no open ${kind}`);
-  w.deliver({ type: "OwnerDecision", need_id: need.id, option, user_id: null });
+  const card = w.cards.get(cardId)!;
+  const pull_request = option === "continue_new_pr" ? { number: card.pr_number, headSha: card.head_sha } : undefined;
+  w.deliver({ type: "OwnerDecision", need_id: need.id, option, pull_request, user_id: null });
 }
 
 /** The task of a card with work in flight is closed and the owner drops it. */
@@ -628,7 +630,7 @@ test("E26: the rule-test contract preserves the publication entry run and all fo
         options: opening.options, recommendedAction: opening.recommendedAction, reason: opening.reason, runId: opening.runId,
       }],
     });
-    const result = apply(view, { kind: "OwnerDecision", needsOwnerId: 10, option, userId: 1 }, 110, policy);
+    const result = apply(view, { kind: "OwnerDecision", needsOwnerId: 10, option, pullRequest: { number: 8, headSha: HEAD_A }, userId: 1 }, 110, policy);
     assert.equal(result.reason, "applied", option);
     assert.ok(result.changes.some((change) => change.kind === "resolve_needs_owner" && change.resolution === option));
     if (option === "review_current_head") {
@@ -646,4 +648,34 @@ test("E23: a publication wait cannot hide a stalled sibling or a wait with no de
   assert.deepEqual(assign([base, { ...base, card_id: 2, blocked: "dependency_open", on: "dependency" }], [], [batch], policy).stuck[0]?.cards,
     [{ card_id: 2, reason: "dependency_open" }]);
   assert.equal(assign([{ ...base, blocked: "pr_unobserved" }], [], [{ ...batch, unfinished: 1 }], policy).stuck.length, 1);
+});
+
+test("E28: the rule-test contract rejects selection A after the observed head moves to B", () => {
+  const policy = makePolicy();
+  const card = makeCard({
+    stage: "fix", prNumber: 8, headSha: "commit-b", publication: { runId: 9, deadlineAt: null },
+    hold: "owner", holdReason: "fix_not_published",
+  });
+  const run = makeRun({
+    id: 9, kind: "fix", state: "succeeded", errorClass: "fix_unverified",
+    result: { head_sha: HEAD_A, addressed: [] },
+  });
+  const view = makeView({
+    card, runs: [run],
+    openNeedsOwner: [{
+      id: 10, cardId: card.id, batchId: null, runId: run.id, openedAt: 100, resolvedAt: null,
+      kind: "fix_not_published", options: ["review_current_head", "check_publication", "rerun_fix"],
+      recommendedAction: "check_publication", reason: "Waiting for the reported fix",
+    }],
+  });
+  for (const option of ["review_current_head", "check_publication", "rerun_fix"] as const) {
+    const stale = apply(view, {
+      kind: "OwnerDecision", needsOwnerId: 10, userId: 1, option, pullRequest: { number: 8, headSha: "commit-a" },
+    }, 110, policy);
+    assert.deepEqual(stale, { reason: "pull_request_changed", changes: [] });
+  }
+  const accepted = apply(view, {
+    kind: "OwnerDecision", needsOwnerId: 10, userId: 1, option: "review_current_head", pullRequest: { number: 8, headSha: "commit-b" },
+  }, 110, policy);
+  assert.ok(accepted.changes.some((change) => change.kind === "move_card_stage" && change.toStage === "review"));
 });

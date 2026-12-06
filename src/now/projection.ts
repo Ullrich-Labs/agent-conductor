@@ -79,6 +79,7 @@ export interface WNeed {
   batchId: Id | null;
   openedAt: Ms;
   summary: string;
+  pullRequest?: Need["pullRequest"];
   options?: readonly string[];
   optionLabels?: Readonly<Record<string, string>>;
   newPrUrl?: string | null;
@@ -474,6 +475,7 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
       summary: (n.kind === "attempts_used" || n.kind === "fix_rounds_used") && !n.summary.includes("Release hold")
         ? `${n.summary.replace(/\.$/, "")}. If you choose Hold, use Release hold on the card to resume within the existing limits.`
         : n.summary,
+      ...(n.pullRequest && { pullRequest: n.pullRequest }),
       options, stuck,
     };
   });

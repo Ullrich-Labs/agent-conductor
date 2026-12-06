@@ -392,7 +392,7 @@ test("E21: a fix closes and waits for the published head, with all four owner ch
       assert.ok(need.reason.includes(SHA2));
       assert.deepEqual(JSON.parse(need.options!), ["check_publication", "rerun_fix", "hold", "review_current_head"]);
       const decidedBy = option === "review_current_head" ? db.insertUser(conn, "operator", clock.now()) : null;
-      assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option, user_id: decidedBy }).reason, "applied");
+      assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option, pull_request: { number: 1, headSha: otherHead }, user_id: decidedBy }).reason, "applied");
       await drain();
 
       if (option === "rerun_fix") {
@@ -460,7 +460,7 @@ test("E23: a missing work PR reopens its owner entry after release and loop rest
   await drain();
   const need = db.listOpenNeedsOwner(conn).find((entry) => entry.kind === "pr_not_observed")!;
   assert.ok(need.reason.includes("#51") && need.reason.includes(SHA1));
-  assert.equal(active.accept({ type: "OwnerDecision", need_id: need.id, option: "hold", user_id: null }).reason, "applied");
+  assert.equal(active.accept({ type: "OwnerDecision", need_id: need.id, option: "hold", pull_request: { number: 51, headSha: null }, user_id: null }).reason, "applied");
   const owner = db.insertUser(conn, "operator", clock.now());
   assert.equal(active.accept({ type: "ReleaseHold", card_id: first, user_id: owner }).reason, "applied");
   const deadline = db.getCard(conn, first)?.publication_deadline_at;
@@ -476,7 +476,7 @@ test("E23: a missing work PR reopens its owner entry after release and loop rest
   assert.ok(reopened.id > need.id);
   assert.equal(reopened.run_id, work.id);
   assert.equal(db.getCard(conn, first)?.publication_deadline_at, null);
-  assert.equal(active.accept({ type: "OwnerDecision", need_id: reopened.id, option: "rerun_work", user_id: null }).reason, "applied");
+  assert.equal(active.accept({ type: "OwnerDecision", need_id: reopened.id, option: "rerun_work", pull_request: { number: 51, headSha: null }, user_id: null }).reason, "applied");
   await drain();
   assert.equal(running(conn, first).kind, "work");
   assert.deepEqual([...initial.errors, ...restarted.errors], []);
@@ -511,7 +511,7 @@ test("E25: a work report needs GitHub proof or explicit owner adoption to attach
         await drain();
         const need = db.listOpenNeedsOwner(conn).find((entry) => entry.kind === "pr_not_observed")!;
         assert.ok(need);
-        assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option: "review_current_head", user_id: db.insertUser(conn, "operator", clock.now()) }).reason, "applied");
+        assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option: "review_current_head", pull_request: { number: 17, headSha: SHA2 }, user_id: db.insertUser(conn, "operator", clock.now()) }).reason, "applied");
         await drain();
       }
       assert.equal(db.getCard(conn, first)?.pr_number, 17);
@@ -740,7 +740,7 @@ test("the task-source safety check supplies the awaiting-PR hook and commits its
   report(loop, running(conn, first), { reviewed_sha: SHA1, verdict: "approve", findings: [] });
   loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "closed", head_sha: SHA1 });
   const closed = db.listOpenNeedsOwner(conn).find((need) => need.kind === "pr_closed")!;
-  loop.accept({ type: "OwnerDecision", need_id: closed.id, option: "continue_new_pr", user_id: null });
+  loop.accept({ type: "OwnerDecision", need_id: closed.id, option: "continue_new_pr", pull_request: { number: 1, headSha: SHA1 }, user_id: null });
   await drain();
   assert.deepEqual(db.listOpenNeedsOwner(conn).map((need) => need.kind), ["awaiting_pr"]);
 

@@ -18,7 +18,7 @@ const client: NowClient = new NowClient(
 
 let openCardId: Id | null = null;
 let returnFocusTo: Id | null = null;
-let noteFor: { actionId: string; place: Place } | null = null;
+let noteFor: ViewModel["noteFor"] = null;
 const drafts = new Map<string, string>();
 let activityOpen = false;
 const announcer = document.getElementById("announce");
@@ -195,9 +195,10 @@ root.addEventListener("click", (event) => {
     case "decide": {
       const needId = Number(d.need);
       const actionId = actionKey.decide(needId, d.option!);
+      const pullRequest = d.pullRequest === undefined ? undefined : JSON.parse(d.pullRequest) as NonNullable<ViewModel["noteFor"]>["pullRequest"];
       if (d.note) {
         const place: Place = target.closest("[data-drawer]") ? "drawer" : "board";
-        noteFor = { actionId, place };
+        noteFor = { actionId, place, pullRequest };
         render();
         focusNote(place);
         return;
@@ -205,7 +206,7 @@ root.addEventListener("click", (event) => {
       // A retry keeps the same cancellation entry open, so it may have no change to send on the stream.
       const retriesCancel = d.option === "look_again" &&
         client.state?.needs.some((need) => need.id === needId && need.kind === "cancel_unclear");
-      void post(actionId, `/api/needs/${needId}/decide`, { optionId: d.option }, retriesCancel);
+      void post(actionId, `/api/needs/${needId}/decide`, { optionId: d.option, pullRequest }, retriesCancel);
       return;
     }
     case "note-cancel": noteFor = null; render(); return;
@@ -240,8 +241,9 @@ root.addEventListener("submit", (event) => {
   const note = (form.elements.namedItem("note") as HTMLTextAreaElement).value.trim();
   if (!note) return;
   drafts.delete(noteDraftKey(form.dataset.place as Place, actionKey.decide(needId, optionId)));
+  const pullRequest = noteFor?.pullRequest;
   noteFor = null;
-  void post(actionKey.decide(needId, optionId), `/api/needs/${needId}/decide`, { optionId, note });
+  void post(actionKey.decide(needId, optionId), `/api/needs/${needId}/decide`, { optionId, note, pullRequest });
 });
 
 root.addEventListener("input", (event) => {

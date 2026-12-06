@@ -11,6 +11,7 @@ const PAGE_SIZE = 100;
 const MAX_COMMIT_PULL_PAGES = 10;
 const CURSOR_OVERLAP_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 30_000;
+const COMPARE_RETRY_MS = 10 * 60_000;
 const MAX_CREDENTIAL_LENGTH = 1024;
 
 export class GitHubRequestError extends Error {
@@ -57,6 +58,7 @@ export class GitHubTaskSource implements TaskSource {
   readonly #now: () => number;
   readonly #commentWrites = new Map<string, Promise<void>>();
   #rateLimit: GitHubRateLimitError | null = null;
+  readonly #compareRetryAt = new Map<string, number>();
 
   constructor(bearer: string | WithBearer, options: { fetch?: typeof fetch; now?: () => number } = {}) {
     if (typeof bearer === "function") this.#withBearer = bearer;
@@ -164,6 +166,7 @@ export class GitHubTaskSource implements TaskSource {
     }
 
     const pullRequests: TaskPullRequest[] = [];
+    const missingPullRequests: number[] = [];
     for (const number of new Set(targets.pullRequests)) {
       const url = new URL(`${root}/pulls/${positiveNumber(number)}`, API);
       const etag = cursor?.validators[url.href];
@@ -174,6 +177,7 @@ export class GitHubTaskSource implements TaskSource {
       }
       if (response.status === 404 || response.status === 410) {
         await discardBody(response);
+        missingPullRequests.push(number);
         continue;
       }
       requireSuccess(response);
@@ -202,9 +206,7 @@ export class GitHubTaskSource implements TaskSource {
         }
         reportedByNumber.set(number, pull);
       }
-      const containsCommit = pull !== null && (pull.headSha === commit ||
-        await this.#containsCommit(root, commit, pull.headSha, signal));
-      reportedPullRequests.push({ number, commit, pull, containsCommit });
+      reportedPullRequests.push({ number, commit, pull, containsCommit: pull?.headSha === commit });
     }
 
     // A card that continues with a new pull request has a head but no number: find the open pull request that
@@ -241,22 +243,42 @@ export class GitHubTaskSource implements TaskSource {
       if (newest !== undefined) replacements.push({ commit, ...newest });
     }
 
+    // Compare last so a failed comparison cannot discard observations already collected for other cards.
+    for (const [key, retryAt] of this.#compareRetryAt) {
+      if (retryAt <= this.#now()) this.#compareRetryAt.delete(key);
+    }
+    for (const candidate of reportedPullRequests) {
+      if (candidate.pull !== null && !candidate.containsCommit) {
+        candidate.containsCommit = await this.#verifyAncestry(root, candidate.number, candidate.commit, candidate.pull.headSha, signal);
+      }
+    }
+
     return {
       cursor: { since: malformed ? previousSince : latest, validators },
       issues: [...issues.values()],
       unavailable,
       pullRequests,
+      missingPullRequests,
       replacements,
       reportedPullRequests,
     };
   }
 
-  async #containsCommit(root: string, commit: string, head: string, signal?: AbortSignal): Promise<boolean> {
-    const response = await this.#request(new URL(`${root}/compare/${commit}...${head}?per_page=1`, API), { signal });
-    if ([403, 404, 410, 422].includes(response.status)) {
-      await discardBody(response);
+  async #verifyAncestry(root: string, number: number, commit: string, head: string, signal?: AbortSignal): Promise<boolean> {
+    const key = `${root}/pulls/${number}:${commit}...${head}`;
+    if ((this.#compareRetryAt.get(key) ?? -Infinity) > this.#now()) return false;
+    try {
+      return await this.#containsCommit(root, commit, head, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      const retryAt = this.#now() + COMPARE_RETRY_MS;
+      this.#compareRetryAt.set(key, error instanceof GitHubRateLimitError ? Math.max(retryAt, error.retryAt) : retryAt);
       return false;
     }
+  }
+
+  async #containsCommit(root: string, commit: string, head: string, signal?: AbortSignal): Promise<boolean> {
+    const response = await this.#request(new URL(`${root}/compare/${commit}...${head}?per_page=1`, API), { signal });
     requireSuccess(response);
     const comparison = await readJson(response);
     return isRecord(comparison) && comparison.status === "ahead" &&

@@ -20,6 +20,11 @@ export function databaseNowWorld(w: World): World {
     while (pullRequests.has(`${card.projectId}:${card.pr.number}`)) card.pr.number += 1_000;
     pullRequests.add(`${card.projectId}:${card.pr.number}`);
   }
+  for (const need of w.needs) {
+    if (need.cardId === null || (need.kind !== "ready_to_merge" && need.kind !== "pr_closed")) continue;
+    const card = w.cards.find((c) => c.id === need.cardId)!;
+    need.pullRequest = { number: card.pr?.number ?? null, headSha: card.pr?.headSha.padStart(40, "0") ?? null };
+  }
   return w;
 }
 

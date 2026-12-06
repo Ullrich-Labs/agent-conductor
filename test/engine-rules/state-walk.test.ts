@@ -265,7 +265,7 @@ function enumerateActions(world: World, deadlineClassByRun: ReadonlyMap<number, 
           label: `c${cardId}:Owner(${entry.kind}:${option})`,
           kind: "fact",
           target: { kind: "card", id: cardId },
-          fact: { kind: "OwnerDecision", needsOwnerId: entry.id, option, note: option === "send_back" ? "revise" : undefined, userId: 1 },
+          fact: { kind: "OwnerDecision", needsOwnerId: entry.id, option, pullRequest: { number: card.prNumber, headSha: card.headSha }, note: option === "send_back" ? "revise" : undefined, userId: 1 },
         });
       }
     }

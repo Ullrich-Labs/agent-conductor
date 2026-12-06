@@ -292,18 +292,10 @@ export interface OutboxLookupExhausted {
 }
 export interface CancelConfirmed { type: "CancelConfirmed"; run_id: Id }
 export interface DeadlinePassed { type: "DeadlinePassed"; run_id: Id; deadline_at: Ms }
-export interface PullRequestObserved {
-  type: "PullRequestObserved";
-  card_id: Id;
-  number: number;
-  state: "open" | "merged" | "closed";
-  head_sha: string;
-  /** The task source verified that this exact head contains the given commit. */
-  contains_sha?: string;
-}
-export interface ReportedPullRequestMissing {
-  type: "ReportedPullRequestMissing"; card_id: Id; run_id: Id;
-}
+export type PullRequestObserved = { type: "PullRequestObserved"; card_id: Id; number: number } & (
+  | { state: "open" | "merged" | "closed"; head_sha: string; contains_sha?: string }
+  | { state: "missing"; head_sha: null }
+);
 export interface PublicationDeadlinePassed {
   type: "PublicationDeadlinePassed"; card_id: Id; run_id: Id; deadline_at: Ms;
 }
@@ -319,10 +311,16 @@ export interface TaskChanged {
    */
   dependencies?: { card_id: Id; stage: CardStage; cycle?: boolean }[];
 }
+export interface PullRequestSelection {
+  number: number | null;
+  headSha: string | null;
+}
+
 export interface OwnerDecision {
   type: "OwnerDecision";
   need_id: Id;
   option: string;
+  pull_request?: PullRequestSelection;
   note?: string | null;
   user_id: Id | null;
 }
@@ -388,7 +386,6 @@ export type Fact =
   | DeadlinePassed
   | PullRequestObserved
   | PublicationDeadlinePassed
-  | ReportedPullRequestMissing
   | ReleaseHold
   | TaskChanged
   | TaskIssueAccessChanged
@@ -512,6 +509,7 @@ export type NoChangeReason =
   | "unknown_need"
   | "resolved"
   | "invalid_option"
+  | "pull_request_changed"
   | "link_option"
   | "batch_mismatch"
   | "batch_finished"

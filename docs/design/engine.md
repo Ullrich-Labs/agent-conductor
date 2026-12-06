@@ -73,11 +73,10 @@ an outbox row, change a batch or a batch membership. The loop writes the log row
 | `CancelConfirmed` | Runtime adapter | Run |
 | `DeadlinePassed` | `due` | Run, the deadline it was computed for |
 | `PublicationDeadlinePassed` | Loop timer | Card, closed work or fix run, and the stored publication deadline |
-| `PullRequestObserved` | Task source (task 8) | Card, number, state (`open`, `merged`, `closed`), head commit, and verified ancestry for a pending work report |
-| `ReportedPullRequestMissing` | Task source (task 8) | Card and pending work run whose reported PR is no longer accessible |
+| `PullRequestObserved` | Task source (task 8) | Card, number, state (`open`, `merged`, `closed`, `missing`), head commit when accessible, and verified ancestry for a pending work report |
 | `TaskChanged` | Task source (task 8) | Card, closed, new dependencies |
 | `TaskIssueAccessChanged` | Task source (task 8) | Card, status (`needs_owner`, `restored`, `removed`). `needs_owner` opens a task access entry and carries the reason, observation count and first-seen time. `restored` and `removed` resolve that entry. |
-| `OwnerDecision` | UI | "Needs you" entry, the chosen option |
+| `OwnerDecision` | UI | "Needs you" entry, the chosen option, and the displayed PR number and head when the choice acts on a PR |
 | `ReleaseHold` | UI | Card and authenticated owner's id |
 | `BatchCommand` | UI | Batch: start, pause, resume, stop, add or remove a card |
 | `HostChanged` | Settings or health check | Server, enabled or not |
@@ -183,7 +182,12 @@ back only on the two negative facts named in the table.
   the timer and preserves the pending run. Releasing that hold re-arms the wait across a restart. When the task
   source has observed an open PR, the owner can explicitly choose to review its current head. This records
   the owner's adoption of that observed target. It keeps earlier findings open until review. A missing,
-  closed, or already assigned PR cannot be adopted.
+  closed, or already assigned PR cannot be adopted. A missing observation invalidates the previous observed
+  head immediately (E29). GitHub comparison failures leave that candidate unverified and backed off while
+  other source observations are applied (E30).
+- **Decisions on a PR (E28).** Publication choices, sending back an approval, and replacing a closed PR
+  carry the number and head shown with the choice. The engine checks both against its current view before
+  resolving the entry. A changed selection leaves the entry and card unchanged and asks the owner to refresh.
 - **A fix goes back to the worker.** The `fix` run points to the `work` run as its parent. If that agent still
   exists, the fix is a message to it and needs a slot on its server. If the agent is gone or its server is switched
   off, a new agent gets the findings.
@@ -348,6 +352,9 @@ every step of a random sequence of facts and passes.
 | E25 | An automatic work transition requires task-source evidence that the reported PR contains the reported commit. A mismatching or absent PR stays unattached. |
 | E26 | The independent rule contract preserves the run of a publication entry. Owner recovery can recheck, rerun, hold, or adopt an observed open head. |
 | E27 | SQLite enforces same-card, succeeded, stage-matched publication runs and consistent owner holds. Release before publication restores the deadline across a restart. |
+| E28 | A decision for a displayed PR number and head cannot act after either changes. The entry remains open. |
+| E29 | A missing PR observation invalidates its last known open head, blocking owner adoption and review dispatch. |
+| E30 | A failed ancestry comparison backs off for that candidate while the source still applies other cards' observations. |
 
 The walk: two cards, two servers with one worker and one reviewer slot each, a batch limit of 1 and of 2. Visit
 every state reachable by the facts of section 3, with deadlines classified as current, expired or superseded (so

@@ -90,3 +90,27 @@ test("Now clears the Look again button after acceptance while the cancellation e
   assert.ok(button);
   assert.doesNotMatch(button, /disabled|aria-busy/);
 });
+
+test("Now submits the PR selection carried by the clicked decision", async (t) => {
+  const snapshot = assembleNow(SCENARIOS.edges());
+  const ready = snapshot.needs.find((entry) => entry.kind === "ready_to_merge");
+  const pullRequest = { number: 11, headSha: "a".repeat(40) };
+  Object.assign(ready, { kind: "fix_not_published", pullRequest, options: [{
+    id: "review_current_head", label: "Review the current head", recommended: true, kind: "decide",
+    href: null, needsNote: false, enabled: true,
+  }] });
+  const path = `/api/needs/${ready.id}/decide`;
+  let sent;
+  const page = mountBrowser(t, { fetch: async (url, options) => {
+    if (url !== path) return Response.json(snapshot);
+    sent = JSON.parse(options.body);
+    return Response.json({ error: "The pull request changed since you looked. Refresh the card before deciding." }, { status: 409 });
+  } });
+  await import("../src/web/main.ts?publication-decision");
+  await page.settled();
+  assert.match(page.root.html, /data-option="review_current_head" data-pull-request="/);
+  page.click({ act: "decide", need: String(ready.id), option: "review_current_head", pullRequest: JSON.stringify(pullRequest) });
+  await page.settled();
+  assert.deepEqual(sent, { optionId: "review_current_head", pullRequest });
+  assert.match(page.root.html, /changed since you looked/);
+});
