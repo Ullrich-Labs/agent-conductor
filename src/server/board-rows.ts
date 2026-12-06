@@ -4,7 +4,7 @@ import {
   type RunRow, type StageIntervalRow,
 } from "../db/index.ts";
 import { defaultPolicy, NEED_OPTIONS, type BatchInfo, type NeedInfo, type NeedKind, type Policy, type SlotInfo, type View } from "../engine/index.ts";
-import { hasStartReport } from "../runtime/reports.ts";
+import { withStartReportEvidence } from "../loop/view.ts";
 
 interface Dependency {
   card_id: number;
@@ -60,7 +60,7 @@ export function readBoardRows(db: Db) {
   const leaseBySlot = new Map(leases.map((lease) => [lease.host_slot_id, lease]));
   const cards = all<CardRow>(db, "SELECT * FROM card ORDER BY id");
   const cardIndex = byId(cards);
-  const runs = all<RunRow>(db, "SELECT * FROM run ORDER BY id");
+  const runs = all<RunRow>(db, "SELECT * FROM run ORDER BY id").map(withStartReportEvidence);
   const runsByCard = group(runs, (r) => r.card_id);
   const findings = group(all<ReviewFindingRow>(db, "SELECT * FROM review_finding ORDER BY id"), (f) => f.run_id);
   const needs = all<NeedsOwnerRow>(db, "SELECT * FROM needs_owner ORDER BY id").map(needInfo);
@@ -113,7 +113,6 @@ export function readBoardRows(db: Db) {
       card: card ? { ...card, waiting_on: intervals.get(card.id)?.find((row) => row.left_at === null)?.waiting_on ?? null } : null,
       runs: cardRuns.map((r) => ({
         ...r, slot_id: leaseByRun.get(r.id)?.host_slot_id ?? null,
-        start_report_received: hasStartReport(r),
         result: r.result === null ? null : JSON.parse(r.result) as unknown,
       })),
       findings: cardRuns.flatMap((r) => findings.get(r.id) ?? []),

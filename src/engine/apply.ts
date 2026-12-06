@@ -173,8 +173,8 @@ class Draft {
       if (run.card_id === this.card?.id) {
         for (const n of openNeedsOf(this.needs)) if (RUN_SCOPED.includes(n.kind)) this.resolveNeed(n, "run_closed", null);
       }
-    } else if (to === "running" && run.card_id === this.card?.id) {
-      for (const n of openNeedsOf(this.needs)) if (n.kind === "start_unclear") this.resolveNeed(n, "run_found", null);
+    } else if (to === "running") {
+      this.resolveStartUnclear(run);
     }
   }
 
@@ -244,6 +244,7 @@ class Draft {
   }
 
   cancelUnclear(run: DraftRun): void {
+    this.resolveStartUnclear(run);
     const host = run.host_name ?? (run.host_id === null ? null : `host ${run.host_id}`);
     const target = host === null ? `${run.kind} run ${run.id}` : `${run.kind} run ${run.id} on ${host}`;
     this.openNeed("cancel_unclear", `Cancellation unconfirmed for ${target}. Its worker may still be running.`, runScope(run));
@@ -252,6 +253,13 @@ class Draft {
   cancelReportedStart(run: DraftRun, externalRef: string | null): void {
     this.confirmRunning(run, externalRef);
     this.cancelUnclear(run);
+  }
+
+  resolveStartUnclear(run: DraftRun): void {
+    if (run.card_id !== this.card?.id) return;
+    for (const need of openNeedsOf(this.needs)) {
+      if (need.kind === "start_unclear" && (need.run_id == null || need.run_id === run.id)) this.resolveNeed(need, "run_found", null);
+    }
   }
 
   cancelRequest(run: DraftRun): void {

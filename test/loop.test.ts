@@ -14,6 +14,7 @@ import { FakeT3CodeTransport, RuntimeError, T3CodeBridge, T3CodeRuntime, T3CodeT
 import type { Checkpoint } from "../src/loop/outbox.ts";
 import { GitHubRequestError, type TaskSourceBatch } from "../src/task-source/index.ts";
 import { readBoardRows } from "../src/server/board-rows.ts";
+import { batchCommand } from "../src/server/now-commands.ts";
 import { readNow } from "../src/server/now-view.ts";
 import { DEFAULT_CHOICES } from "../src/server/settings-data.ts";
 import { readSettings } from "../src/server/settings-view.ts";
@@ -1143,6 +1144,125 @@ test("a cancel request uses report evidence already stored for an unknown start"
   assert.equal(db.getRun(conn, run.id)?.report_applied_at, null);
   assert.ok(db.getOpenLease(conn, run.id));
   assert.equal(db.getOutboxByKey(conn, `cancel:${run.launch_key}`)?.state, "pending");
+});
+
+test("batch stop cancels a lost start even after its valid report exhausted application retries", async (t) => {
+  for (const entryPoint of ["loop", "owner command"] as const) {
+    await t.test(entryPoint, async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:");
+      const { batchId, first } = fixture(conn, clock);
+      const owner = db.insertUser(conn, "owner", clock.now());
+      const runtime = new FakeRuntime();
+      runtime.onStart = (_request, key) => {
+        runtime.create(key);
+        return { state: "unclear" };
+      };
+      runtime.onLookup = () => { throw new RuntimeError("unclear"); };
+      const { loop } = setup(conn, clock, runtime, { maxOutboxAttempts: 2 });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      startBatch(loop, batchId);
+      await drain();
+      const run = db.getOpenRun(conn, first)!;
+      assert.equal(run.state, "unknown");
+      clock.advance(100);
+      await drain();
+      assert.ok(db.listOpenNeedsOwner(conn).some((need) => need.kind === "start_unclear"));
+
+      conn.exec(`CREATE TEMP TRIGGER fail_report_application BEFORE INSERT ON event
+        WHEN NEW.kind = 'RunReported' AND NEW.actor = 'inbox'
+        BEGIN SELECT RAISE(ABORT, 'persistent report fixture'); END;`);
+      persistReport(conn, run, { pr_number: 1, head_sha: SHA1, summary: "Valid report from the worker" });
+      loop.wake();
+      await drain();
+      for (let retry = 0; retry < 3; retry++) {
+        clock.advance(10);
+        await drain();
+      }
+      const exhausted = db.getRun(conn, run.id)!;
+      assert.equal(exhausted.state, "unknown");
+      assert.equal(exhausted.report_apply_failures, 4);
+      assert.equal(exhausted.report_failed_at, clock.now());
+      assert.equal(exhausted.report_applied_at, null);
+
+      if (entryPoint === "loop") {
+        assert.equal(loop.accept({ type: "BatchCommand", batch_id: batchId, command: "stop" }).reason, "applied");
+      } else {
+        db.transaction(conn, () => batchCommand(conn, batchId, { command: "stop" }, owner, clock.now()));
+        loop.wake();
+      }
+      const key = `cancel:${run.launch_key}`;
+      assert.equal(db.getOutboxByKey(conn, key)?.state, "pending");
+      assert.equal(db.getRun(conn, run.id)?.state, "running");
+      assert.ok(db.getOpenLease(conn, run.id));
+      assert.equal(db.getBatch(conn, batchId)?.state, "stopped");
+      assert.equal(db.getRun(conn, run.id)?.report_failed_at, exhausted.report_failed_at);
+      const snapshot = readNow(conn, readBoardRows(conn), { timezone: "UTC", dayStart: 0, runtimes: [] });
+      assert.equal(snapshot.needs.some((need) => need.options.some((option) => option.id === "confirm_missing")), false);
+
+      await drain();
+      clock.advance(10);
+      await drain();
+      assert.equal(db.getOutboxByKey(conn, key)?.state, "failed");
+      assert.equal(db.getOutboxByKey(conn, key)?.attempts, 2);
+      assert.ok(db.getOpenLease(conn, run.id));
+      const needs = db.listOpenNeedsOwnerFor(conn, { card_id: first });
+      assert.ok(needs.some((need) => need.kind === "cancel_unclear" && need.run_id === run.id));
+      assert.equal(needs.some((need) => need.kind === "start_unclear"), false);
+    });
+  }
+});
+
+test("a lookup that finishes after the report settles delivery supplies the only handle cancellation can use", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let finishLookup!: (runs: readonly RuntimeRun[]) => void;
+  let lookups = 0;
+  runtime.onStart = (_request, key) => {
+    runtime.create(key, "worker-handle");
+    return { state: "unclear" };
+  };
+  runtime.onLookup = () => {
+    if (++lookups === 1) return new Promise((resolve) => { finishLookup = resolve; });
+    throw new RuntimeError("unclear");
+  };
+  const stopped: string[] = [];
+  const cancel = runtime.cancel;
+  runtime.cancel = async (handle, signal) => {
+    stopped.push(handle.reference);
+    return cancel(handle, signal);
+  };
+  const { loop } = setup(conn, clock, runtime, { maxOutboxAttempts: 2 });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = db.getOpenRun(conn, first)!;
+  const launch = `launch:${run.launch_key}`;
+  const cancellation = `cancel:${run.launch_key}`;
+  assert.equal(lookups, 1);
+  assert.equal(db.getOutboxByKey(conn, launch)?.state, "unknown");
+
+  loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA1 });
+  persistReport(conn, run, { pr_number: 1, head_sha: SHA1, summary: "Reported while the lookup was pending" });
+  loop.wake();
+  await drain();
+  assert.equal(db.getOutboxByKey(conn, launch)?.state, "sent");
+  assert.equal(db.getRun(conn, run.id)?.external_ref, null);
+  assert.equal(db.getOutboxByKey(conn, cancellation)?.state, "pending");
+  assert.equal(lookups, 2, "the first cancel lookup was unavailable");
+
+  finishLookup(runtime.observe(run.launch_key));
+  await drain();
+  clock.advance(10);
+  await drain();
+  assert.deepEqual(stopped, ["worker-handle"]);
+  assert.equal(lookups, 2, "the next cancel uses the saved handle");
+  assert.equal(db.getRun(conn, run.id)?.external_ref, "worker-handle");
+  assert.equal(db.getRun(conn, run.id)?.state, "cancelled");
+  assert.equal(db.getOutboxByKey(conn, cancellation)?.state, "sent");
+  assert.equal(db.getOpenLease(conn, run.id), undefined);
 });
 
 test("a reminder with a lost reply is reconciled by its original dedupe key", async () => {

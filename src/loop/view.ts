@@ -12,6 +12,10 @@ function need(row: db.NeedsOwnerRow): NeedInfo {
   };
 }
 
+export function withStartReportEvidence(run: db.RunRow) {
+  return { ...run, start_report_received: db.isOpenRunState(run.state) && hasStartReport(run) };
+}
+
 export function buildBatch(dbConn: db.Db, id: number, openRuns = db.listOpenRuns(dbConn)): BatchInfo | null {
   const row = db.getBatch(dbConn, id);
   if (row === undefined) return null;
@@ -20,7 +24,7 @@ export function buildBatch(dbConn: db.Db, id: number, openRuns = db.listOpenRuns
   return {
     ...row,
     members,
-    open_runs: openRuns.filter((r) => unfinished.has(r.card_id)),
+    open_runs: openRuns.filter((r) => unfinished.has(r.card_id)).map(withStartReportEvidence),
     needs: db.listNeedsOwnerFor(dbConn, { batch_id: id }).map(need),
   };
 }
@@ -45,11 +49,10 @@ export function buildView(
   const batch = batchKey === undefined ? null : batches?.get(batchKey) ?? buildBatch(conn, batchKey);
   const rows = card === undefined ? [] : db.listCardRuns(conn, card.id);
   const runs: RunInfo[] = rows.map((r) => ({
-    ...r,
+    ...withStartReportEvidence(r),
     host_name: r.cancel_requested_at === null || r.host_id === null ? undefined : db.getHost(conn, r.host_id)?.name,
     slot_id: db.getOpenLease(conn, r.id)?.host_slot_id ?? null,
     observation_ids: db.listRunObservations(conn, r.id),
-    start_report_received: hasStartReport(r),
     result: JSON.parse(r.result ?? "null") as RunInfo["result"],
   }));
   const owner = card !== undefined && prNumber !== undefined

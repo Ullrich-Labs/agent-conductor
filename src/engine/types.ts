@@ -108,7 +108,7 @@ export interface RunInfo {
   head_sha: string | null;
   deadline_at: Ms | null;
   cancel_requested_at: Ms | null;
-  /** A valid persisted report has established the start before its reply or lookup settled. */
+  /** A valid persisted report proves the run started. */
   start_report_received?: boolean;
   nudges: number;
   last_observation_id: string | null;
@@ -181,6 +181,7 @@ export interface BatchRunInfo {
   launch_key: string;
   deadline_at: Ms | null;
   cancel_requested_at: Ms | null;
+  start_report_received?: boolean;
 }
 
 export interface BatchInfo {

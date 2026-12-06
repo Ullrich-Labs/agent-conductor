@@ -365,7 +365,7 @@ export class EngineLoop {
     const { report_id } = run;
     if (report_id === null || run.report_applied_at !== null || run.report_failed_at !== null) return true;
     const cancelling = run.cancel_requested_at !== null && db.isOpenRunState(run.state);
-    const establishesStart = cancelling && hasStartReport(run);
+    const establishesStart = cancelling && (run.state === "starting" || run.state === "unknown") && hasStartReport(run);
     // A receipt can establish the start, but its task outcome cannot release a cancelling worker's slot.
     if (cancelling && !establishesStart) {
       this.#reportRetries.delete(run.id);

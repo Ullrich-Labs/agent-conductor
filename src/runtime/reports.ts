@@ -82,9 +82,9 @@ export function readStoredAgentReport(run: RunRow): AgentReport {
   return report;
 }
 
-/** A validated receipt proves existence while the start reply is still unresolved. */
+/** A validated receipt proves existence independently of the outcome of applying its report. */
 export function hasStartReport(run: RunRow): boolean {
-  if (run.report_id === null || (run.state !== "starting" && run.state !== "unknown")) return false;
+  if (run.report_id === null) return false;
   try {
     readStoredAgentReport(run);
     return true;
