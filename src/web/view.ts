@@ -48,7 +48,7 @@ export const actionKey = {
 
 const KIND_LABEL: Record<NeedKind, string> = {
   ready_to_merge: "Ready to merge", run_overdue: "Past its deadline", start_unclear: "Start unclear",
-  cancel_unclear: "Cancel unclear", run_failed: "Run failed", attempts_used: "Attempts used up",
+  cancel_unclear: "Cancel unclear", host_unhealthy: "Runtime host needs attention", run_failed: "Run failed", attempts_used: "Attempts used up",
   fix_not_published: "Fix not published", pr_not_observed: "Pull request not verified", review_head_churn: "Pull request head keeps changing",
   fix_rounds_used: "Fix rounds used up", pr_closed: "Pull request closed", blocked: "Blocked",
   cannot_place: "Cannot place", batch_stuck: "Batch stuck",

@@ -983,6 +983,7 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
   d.observePr(observation);
   if (d.stage === "fix" && card.publication_run_id != null) {
     const run = d.runs.find((candidate) => candidate.id === card.publication_run_id);
+    if (fact.state === "merged" && fact.fix_ancestry_pending && run !== undefined && validFix(run.result)) return null;
     if (run !== undefined && validFix(run.result) && run.result.head_sha !== run.base_sha && fact.head_sha !== run.base_sha &&
       (run.result.head_sha === fact.head_sha || (run.result.head_sha === fact.contains_sha &&
         run.base_sha !== null && run.base_sha === fact.fix_base_sha))) {

@@ -224,9 +224,13 @@ export class GitHubTaskSource implements TaskSource {
     for (const candidate of reportedPullRequests) {
       if (candidate.pull === null || candidate.containsCommit) continue;
       const { number, commit, base, pull } = candidate;
-      candidate.containsCommit = await verify(number, commit, pull.headSha);
+      const contains = await verify(number, commit, pull.headSha);
+      candidate.containsCommit = contains === true;
+      if (contains === null) candidate.ancestryPending = true;
       if (candidate.containsCommit && base && base !== commit && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base)) {
-        candidate.descendsFromBase = await verify(number, base, commit);
+        const descends = await verify(number, base, commit);
+        candidate.descendsFromBase = descends === true;
+        if (descends === null) candidate.ancestryPending = true;
       }
     }
 
@@ -260,7 +264,8 @@ export class GitHubTaskSource implements TaskSource {
       listUrl.searchParams.set("since", new Date(since).toISOString().replace(".000Z", "Z"));
     }
 
-    const checkpoint = cursor?.issuePage?.first === listUrl.href ? cursor.issuePage : undefined;
+    const checkpoint = cursor?.issuePage?.first === listUrl.href && cursor.issuePage.boundary && cursor.issuePage.anchor
+      ? cursor.issuePage : undefined;
     const issuePathPattern = /^\/repositories\/\d+\/issues$/;
     const startedAt = checkpoint?.startedAt ?? this.#now();
     const remaining = remainingMs?.() ?? REQUEST_TIMEOUT_MS;
@@ -274,10 +279,13 @@ export class GitHubTaskSource implements TaskSource {
       if (url.startsWith(issuePrefix) && url !== listUrl.href && !issueUrls.has(url)) delete validators[url];
     }
     const issues = new Map<number, TaskIssue>();
-    const visited = new Set(checkpoint?.visited);
+    const visited = new Set<string>();
     let latest = checkpoint?.latest ?? previousSince;
     let malformed = checkpoint?.malformed ?? false;
-    let page: URL | null = checkpoint ? paginationUrl(checkpoint.next, listUrl, issuePathPattern) : listUrl;
+    let boundary = checkpoint?.boundary;
+    let anchor = checkpoint?.anchor ?? listUrl.href;
+    let resolvingBoundary = checkpoint !== undefined;
+    let page: URL | null = checkpoint ? paginationUrl(anchor, listUrl, issuePathPattern) : listUrl;
     for (let readPages = 0; page !== null && (!bounded || readPages < ISSUE_PAGES_PER_POLL); readPages++) {
       if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
       const etag = page === listUrl ? cursor?.validators[page.href] : undefined;
@@ -303,7 +311,29 @@ export class GitHubTaskSource implements TaskSource {
       visited.add(page.href);
       delete validators[page.href];
       const next = nextPage(response, listUrl, issuePathPattern);
+      if (bounded && next) {
+        for (const [key, value] of listUrl.searchParams) {
+          if (!next.searchParams.has(key)) next.searchParams.set(key, value);
+        }
+      }
+      const resumeBoundary = resolvingBoundary ? boundary : undefined;
+      if (resumeBoundary) {
+        const first = rows.map(issueBoundary).find((value) => value !== undefined);
+        const pageNumber = Number(page.searchParams.get("page") ?? 1);
+        if ((!first || compareIssueBoundary(first, resumeBoundary) > 0) && pageNumber > 1) {
+          page = new URL(page);
+          page.searchParams.set("page", String(pageNumber - 1));
+          anchor = page.href;
+          continue;
+        }
+        resolvingBoundary = false;
+        visited.clear();
+        visited.add(page.href);
+      }
       for (const raw of rows) {
+        const position = bounded ? issueBoundary(raw) : undefined;
+        if (position && resumeBoundary && compareIssueBoundary(position, resumeBoundary) <= 0) continue;
+        if (position && (!boundary || compareIssueBoundary(position, boundary) > 0)) boundary = position;
         if (isRecord(raw) && Object.hasOwn(raw, "pull_request")) continue;
         const issue = parseIssue(raw, repo);
         if (issue === null) {
@@ -319,6 +349,7 @@ export class GitHubTaskSource implements TaskSource {
       if (page === listUrl && next === null && rows.length < PAGE_SIZE && !malformed) {
         saveValidator(validators, page, response);
       }
+      anchor = page.href;
       page = next;
     }
 
@@ -363,17 +394,17 @@ export class GitHubTaskSource implements TaskSource {
     }
 
     signal?.throwIfAborted();
-    const issuePage = page === null ? undefined : { first: listUrl.href, next: page.href, latest, malformed, startedAt, visited: [...visited] };
-    const nextCursor = { ...cursor, since: issuePage || malformed ? previousSince : latest, validators, issuePage, nextIssue };
+    const issuePage = page !== null && boundary ? { first: listUrl.href, anchor, boundary, latest, malformed, startedAt } : undefined;
+    const nextCursor = { ...cursor, since: page !== null || malformed ? previousSince : latest, validators, issuePage, nextIssue };
     return { cursor: nextCursor, issues: [...issues.values()], unavailable };
   }
 
   async #verifyAncestry(root: string, key: string, commit: string, head: string, storedRetryAt: number | undefined,
-    timeoutMs: number, signal?: AbortSignal): Promise<{ contains: boolean; retryAt?: number }> {
+    timeoutMs: number, signal?: AbortSignal): Promise<{ contains: boolean | null; retryAt?: number }> {
     const fullKey = `${root}:${key}`;
     const previous = Math.max(storedRetryAt ?? -Infinity, this.#compareRetryAt.get(fullKey) ?? -Infinity);
-    if (previous > this.#now()) return { contains: false, retryAt: previous };
-    if (timeoutMs < 1) return { contains: false };
+    if (previous > this.#now()) return { contains: null, retryAt: previous };
+    if (timeoutMs < 1) return { contains: null };
 
     // Arm backoff before I/O. The sync persists it independently of the observed results.
     let retryAt = this.#now() + COMPARE_RETRY_MS;
@@ -390,7 +421,7 @@ export class GitHubTaskSource implements TaskSource {
       signal?.throwIfAborted();
       const contains = await Promise.race([this.#containsCommit(root, commit, head, bounded), interrupted]);
       signal?.throwIfAborted();
-      if (contains === null) return { contains: false, retryAt };
+      if (contains === null) return { contains: null, retryAt };
       this.#compareRetryAt.delete(fullKey);
       return { contains };
     } catch (error) {
@@ -399,19 +430,22 @@ export class GitHubTaskSource implements TaskSource {
         retryAt = Math.max(retryAt, error.retryAt);
         this.#compareRetryAt.set(fullKey, retryAt);
       }
-      return { contains: false, retryAt };
+      return { contains: null, retryAt };
     } finally {
       clearTimeout(timer);
       bounded.removeEventListener("abort", interrupt);
     }
   }
 
-  async #containsCommit(root: string, commit: string, head: string, signal?: AbortSignal): Promise<boolean> {
+  async #containsCommit(root: string, commit: string, head: string, signal?: AbortSignal): Promise<boolean | null> {
     const response = await this.#request(new URL(`${root}/compare/${commit}...${head}?per_page=1`, API), { signal });
     requireSuccess(response);
     const comparison = await readJson(response);
-    return isRecord(comparison) && comparison.status === "ahead" &&
-      isRecord(comparison.merge_base_commit) && comparison.merge_base_commit.sha === commit;
+    if (!isRecord(comparison) || !isRecord(comparison.merge_base_commit) ||
+      typeof comparison.merge_base_commit.sha !== "string") return null;
+    if (comparison.status === "ahead") return comparison.merge_base_commit.sha === commit;
+    if (["behind", "diverged", "identical"].includes(String(comparison.status))) return false;
+    return null;
   }
 
   async findComment(repo: string, issue: number, marker: string, signal?: AbortSignal): Promise<number | null> {
@@ -637,6 +671,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function issueBoundary(value: unknown): { createdAt: number; number: number } | undefined {
+  if (!isRecord(value) || typeof value.created_at !== "string" || !isId(value.number)) return;
+  const createdAt = Date.parse(value.created_at);
+  if (Number.isFinite(createdAt)) return { createdAt, number: value.number };
+}
+
+function compareIssueBoundary(a: { createdAt: number; number: number }, b: { createdAt: number; number: number }): number {
+  return a.createdAt - b.createdAt || a.number - b.number;
 }
 
 function parseIssue(value: unknown, repo: string): TaskIssue | null {

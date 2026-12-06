@@ -86,6 +86,7 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   let launches = 0;
   let loseReply = false;
   t.mock.method(globalThis, "fetch", async (input: URL) => {
+    if (input.pathname === "/.well-known/t3/environment") return Response.json({ environmentId: "test-environment" });
     if (input.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
     if (input.pathname.endsWith("/shell")) return Response.json({});
     assert.equal(input.pathname, `/api/orchestration/threads/${encodeURIComponent(threadId)}`);
@@ -419,7 +420,7 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
     loseReply = false;
     await assert.rejects(next.wasSent(parent, "reminder-1"), unclear, "an invisible turn has an unknown outcome");
     assert.equal((await next.status(parent)).status, "idle", "an unconfirmed reminder does not hide its parent");
-    await assert.rejects(next.cancel(parent), unclear, "an unconfirmed reminder prevents claiming that the parent's work stopped");
+    assert.equal((await next.cancel(parent)).workerProcess, "stopped", "a missing reminder does not block stopping the parent");
     await assert.rejects(next.send(parent, "Send the missing report.", "reminder-1", undefined, reporting), unclear);
     assert.equal(sends, beforeSend + 1);
     visibleRuns++;
@@ -447,7 +448,7 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
 });
 
 test("thread absence requires fresh status evidence, intervening health, and an isolated failure", async (t) => {
-  function fixture(t: TestContext) {
+  async function fixture(t: TestContext, interval = 10_000) {
     const directory = mkdtempSync(join(tmpdir(), "t3-evidence-"));
     const database = join(directory, "bridge.db");
     const store = new DatabaseSync(database);
@@ -456,8 +457,8 @@ test("thread absence requires fresh status evidence, intervening health, and an 
     const bridge = new T3CodeBridge({ ...options, store });
     const next = new T3CodeRuntime(bridge, () => undefined);
     const health = () => next.health();
-    const interval = 10_000;
     let now = 100_000;
+    let environmentId = "test-environment";
     t.mock.method(Date, "now", () => now);
     const modes = new Map<string, "active" | "missing" | "archived">();
     const handles = [
@@ -471,6 +472,7 @@ test("thread absence requires fresh status evidence, intervening health, and an 
         VALUES (?, ?, 'project', ?, 'accepted', ?)`).run(launchKey, reference, threadId, reference);
     }
     t.mock.method(globalThis, "fetch", (url: URL) => {
+      if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId });
       if (url.pathname.endsWith("/shell")) return Response.json({});
       const threadId = decodeURIComponent(url.pathname.split("/").at(-1)!);
       const mode = modes.get(threadId);
@@ -481,7 +483,9 @@ test("thread absence requires fresh status evidence, intervening health, and an 
       return Response.json({ projection: { thread: { id: threadId, projectId: "project", archivedAt: mode === "archived" ? "earlier" : null }, runs } });
     });
     t.after(() => { bridge.close(); store.close(); rmSync(directory, { recursive: true, force: true }); });
+    assert.equal((await next.status(first!)).status, "running");
     return { bridge, next, store, interval, modes, first: first!, same: same!, other: other!, health,
+      changeIdentity() { environmentId = "other-environment"; },
       advance(ms: number) { now += ms; },
       status(handle = first!, runtime = next) { return runtime.status(handle, undefined, { safetyIntervalMs: interval }); },
       restart() {
@@ -494,7 +498,7 @@ test("thread absence requires fresh status evidence, intervening health, and an 
   }
 
   await t.test("rapid misses and non-status reads do not establish absence", async (t) => {
-    const f = fixture(t);
+    const f = await fixture(t);
     f.modes.set(f.first.threadId, "missing");
     await assert.rejects(f.next.list(f.first.launchKey), unclear);
     await assert.rejects(f.next.cancel(f.first), unclear);
@@ -517,7 +521,7 @@ test("thread absence requires fresh status evidence, intervening health, and an 
   });
 
   await t.test("a successful read of a different turn clears evidence for the entire thread", async (t) => {
-    const f = fixture(t);
+    const f = await fixture(t);
     f.modes.set(f.first.threadId, "missing");
     await assert.rejects(f.status(), unclear);
     f.advance(f.interval / 2);
@@ -532,7 +536,7 @@ test("thread absence requires fresh status evidence, intervening health, and an 
   });
 
   await t.test("days-old evidence expires across a restart", async (t) => {
-    const f = fixture(t);
+    const f = await fixture(t);
     f.modes.set(f.first.threadId, "missing");
     await assert.rejects(f.status(), unclear);
     f.advance(f.interval / 2);
@@ -546,7 +550,7 @@ test("thread absence requires fresh status evidence, intervening health, and an 
   });
 
   await t.test("a known healthy thread between spaced checks can corroborate an isolated missing thread", async (t) => {
-    const f = fixture(t);
+    const f = await fixture(t);
     f.modes.set(f.first.threadId, "missing");
     await assert.rejects(f.status(), unclear);
     const restart = f.restart();
@@ -563,7 +567,7 @@ test("thread absence requires fresh status evidence, intervening health, and an 
   });
 
   await t.test("the second miss cannot win a race with a server-wide 404 pattern", async (t) => {
-    const f = fixture(t);
+    const f = await fixture(t);
     const log = t.mock.method(console, "error", () => {});
     f.modes.set(f.first.threadId, "missing");
     await assert.rejects(f.status(), unclear);
@@ -591,7 +595,7 @@ test("thread absence requires fresh status evidence, intervening health, and an 
   });
 
   await t.test("an archive with stale active work needs the same evidence and cancellation refuses immediately", async (t) => {
-    const f = fixture(t);
+    const f = await fixture(t);
     f.modes.set(f.first.threadId, "archived");
     await assert.rejects(f.status(), unclear);
     await assert.rejects(f.next.cancel(f.first), permanent);
@@ -602,6 +606,63 @@ test("thread absence requires fresh status evidence, intervening health, and an 
     await f.health();
     assert.equal((await f.status()).goneConfirmed, true);
     assert.equal((await f.next.cancel(f.first)).workerProcess, "unchecked");
+  });
+
+  for (const minutes of [5, 8]) {
+    await t.test(`a five-minute schedule settles absence at minute ${2 * minutes} with ${minutes}-minute sweeps`, async (t) => {
+      const f = await fixture(t, 5 * 60_000);
+      const sweep = minutes * 60_000;
+      f.modes.set(f.first.threadId, "missing");
+      f.modes.set(f.other.threadId, "missing");
+      await assert.rejects(f.status(), unclear);
+      f.advance(3 * 60_000);
+      assert.equal((await f.health()).available, true);
+      f.advance(sweep - 3 * 60_000);
+      await assert.rejects(f.status(), unclear);
+      f.advance(3 * 60_000);
+      assert.equal((await f.health()).available, true);
+      f.advance(sweep - 3 * 60_000);
+      assert.equal((await f.status()).goneConfirmed, true);
+    });
+  }
+
+  await t.test("an intervening 200 resets absence on the irregular 0, 8, 16 minute cadence", async (t) => {
+    const f = await fixture(t, 5 * 60_000);
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.status(), unclear);
+    f.advance(3 * 60_000);
+    await f.health();
+    f.advance(5 * 60_000);
+    f.modes.delete(f.first.threadId);
+    assert.equal((await f.status()).status, "running");
+    f.advance(3 * 60_000);
+    await f.health();
+    f.advance(5 * 60_000);
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.status(), unclear);
+    await f.health();
+    await assert.rejects(f.status(), unclear);
+  });
+
+  await t.test("a replacement instance cannot consume an already verified pair on a single-worker host", async (t) => {
+    const f = await fixture(t);
+    const log = t.mock.method(console, "error", () => {});
+    f.store.exec("DELETE FROM t3_bridge_launch WHERE launch_key <> 'first'");
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.status(), unclear);
+    f.advance(f.interval / 2);
+    await f.health();
+    f.advance(f.interval / 2);
+    await assert.rejects(f.status(), unclear);
+    await f.health();
+    f.changeIdentity();
+    const restart = f.restart();
+    await assert.rejects(f.status(f.first, restart), unclear);
+    const health = await restart.health();
+    assert.equal(health.available, false);
+    assert.equal(health.warning, "identity_changed");
+    assert.equal(log.mock.callCount(), 1);
+    assert.equal(f.store.prepare("SELECT terminal_run FROM t3_bridge_launch").get()?.terminal_run, null);
   });
 });
 
@@ -698,6 +759,7 @@ test("bridge recovery, report isolation, and cancellation across connections", a
   const runId = "native-run";
 
   t.mock.method(globalThis, "fetch", (url: URL) => {
+    if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId: "test-environment" });
     if (url.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
     assert.equal(decodeURIComponent(url.pathname), `/api/orchestration/threads/${threadId}`);
     if (!includeRun) return Response.json({}, { status: 404 });

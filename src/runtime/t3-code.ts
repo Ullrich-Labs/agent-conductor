@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import {
   RuntimeError, type AgentRuntime, type ReportReader, type RuntimeCancellation, type RuntimeHandle, type RuntimeObservation,
-  type RuntimeRun, type RuntimeStart, type RuntimeStatus, type RuntimeStatusCheck,
+  type RuntimeHealth, type RuntimeRun, type RuntimeStart, type RuntimeStatus, type RuntimeStatusCheck,
 } from "./runtime.ts";
 
 const STATUSES = {
@@ -66,6 +66,7 @@ export abstract class T3CodeTransport {
   abstract checkHealth(signal?: AbortSignal): Promise<boolean>;
 
   get cancelConfirmation(): "configured" | "unchecked" { return "unchecked"; }
+  get healthWarning(): RuntimeHealth["warning"] { return undefined; }
 
   /** Release or unreference sockets, timers, and other resources owned by this transport. */
   close(): void | Promise<void> {}
@@ -193,6 +194,7 @@ export class T3CodeRuntime implements AgentRuntime {
 
   async health(signal?: AbortSignal) {
     const { available } = await checkT3CodeHealth(this.#transport, signal);
-    return { available, cancelConfirmation: this.#transport.cancelConfirmation };
+    const warning = this.#transport.healthWarning;
+    return { available, cancelConfirmation: this.#transport.cancelConfirmation, ...(warning && { warning }) };
   }
 }

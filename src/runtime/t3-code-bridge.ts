@@ -164,18 +164,19 @@ export class T3CodeBridge extends T3CodeTransport {
   }
 
   async #rpc(tag: string, payload: { commandId: string; threadId: string } & Record<string, unknown>,
-    beforeSend?: () => void): Promise<void> {
-    const response = await this.#http("/api/auth/websocket-ticket/rpc", "POST");
+    beforeSend?: () => void, caller?: AbortSignal): Promise<void> {
+    const signal = AbortSignal.any([AbortSignal.timeout(REQUEST_MS), ...(caller ? [caller] : [])]);
+    const response = await this.#http("/api/auth/websocket-ticket/rpc", "POST", signal);
     if ([400, 401, 403, 404, 409, 422].includes(response.status)) throw new T3CodeTransportError("unsupported");
     if (!response.ok) return unknownOutcome();
     const { ticket } = await response.json() as { ticket?: string };
     if (typeof ticket !== "string" || !ticket) return unknownOutcome();
+    signal.throwIfAborted();
     const url = new URL("/ws", this.#options.endpoint);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     url.searchParams.set("orchestrationProtocol", "2");
     url.searchParams.set("wsTicket", ticket);
     const socket = new WebSocket(url);
-    const signal = AbortSignal.timeout(REQUEST_MS);
     try {
       await new Promise<void>((resolve, reject) => {
         const fail = () => reject(new T3CodeTransportError("outcome-unknown"));
@@ -255,6 +256,7 @@ export class T3CodeBridge extends T3CodeTransport {
     try {
       if (resume) await this.#validateParent(resume, parent, intent);
       else if (!request.model) throw new T3CodeTransportError("unsupported");
+      else if (!this.#evidence.identity && !this.#hasDispatched()) await this.#probeIdentity(signal, true);
 
       const relay = reporting && await this.#reportInstruction(intent, reporting).catch(() => {
         throw new T3CodeTransportError("not-accepted");
@@ -341,14 +343,19 @@ export class T3CodeBridge extends T3CodeTransport {
       if (forResume) throw new T3CodeTransportError("unsupported");
       return unknownOutcome();
     }
-    if (!unavailable(projection)) this.#evidence.healthyThread(threadId, Date.now());
+    if (!unavailable(projection) && this.#evidence.warning !== "identity_changed") this.#evidence.healthyThread(threadId, Date.now());
     return projection;
   }
 
   #matchingRun(intent: Intent, projection: ThreadProjection): NativeRun {
+    return this.#projectedRun(intent, projection) ?? unknownOutcome();
+  }
+
+  #projectedRun(intent: Intent, projection: ThreadProjection): NativeRun | undefined {
     const messageId = `bridge:message:${intent.reference}`;
     const matches = projection.runs.filter((run) => run.userMessageId === messageId);
     const [run] = matches;
+    if (matches.length === 0) return;
     if (matches.length !== 1 || run.threadId !== intent.thread_id || typeof run.id !== "string" || !run.id ||
       !Object.hasOwn(PHASE, run.status)) return unknownOutcome();
     return run;
@@ -503,24 +510,28 @@ export class T3CodeBridge extends T3CodeTransport {
     if (intent.terminal_run) return this.#cachedTerminal(intent);
     const projection = await this.#projection(intent, false, signal);
     signal?.throwIfAborted();
-    if (!projection) return this.#readAbsence(intent, "missing", check);
+    if (!projection) return this.#readAbsence(intent, "missing", check, signal);
+    if (this.#evidence.warning === "identity_changed") return unknownOutcome();
     if (unavailable(projection)) {
       const run = projection.runs.find((item) => item.userMessageId === `bridge:message:${intent.reference}`);
       if (run && Object.hasOwn(PHASE, run.status) && !isActive(PHASE[run.status]) && run.completedAt) {
         return this.#observe(intent, this.#matchingRun(intent, projection));
       }
-      return this.#readAbsence(intent, "archived", check);
+      return this.#readAbsence(intent, "archived", check, signal);
     }
-    return this.#observe(intent, this.#matchingRun(intent, projection));
+    const run = this.#matchingRun(intent, projection);
+    if (!this.#evidence.identity && (!intent.native_run || intent.native_run === run.id)) await this.#probeIdentity(signal, true);
+    return this.#observe(intent, run);
   }
 
-  #readAbsence(intent: Intent, kind: ThreadAbsence, check?: number | "cancel"): T3CodeRun {
+  async #readAbsence(intent: Intent, kind: ThreadAbsence, check?: number | "cancel", signal?: AbortSignal): Promise<T3CodeRun> {
     if (kind === "archived" && check === "cancel") throw new T3CodeTransportError("resume-unavailable");
     if (typeof check !== "number" || (intent.delivery !== "accepted" && !intent.native_run)) return unknownOutcome();
+    const verified = await this.#probeIdentity(signal);
     return transaction(this.#options.store, () => {
       const current = this.#byReference(intent.reference);
       if (current.terminal_run) return this.#cachedTerminal(current);
-      if (!this.#evidence.absent(current.thread_id, kind, check, Date.now())) return undefined;
+      if (!this.#evidence.absent(current.thread_id, kind, check, Date.now(), verified)) return undefined;
       return this.#terminal(current, `gone:${current.reference}`, "absent");
     }) ?? unknownOutcome();
   }
@@ -570,7 +581,12 @@ export class T3CodeBridge extends T3CodeTransport {
     const parent = this.#byReference(reference);
     const unsettled = this.#options.store.prepare(`SELECT reference FROM t3_bridge_launch
       WHERE parent_ref = ? AND nudge = 1 AND delivery = 'dispatching' ORDER BY rowid DESC LIMIT 1`).get(reference);
-    if (unsettled) await this.#confirmReminder(this.#byReference(String(unsettled.reference)), signal);
+    if (unsettled) {
+      const reminder = this.#byReference(String(unsettled.reference));
+      const projection = await this.#projection(reminder, false, signal).catch(() => undefined);
+      signal?.throwIfAborted();
+      if (projection && this.#projectedRun(reminder, projection)) this.#moveDelivery(reminder.reference, "dispatching", "accepted");
+    }
     const intent = this.#currentTurn(parent);
     const confirm = async (run: T3CodeRun) => this.#confirmStop(intent, { ...run, reference });
     const run = await this.#read(intent, signal, "cancel");
@@ -579,7 +595,7 @@ export class T3CodeBridge extends T3CodeTransport {
     await this.#rpc("orchestration.dispatchCommand", {
       type: run.phase === "queued" ? "queued-run.cancel" : "run.interrupt",
       commandId: randomUUID(), threadId: intent.thread_id, runId: run.revision,
-    });
+    }, undefined, signal);
     const deadline = Date.now() + REQUEST_MS;
     while (Date.now() < deadline) {
       const current = await this.#read(intent, signal, "cancel");
@@ -628,7 +644,30 @@ export class T3CodeBridge extends T3CodeTransport {
       // A failed shell probe also clears any outstanding host proof.
     }
     signal?.throwIfAborted();
-    return this.#evidence.hostHealth(available, Date.now());
+    const verified = available && await this.#probeIdentity(signal, !this.#hasDispatched());
+    return this.#evidence.hostHealth(available, Date.now(), verified);
+  }
+
+  override get healthWarning() { return this.#evidence.warning; }
+
+  #hasDispatched(): boolean {
+    return this.#options.store.prepare(`SELECT 1 FROM t3_bridge_launch
+      WHERE delivery IS NULL OR delivery IN ('dispatching', 'accepted') LIMIT 1`).get() !== undefined;
+  }
+
+  async #probeIdentity(signal?: AbortSignal, canPin = false): Promise<boolean> {
+    let identity: unknown;
+    try {
+      const response = await this.#http("/.well-known/t3/environment", "GET", signal);
+      if (response.ok) ({ environmentId: identity } = await response.json() as { environmentId?: unknown });
+      else void response.body?.cancel().catch(() => undefined);
+    } catch {
+      // Transport or descriptor failure cannot authorize a terminal observation.
+    }
+    signal?.throwIfAborted();
+    if (typeof identity !== "string" || !/^[\w.-]{1,128}$/.test(identity)) return false;
+    const fingerprint = createHash("sha256").update(identity).digest("hex");
+    return this.#evidence.verifyIdentity(fingerprint, canPin);
   }
 
   close(): void {

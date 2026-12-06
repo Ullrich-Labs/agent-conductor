@@ -24,7 +24,8 @@ function issue(number: number, changes: Record<string, unknown> = {}): Record<st
   return {
     id: 1000 + number, node_id: `synthetic-${number}`, number, title: `Issue ${number}`,
     html_url: `https://github.com/${repo}/issues/${number}`,
-    state: "open", body: "Original description", updated_at: new Date(start).toISOString(),
+    state: "open", body: "Original description", created_at: new Date(start + number * 1_000).toISOString(),
+    updated_at: new Date(start).toISOString(),
     labels: [{ id: 1, name: "size:m", color: "111111" }, { id: 2, name: "risk:high", color: "222222" }],
     ...changes,
   };
@@ -159,14 +160,14 @@ test("an issue lane checkpoints the next page without advancing its watermark pa
   assert.equal(listProjectCards(db, project).length, 5);
   assert.equal(JSON.parse(getProject(db, project)!.task_cursor!).since, null);
   await sync();
-  assert.deepEqual(pages, [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(pages, [1, 2, 3, 4, 5, 5, 6, 7, 8]);
   assert.equal(listProjectCards(db, project).length, 8);
   const cursor = JSON.parse(getProject(db, project)!.task_cursor!);
   assert.equal(cursor.since, start);
   assert.equal(cursor.issuePage, undefined);
 });
 
-test("editing an already scanned issue does not move an unread issue behind the checkpoint", async () => {
+for (const change of ["editing", "deleting"] as const) test(`${change} a scanned issue does not skip unread issue 501`, async () => {
   const rows = Array.from({ length: 700 }, (_, index) => issue(index + 1, {
     created_at: new Date(start + index * 1_000).toISOString(),
     updated_at: new Date(start + index * 1_000).toISOString(),
@@ -186,13 +187,15 @@ test("editing an already scanned issue does not move an unread issue behind the 
   const initial = await source.readChanges(repo, null, noTargets, undefined, undefined, poll);
   assert.equal(initial.cursor.since, null);
   assert.equal(initial.issues.at(-1)?.number, 500);
-  rows[0]!.updated_at = at(59);
+  if (change === "editing") rows[0]!.updated_at = at(59);
+  else rows.shift();
   const remainder = await source.readChanges(repo, initial.cursor, noTargets, undefined, undefined, poll);
   assert.equal(remainder.issues[0]?.number, 501);
   assert.equal(new Set([...initial.issues, ...remainder.issues].map(({ number }) => number)).size, 700);
   assert.equal(remainder.cursor.issuePage, undefined);
   const rescanned = await source.readChanges(repo, remainder.cursor, noTargets, undefined, undefined, poll);
-  assert.equal(rescanned.issues.find(({ number }) => number === 1)?.updatedAt, Date.parse(at(59)));
+  if (change === "editing") assert.equal(rescanned.issues.find(({ number }) => number === 1)?.updatedAt, Date.parse(at(59)));
+  else assert.equal(rescanned.issues[0]?.number, 2);
 });
 
 test("posts comments, changes one label at a time, and writes issue state", async () => {
@@ -815,9 +818,10 @@ test("only a new published PR head containing a reported fix closes its findings
   assert.equal(getCard(db, card)?.head_sha, head);
 });
 
-test("the first verified PR observation can be merged and still close the addressed findings", async (t) => {
+test("a 503 on the first merged ancestry check keeps the fix pending until GitHub verifies it", async (t) => {
   const { db, project } = setup(t);
   const policy = defaultPolicy("test");
+  policy.deadlines.unknown = 60_000;
   const base = "1".repeat(40);
   const fix = "2".repeat(40);
   const head = "3".repeat(40);
@@ -834,17 +838,35 @@ test("the first verified PR observation can be merged and still close the addres
   const { launch_key } = run;
   assert.equal(applyFact(db, { type: "RunReported", card_id: card, launch_key,
     result: { head_sha: fix, addressed: [finding] } }, start, policy, "agent").reason, "applied");
+  let time = start;
+  let baseChecks = 0;
   const { source } = fakeGitHub((url) => {
     if (url.pathname === issuesPath) return Response.json([issue(1)]);
     if (url.pathname.endsWith("/pulls/7")) return Response.json({ number: 7, state: "closed", merged: true, head: { sha: head } });
-    if (url.pathname.endsWith(`/compare/${base}...${fix}`)) return Response.json({ status: "ahead", merge_base_commit: { sha: base } });
+    if (url.pathname.endsWith(`/compare/${base}...${fix}`)) {
+      return ++baseChecks === 1 ? new Response(null, { status: 503 })
+        : Response.json({ status: "ahead", merge_base_commit: { sha: base } });
+    }
     assert.ok(url.pathname.endsWith(`/compare/${fix}...${head}`));
     return Response.json({ status: "ahead", merge_base_commit: { sha: fix } });
-  });
-  await syncProjectTasks(db, project, source, { at: start, applyFact: (fact) => applyTaskFact(db, fact, start, policy) });
+  }, () => time);
+  const sync = () => syncProjectTasks(db, project, source, { at: time, applyFact: (fact) => applyTaskFact(db, fact, time, policy) });
+  await sync();
+  assert.equal(getCard(db, card)?.stage, "fix");
+  assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, null);
+  time += 60_000;
+  assert.equal(applyFact(db, { type: "PublicationDeadlinePassed", card_id: card, run_id: run.id, deadline_at: time },
+    time, policy, "engine").reason, "applied");
+  await sync();
+  assert.equal(baseChecks, 1);
+  assert.ok(db.prepare("SELECT 1 FROM needs_owner WHERE kind = 'fix_not_published' AND resolved_at IS NULL").get());
+  time += 10 * 60_000;
+  await sync();
+  assert.equal(baseChecks, 2);
   assert.equal(getCard(db, card)?.stage, "done");
   assert.equal(getCard(db, card)?.publication_run_id, null);
   assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, run.id);
+  assert.equal(db.prepare("SELECT 1 FROM needs_owner WHERE kind = 'fix_not_published' AND resolved_at IS NULL").get(), undefined);
 });
 
 test("E29: a single PR miss preserves the active approval path and only consecutive misses invalidate", async (t) => {

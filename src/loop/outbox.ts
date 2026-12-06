@@ -182,6 +182,24 @@ export class Outbox {
     });
   }
 
+  reviewFailedReminders(at: number): void {
+    const { db: conn, apply } = this.#options;
+    const failed = db.all<{ id: number; run_id: number; last_error: string | null }>(conn, `SELECT o.id, o.run_id, o.last_error
+      FROM outbox o JOIN run r ON r.id = o.run_id
+      WHERE o.kind = 'send' AND o.dedupe_key LIKE 'nudge:%' AND o.state = 'failed'
+        AND r.state = 'running' AND r.cancel_requested_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM event e WHERE e.run_id = r.id AND e.kind = 'ReminderRefused')
+      ORDER BY o.id`);
+    const reviewed = new Set<number>();
+    for (const row of failed) {
+      if (reviewed.has(row.run_id)) continue;
+      reviewed.add(row.run_id);
+      const reason = row.last_error === "transient" ? "attempts_exhausted"
+        : row.last_error === "lookup_unclear" ? "delivery_unclear" : "refused";
+      apply({ type: "ReminderRefused", run_id: row.run_id, outbox_id: row.id, reason }, at);
+    }
+  }
+
   reviewFailedLabels(at: number): void {
     const { db: conn, apply } = this.#options;
     for (const row of db.labelsAwaitingOwner(conn)) {

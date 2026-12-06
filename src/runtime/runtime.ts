@@ -49,6 +49,7 @@ export interface RuntimeHealth {
   readonly available: boolean;
   /** Whether this runtime is configured to obtain worker-stop evidence. */
   readonly cancelConfirmation?: "configured" | "unchecked";
+  readonly warning?: "missing_threads" | "identity_changed";
 }
 
 export type ReportReader = (launchKey: string) => AgentReport | undefined;

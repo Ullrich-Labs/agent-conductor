@@ -4,7 +4,7 @@ import { acquireLoopOwner, ownsLoop, releaseLoopOwner, renewLoopOwner } from "..
 import * as db from "../db/index.ts";
 import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy, type ProcessingFailed } from "../engine/index.ts";
 import { hasStartReport, InvalidStoredReport, readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
-import { DEFAULT_SAFETY_INTERVAL_MS } from "../runtime/runtime.ts";
+import { DEFAULT_SAFETY_INTERVAL_MS, type RuntimeHealth } from "../runtime/runtime.ts";
 import { syncProjectTasks } from "../task-source/sync.ts";
 import { callPort, type PortCall } from "./call.ts";
 import { applyFact, applyTaskFact } from "./facts.ts";
@@ -125,6 +125,7 @@ export class EngineLoop {
         throw new LoopLeaseBusy();
       }
       this.#outbox.recover();
+      this.#outbox.reviewFailedReminders(at);
       return at;
     });
     this.#renewAt = acquiredAt + Math.floor(this.#leaseMs / 3);
@@ -246,7 +247,7 @@ export class EngineLoop {
           .catch((error: unknown) => this.#reportError(error))
           .finally(() => {
             this.#safety = undefined;
-            this.#nextSafety = this.#clock.now() + this.#safetyInterval;
+            this.#nextSafety = Math.max(at + this.#safetyInterval, this.#clock.now());
             this.wake();
           });
       }
@@ -489,16 +490,38 @@ export class EngineLoop {
       if (!this.#active) return;
       if (!host.enabled) continue;
       await this.#tryRead(async () => {
-        const { available, cancelConfirmation } = await this.#runtime.health(host.id);
+        const { available, cancelConfirmation, warning } = await this.#runtime.health(host.id);
         const state = available ? "online" : "offline";
         if (!this.#active) return;
         db.transaction(this.#db, () => {
           this.#assertOwner();
-          db.setHostRuntimeHealth(this.#db, host.id, state, this.#clock.now(), cancelConfirmation ?? null);
+          const at = this.#clock.now();
+          db.setHostRuntimeHealth(this.#db, host.id, state, at, cancelConfirmation ?? null);
+          this.#recordHostWarning(host, available, warning, at);
         });
         this.wake();
       });
     }
+  }
+
+  #recordHostWarning(host: db.HostRow, available: boolean, warning: RuntimeHealth["warning"], at: number): void {
+    const existing = db.one<{ id: number }>(this.#db, `SELECT n.id FROM needs_owner n JOIN run r ON r.id = n.run_id
+      WHERE n.kind = 'host_unhealthy' AND n.resolved_at IS NULL AND r.host_id = :host`, { host: host.id });
+    if (available && !warning && existing) {
+      db.resolveNeedsOwner(this.#db, existing.id, { resolution: "host_recovered", resolved_by: null, at });
+    }
+    if (!warning || existing) return;
+    const run = db.listOpenRuns(this.#db).find((candidate) => candidate.host_id === host.id);
+    if (!run) return;
+    const cause = db.recordEvent(this.#db, { at, actor: "engine", kind: "RuntimeHostWarning", run_id: run.id, card_id: run.card_id,
+      data: { host_id: host.id, warning } });
+    const reason = warning === "identity_changed" ? `${host.name} answered with a different runtime identity.`
+      : `${host.name} could not find multiple known threads. Worker termination is unconfirmed.`;
+    const id = db.openNeedsOwner(this.#db, { card_id: run.card_id, run_id: run.id, kind: "host_unhealthy", reason,
+      cause_event_id: cause, options: [] }, at);
+    const marker = db.alertDedupeKey(id);
+    db.enqueueOutbox(this.#db, { kind: "alert", dedupe_key: marker, payload: { needs_owner_id: id },
+      card_id: run.card_id }, at);
   }
 
   async #tryRead(read: () => Promise<void>): Promise<void> {

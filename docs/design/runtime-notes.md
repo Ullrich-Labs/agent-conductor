@@ -67,20 +67,24 @@ running deadline and opens the overdue entry if the turn stays queued.
 
 A reminder for a missing report sends a keyed turn into the same thread. It keeps the
 original app run and uses a new socket scoped to the reminder turn. Status follows it once
-acceptance is verified. Cancellation also checks for an unresolved dispatch before confirming
-that work stopped. A refusal or exhausted retry budget offers Cancel and retry and Cancel and
+acceptance is verified. Cancellation checks for a projected reminder turn and can still stop the
+parent when the reminder is missing. A refusal or exhausted retry budget offers Cancel and retry and Cancel and
 hold, replacing any existing Wait longer entry. If the run closes during dispatch, the
 report transaction rejects any late relay submission.
 
-Only periodic status checks count toward absence. The bridge needs two matching observations
-of a thread 404 or archive, between one and three safety intervals apart, with a successful
-host probe or a known healthy thread read between them. It waits for the host health probe
-after the status sweep so a multi-thread 404 pattern can veto the pair. The next status read can then report
-confirmed absence within the verification window. Provisional evidence survives restart and any
-successful projection of an available turn clears the thread's evidence. Concurrent 404s
-across threads raise a host reachability warning and keep the slots occupied. An archived
-thread with stale active work cannot confirm cancellation. The owner can use the audited
-Treat as gone decision after independently confirming the worker stopped.
+Only periodic status checks count toward absence. Two matching observations of a thread 404 or
+archive must be at least one configured safety interval apart and within three intervals, with
+a healthy host probe or known thread read between them. A successful post-sweep health check
+verifies the pair, and the next status check can consume it for three intervals after the
+second observation. Provisional evidence survives restart. An available turn clears its
+thread's absence evidence.
+
+The bridge pins T3 Code's environment descriptor identity. Existing bridge stores bind it
+once a known turn is seen. Matching identity is required to verify and consume absence.
+An identity change or concurrent 404s across threads makes the host unavailable and opens
+one informational Needs you entry when there is an affected run. A healthy check closes the
+entry. An archived thread with stale active work cannot confirm cancellation. The owner can
+use the audited Treat as gone decision after independently confirming the worker stopped.
 
 The reporter subprocess gets `APP_REPORT_URL` and `APP_REPORT_TOKEN` in its environment. The
 agent submits JSON through an owner-only local socket and receives an HTTP status. A hostile

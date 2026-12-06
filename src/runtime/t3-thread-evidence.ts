@@ -1,8 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { transaction } from "../db/connection.ts";
+import type { RuntimeHealth } from "./runtime.ts";
 
 export type ThreadAbsence = "missing" | "archived";
-const WINDOW_INTERVALS = 3;
+const REQUIRED_STATUS_READS = 2;
+const WINDOW_INTERVALS = REQUIRED_STATUS_READS + 1;
 
 interface AbsenceRow {
   kind: ThreadAbsence;
@@ -28,7 +30,13 @@ export class T3ThreadEvidence {
       id INTEGER PRIMARY KEY CHECK (id = 1), healthy_at INTEGER, warned INTEGER NOT NULL DEFAULT 0
     ) STRICT;
     INSERT OR IGNORE INTO t3_bridge_host_evidence (id) VALUES (1)`);
-    if (!installed) {
+    const columns = store.prepare("PRAGMA table_info(t3_bridge_host_evidence)").all();
+    if (!columns.some(({ name }) => name === "identity")) {
+      store.exec(`ALTER TABLE t3_bridge_host_evidence ADD COLUMN identity TEXT;
+        ALTER TABLE t3_bridge_host_evidence ADD COLUMN identity_changed INTEGER NOT NULL DEFAULT 0;
+        DELETE FROM t3_bridge_thread_absence`);
+    }
+    if (!installed || !columns.some(({ name }) => name === "identity")) {
       // Earlier synthetic tombstones lack host and thread evidence. Native terminal observations still stand.
       store.exec(`UPDATE t3_bridge_launch SET terminal_run = NULL, terminal_phase = NULL
         WHERE terminal_run = 'gone:' || reference`);
@@ -36,9 +44,17 @@ export class T3ThreadEvidence {
   }
 
   /** Called inside the same write transaction that will record the terminal run. */
-  absent(threadId: string, kind: ThreadAbsence, intervalMs: number, now: number): boolean {
+  absent(threadId: string, kind: ThreadAbsence, intervalMs: number, now: number, identityVerified: boolean): boolean {
     const current = this.#store.prepare("SELECT * FROM t3_bridge_thread_absence WHERE thread_id = ?").get(threadId) as AbsenceRow | undefined;
     const elapsed = now - (current?.first_at ?? now);
+    const confirmed = current?.kind === kind && current.interval_ms === intervalMs && current.confirmed_at !== null &&
+      current.paired_at !== null && now >= current.confirmed_at && now - current.paired_at <= WINDOW_INTERVALS * intervalMs;
+    if (confirmed && identityVerified) {
+      this.#touch(threadId, now);
+      if (!this.#multipleMissing(now)) return true;
+      this.#invalidatePairs();
+      return false;
+    }
     if (current?.kind !== kind || current.first_at === null || intervalMs !== current.interval_ms ||
       elapsed < 0 || elapsed > WINDOW_INTERVALS * intervalMs) {
       this.#store.prepare(`INSERT INTO t3_bridge_thread_absence (thread_id, kind, first_at, last_at, interval_ms)
@@ -47,18 +63,49 @@ export class T3ThreadEvidence {
         .run(threadId, kind, now, now, intervalMs);
       return false;
     }
-    this.#store.prepare("UPDATE t3_bridge_thread_absence SET last_at = ? WHERE thread_id = ?").run(now, threadId);
+    this.#touch(threadId, now);
     if (this.#multipleMissing(now)) {
       this.#invalidatePairs();
       return false;
     }
-    if (current.confirmed_at !== null) return true;
     const row = this.#store.prepare("SELECT healthy_at FROM t3_bridge_host_evidence WHERE id = 1").get()!;
     const healthyAt = row.healthy_at as number | null;
-    if (current.paired_at === null && elapsed >= intervalMs && healthyAt !== null && healthyAt > current.first_at && healthyAt < now) {
+    if (identityVerified && current.paired_at === null && elapsed >= intervalMs && healthyAt !== null &&
+      healthyAt > current.first_at && healthyAt < now) {
       this.#store.prepare("UPDATE t3_bridge_thread_absence SET paired_at = ? WHERE thread_id = ?").run(now, threadId);
     }
     return false;
+  }
+
+  #touch(threadId: string, now: number): void {
+    this.#store.prepare("UPDATE t3_bridge_thread_absence SET last_at = ? WHERE thread_id = ?").run(now, threadId);
+  }
+
+  get identity(): string | null {
+    return this.#store.prepare("SELECT identity FROM t3_bridge_host_evidence WHERE id = 1").get()!.identity as string | null;
+  }
+
+  get warning(): RuntimeHealth["warning"] {
+    const row = this.#store.prepare("SELECT warned, identity_changed FROM t3_bridge_host_evidence WHERE id = 1").get()!;
+    return row.identity_changed ? "identity_changed" : row.warned ? "missing_threads" : undefined;
+  }
+
+  verifyIdentity(identity: string, canPin: boolean): boolean {
+    const { matches, changed } = transaction(this.#store, () => {
+      const pinned = this.identity;
+      if (!pinned && canPin) {
+        this.#store.prepare("UPDATE t3_bridge_host_evidence SET identity = ? WHERE id = 1").run(identity);
+        return { matches: true, changed: false };
+      }
+      if (pinned === null) return { matches: false, changed: false };
+      const matches = pinned === identity;
+      const changed = this.#store.prepare("UPDATE t3_bridge_host_evidence SET identity_changed = ? WHERE id = 1 AND identity_changed <> ?")
+        .run(Number(!matches), Number(!matches)).changes;
+      if (!matches) this.#invalidatePairs();
+      return { matches, changed: Boolean(changed) };
+    });
+    if (!matches && changed) console.error("T3 Code environment identity changed. Termination remains unconfirmed.");
+    return matches;
   }
 
   healthyThread(threadId: string, now: number): void {
@@ -69,13 +116,13 @@ export class T3ThreadEvidence {
     });
   }
 
-  hostHealth(available: boolean, now: number): boolean {
+  hostHealth(available: boolean, now: number, identityVerified: boolean): boolean {
     const { multipleMissing, changed } = transaction(this.#store, () => {
       this.#store.prepare("DELETE FROM t3_bridge_thread_absence WHERE last_at < ? - interval_ms * ?").run(now, WINDOW_INTERVALS);
       const multipleMissing = this.#multipleMissing(now);
       const changed = this.#store.prepare("UPDATE t3_bridge_host_evidence SET warned = ? WHERE id = 1 AND warned <> ?")
         .run(Number(multipleMissing), Number(multipleMissing)).changes;
-      if (!available || multipleMissing) this.#invalidatePairs();
+      if (!available || multipleMissing || !identityVerified) this.#invalidatePairs();
       else {
         this.#recordHealthy(now);
         // Assess the whole status sweep before consuming a pair.
@@ -86,7 +133,7 @@ export class T3ThreadEvidence {
       return { multipleMissing, changed };
     });
     if (multipleMissing && changed) console.error("T3 Code returned missing threads across this host. Termination remains unconfirmed.");
-    return available && !multipleMissing;
+    return available && !multipleMissing && (this.identity === null || identityVerified) && this.warning !== "identity_changed";
   }
 
   #multipleMissing(now: number): boolean {

@@ -6,7 +6,10 @@ export interface TaskCursor {
   /** Attached pull requests that returned missing on the last committed poll. */
   missingPullRequests?: readonly number[];
   pullRequestMissesAt?: number;
-  issuePage?: { first: string; next: string; latest: number | null; malformed: boolean; startedAt: number; visited: string[] };
+  issuePage?: {
+    first: string; anchor: string; boundary: { createdAt: number; number: number };
+    latest: number | null; malformed: boolean; startedAt: number;
+  };
   nextIssue?: number;
   /** Retry times for failed ancestry comparisons of this repository. */
   compareRetryAt?: Readonly<Record<string, number>>;
@@ -50,6 +53,7 @@ export interface ObservedReportedPullRequest extends ReportedPullRequest {
   pull: TaskPullRequest | null;
   containsCommit: boolean;
   descendsFromBase?: boolean;
+  ancestryPending?: boolean;
 }
 export interface TaskSourceBatch {
   cursor: TaskCursor;

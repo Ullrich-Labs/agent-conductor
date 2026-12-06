@@ -177,7 +177,8 @@ back only on the two negative facts named in the table.
   observe a PR head different from the fix base. That head can equal the reported commit. A descendant
   head also qualifies when GitHub verifies that it contains the reported commit and that the reported
   commit descends from the fix base. This verification closes the addressed findings, including when the
-  first verified observation is already merged. A timeout opens `fix_not_published` with the reported commit.
+  first verified observation is already merged. A merged PR stays in verification while an
+  ancestry comparison is unresolved. A timeout opens `fix_not_published` with the reported commit.
 - **Publication decisions (E26, E27).** The loop reads the stored deadline from the database at startup and
   uses its deadline timer after startup. Both waits use the `unknown` duration (10 minutes by default).
   Check again re-arms the wait. Rerun grants another attempt and, for a fix, another fix round. Hold suspends

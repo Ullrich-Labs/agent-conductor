@@ -61,6 +61,7 @@ export type NeedKind =
   | "run_overdue"
   | "start_unclear"
   | "cancel_unclear"
+  | "host_unhealthy"
   | "fix_not_published"
   | "pr_not_observed"
   | "review_head_churn"
@@ -300,7 +301,7 @@ export interface ReminderRefused {
 export interface CancelConfirmed { type: "CancelConfirmed"; run_id: Id }
 export interface DeadlinePassed { type: "DeadlinePassed"; run_id: Id; deadline_at: Ms }
 export type PullRequestObserved = { type: "PullRequestObserved"; card_id: Id; number: number } & (
-  | { state: "open" | "merged" | "closed"; head_sha: string; contains_sha?: string; fix_base_sha?: string }
+  | { state: "open" | "merged" | "closed"; head_sha: string; contains_sha?: string; fix_base_sha?: string; fix_ancestry_pending?: true }
   | { state: "missing"; head_sha: null }
 );
 export interface PublicationDeadlinePassed {

@@ -18,7 +18,7 @@ export type TaskFact =
   | { kind: "TaskIssueAccessChanged"; cardId: number; status: "needs_owner"; reason: AccessFailure;
       observations: number; firstSeenAt: number }
   | { kind: "TaskIssueAccessChanged"; cardId: number; status: "restored" | "removed" }
-  | ({ kind: "PullRequestObserved"; cardId: number; containsSha?: string; fixBaseSha?: string } & TaskPullRequest)
+  | ({ kind: "PullRequestObserved"; cardId: number; containsSha?: string; fixBaseSha?: string; fixAncestryPending?: true } & TaskPullRequest)
   | { kind: "PullRequestObserved"; cardId: number; number: number; state: "missing"; headSha: null };
 
 export interface RecordedTaskFact {
@@ -152,10 +152,12 @@ export async function syncProjectTasks(
       const { pull } = observed;
       if (pull.number !== target.number) continue;
       const observation = JSON.stringify([pull.number, pull.state, pull.headSha]);
-      if (card.task_pull_request !== observation || observed.containsCommit || pull.headSha === target.commit) {
+      if (card.task_pull_request !== observation || observed.containsCommit || pull.headSha === target.commit ||
+        (target.stage === "fix" && pull.state === "merged")) {
         if (applyFact === undefined) updateCardTaskPullRequest(db, card.id, observation);
         report({ kind: "PullRequestObserved", cardId: card.id, ...pull,
           ...(observed.containsCommit ? { containsSha: target.commit } : {}),
+          ...(target.stage === "fix" && observed.ancestryPending && { fixAncestryPending: true as const }),
           ...(observed.descendsFromBase && observed.base === target.base && target.base && { fixBaseSha: target.base }) });
       }
     }

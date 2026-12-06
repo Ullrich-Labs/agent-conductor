@@ -64,7 +64,9 @@ export function buildView(
     card: card === undefined ? null : { ...card, waiting_on: db.getOpenStageInterval(conn, card.id)?.waiting_on ?? null },
     runs,
     findings: rows.flatMap((r) => db.listFindings(conn, r.id)),
-    needs: card === undefined ? [] : db.listNeedsOwnerFor(conn, { card_id: card.id }).map(need),
+    // A host incident is visible on the board and has no card decision or scheduling effect.
+    needs: card === undefined ? [] : db.listNeedsOwnerFor(conn, { card_id: card.id })
+      .filter((entry) => entry.kind !== "host_unhealthy").map(need),
     dependencies: card === undefined ? [] : db.listDependencies(conn, card.id).map((d) => ({
       card_id: d.depends_on_card_id, stage: d.stage, waived: d.waived_at !== null,
     })),

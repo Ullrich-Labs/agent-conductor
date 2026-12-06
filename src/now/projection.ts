@@ -187,6 +187,7 @@ const NEED_OPTIONS: Record<NeedKind, string[]> = {
   run_overdue: ["wait_longer", "cancel_retry", "cancel_hold"],
   start_unclear: ["look_again", "confirm_missing", "hold"],
   cancel_unclear: ["look_again", "treat_as_gone"],
+  host_unhealthy: [],
   fix_not_published: ["check_publication", "rerun_fix", "hold", "review_current_head"],
   pr_not_observed: ["check_publication", "rerun_work", "hold", "review_current_head"],
   review_head_churn: ["retry_review", "hold"],

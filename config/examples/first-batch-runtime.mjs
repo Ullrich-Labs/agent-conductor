@@ -92,12 +92,13 @@ export function createTransport(host) {
     ensureRun: (request, signal) => startWithKey("ensureRun", request, signal),
     recoverPendingStart: (request, signal) => startWithKey("recoverPendingStart", request, signal),
     restoreReportRelays: (recover, signal) => withKey(() => bridge.restoreReportRelays(recover, signal)),
-    findRun: (key) => withKey(() => bridge.findRun(key)),
-    readRun: (reference) => withKey(() => bridge.readRun(reference)),
-    stopRun: (reference) => withKey(() => bridge.stopRun(reference)),
+    findRun: (...args) => withKey(() => bridge.findRun(...args)),
+    readRun: (...args) => withKey(() => bridge.readRun(...args)),
+    stopRun: (...args) => withKey(() => bridge.stopRun(...args)),
     sendToRun: (...args) => withKey(() => bridge.sendToRun(...args)),
     wasSentToRun: (...args) => withKey(() => bridge.wasSentToRun(...args)),
-    checkHealth: () => withKey(() => bridge.checkHealth()),
+    checkHealth: (...args) => withKey(() => bridge.checkHealth(...args)),
+    get healthWarning() { return bridge?.healthWarning; },
     cancelConfirmation: "unchecked",
     close() {
       closed = true;

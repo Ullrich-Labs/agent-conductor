@@ -1693,6 +1693,73 @@ test("a permanent reminder refusal offers cancellation choices and keeps the wor
   assert.ok(db.getOpenLease(conn, run.id));
 });
 
+test("startup repairs a failed reminder and an old Wait longer choice from a pre-upgrade database", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "reminder-upgrade-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "state.db");
+  const clock = new FakeClock();
+  const old = db.openDatabase(file, { migrations: db.MIGRATIONS.slice(0, 14) });
+  const { first, worker } = fixture(old, clock);
+  const run = db.reserveRun(old, { card_id: first, kind: "work", host_id: worker, deadline_at: clock.now() + 100 }, clock.now());
+  db.transitionRun(old, run.id, "starting", clock.now(), "test");
+  db.transitionRun(old, run.id, "running", clock.now(), "test", { external_ref: "old-run" });
+  const { launch_key } = run;
+  const key = `nudge:${launch_key}:1`;
+  const failed = db.enqueueOutbox(old, { kind: "send", dedupe_key: key, card_id: first, run_id: run.id,
+    payload: { launch_key, external_ref: "old-run", message: "report" } }, clock.now())!;
+  db.moveOutbox(old, failed, "pending", "failed", { last_error: "permanent" });
+  const cause = db.recordEvent(old, { kind: "need.opened", at: clock.now(), card_id: first, actor: "engine" });
+  const previous = db.openNeedsOwner(old, { card_id: first, run_id: run.id, kind: "run_overdue", reason: "Over time",
+    options: ["wait_longer", "cancel_retry", "cancel_hold"], recommended_action: "wait_longer", cause_event_id: cause }, clock.now());
+  old.close();
+
+  const conn = db.openDatabase(file);
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.start();
+  await drain();
+  const entry = db.listOpenNeedsOwner(conn).find((need) => need.kind === "run_overdue")!;
+  assert.notEqual(entry.id, previous);
+  assert.deepEqual(JSON.parse(entry.options!), ["cancel_retry", "cancel_hold"]);
+  await loop.stop();
+  loop.start();
+  await drain();
+  assert.equal(db.listOpenNeedsOwner(conn).find((need) => need.kind === "run_overdue")?.id, entry.id);
+  assert.equal(db.listCardHistory(conn, first).filter((event) => event.kind === "ReminderRefused").length, 1);
+  assert.equal(db.getOutbox(conn, failed)?.state, "failed");
+});
+
+test("a host-wide runtime warning opens one visible entry and healthy recovery closes it", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first, worker } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let available = true;
+  runtime.health = async () => available ? { available } : { available, warning: "missing_threads" };
+  const { loop } = setup(conn, clock, runtime, { safetyIntervalMs: 10 });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  available = false;
+  clock.advance(10);
+  await drain();
+  const entry = db.listOpenNeedsOwner(conn).find((need) => need.kind === "host_unhealthy")!;
+  assert.equal(entry.run_id, run.id);
+  assert.equal(db.getHost(conn, worker)?.state, "offline");
+  const now = readNow(conn, readBoardRows(conn), { timezone: "UTC", dayStart: 0, runtimes: [] });
+  assert.equal(now.needs.find((need) => need.id === entry.id)?.kind, "host_unhealthy");
+  clock.advance(10);
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwner(conn).filter((need) => need.kind === "host_unhealthy").map(({ id }) => id), [entry.id]);
+  assert.ok(db.getOpenLease(conn, run.id));
+  available = true;
+  clock.advance(10);
+  await drain();
+  assert.equal(db.getNeedsOwner(conn, entry.id)?.resolution, "host_recovered");
+  assert.equal(db.getHost(conn, worker)?.state, "online");
+});
+
 test("a refusal arriving after the deadline replaces the overdue choices", async (t) => {
   const clock = new FakeClock();
   const conn = db.openDatabase(":memory:");
@@ -2344,6 +2411,7 @@ function bridgeFixture(t: TestContext, conn: db.Db, withWorkerProbe = true) {
   let workerStopped = false;
   let archivedAt: string | null = null;
   t.mock.method(globalThis, "fetch", async (url: URL) => {
+    if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId: "test-environment" });
     if (url.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
     if (url.pathname.endsWith("/shell")) return Response.json({});
     assert.equal(decodeURIComponent(url.pathname), `/api/orchestration/threads/${threadId}`);

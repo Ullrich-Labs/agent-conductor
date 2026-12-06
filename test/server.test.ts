@@ -824,7 +824,8 @@ test("restarting with a new signing key warns in Settings and leaves the open re
     .run(run.launch_key, reference, createHash("sha256").update(originalBearer).digest("hex"));
   let projectionFetches = 0;
   t.mock.method(globalThis, "fetch", async (input: URL) => {
-    if (input.pathname !== "/api/orchestration/shell") projectionFetches++;
+    if (input.pathname.startsWith("/api/orchestration/threads/")) projectionFetches++;
+    if (input.pathname === "/.well-known/t3/environment") return Response.json({ environmentId: "test-environment" });
     return Response.json({});
   });
   const log = t.mock.method(console, "error", () => {});
