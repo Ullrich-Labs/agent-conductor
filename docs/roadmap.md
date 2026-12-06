@@ -42,6 +42,7 @@ Content:
 - A weekly report.
 - Test-failure triage by a language model, in a fresh context each time.
 - A second agent runtime: Claude Code and Codex on the command line over SSH.
+- Alert channel: owner alerts for "Needs you" entries reach the owner reliably (issue #27).
 
 Done when: the forecast error is shown and falls, and a second person runs a batch on their own machine.
 
