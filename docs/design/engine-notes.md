@@ -75,7 +75,12 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   says (E18) and the same fact again is superseded (E9). An owner's "wait longer" or "look again" sets now plus the
   timeout and is always recorded.
 - **A retry prefers another server** than its failed or cancelled try before it (`RunPlan.avoid_host_id`); the
-  same server only when no other has a free slot.
+  same server only when no other has a free slot. When the owner selects **Retry** on a permanently
+  refused fix send, the engine reserves a new attempt and sends the open findings to the parent
+  worker again if its server is enabled and has worker slots. The failed outbox row remains as
+  delivery evidence. If the bridge identifies the parent thread as archived, deleted or missing,
+  the refusal is `refused_resume_unavailable`. **Retry** then gives a new agent the open findings
+  and creates its worktree from the pull request head. The fix-round limit applies to both paths.
 - **`HostChanged` with `enabled` resolves the card's `cannot_place` entry.** The scheduler places the want again or
   reports it again. The loop delivers it to cards with an open `cannot_place`. Runs on a disabled server continue.
 - **A batch is stuck only when no ready want waits for a busy slot.** A want that waits for a slot held by another

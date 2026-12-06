@@ -22,7 +22,7 @@ export interface RuntimeStart {
   readonly reporting?: { readonly url: string; readonly token: string };
 }
 
-export type RuntimeStatus = "running" | "idle" | "errored" | "gone";
+export type RuntimeStatus = "queued" | "running" | "idle" | "errored" | "gone";
 
 export interface RuntimeObservation {
   /** Stable across reads of the same occurrence, distinct when a later occurrence returns to this status. */
@@ -51,6 +51,8 @@ export type ReportReader = (launchKey: string) => AgentReport | undefined;
 export interface AgentRuntime {
   /** The same launch key always identifies the same run, including after lost replies and cancellation. */
   start(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle>;
+  /** Resume a stored start that demonstrably has not been sent. Otherwise leave reconciliation to lookup. */
+  recoverPendingStart?(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle | undefined>;
   /** Retrying an outbox dedupe key delivers at most one message to this run. */
   send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void>;
   /** False means the runtime can rule out acceptance, including a still-pending send. */
@@ -75,10 +77,14 @@ export type RuntimeFailure = keyof typeof FAILURE_MESSAGES;
 
 export class RuntimeError extends Error {
   readonly kind: RuntimeFailure;
+  readonly reason?: "resume-unavailable";
+  readonly retainedStartRefusal?: boolean;
 
-  constructor(kind: RuntimeFailure) {
+  constructor(kind: RuntimeFailure, options?: { reason?: "resume-unavailable"; retainedStartRefusal?: boolean }) {
     super(FAILURE_MESSAGES[kind]);
     this.name = "RuntimeError";
     this.kind = kind;
+    if (options?.reason) this.reason = options.reason;
+    if (options?.retainedStartRefusal) this.retainedStartRefusal = true;
   }
 }

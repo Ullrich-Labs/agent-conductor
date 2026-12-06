@@ -9,7 +9,7 @@ export interface Clock {
 
 export type Delivery<T = void> =
   | { state: "sent"; value: T }
-  | { state: "refused"; error_class: "transient" | "permanent" }
+  | { state: "refused"; error_class: "transient" | "permanent" | "resume_unavailable" }
   | { state: "unclear" };
 
 export type Lookup<T = void> =

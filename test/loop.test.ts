@@ -56,14 +56,18 @@ class FakeRuntime implements AgentRuntime {
   onStart?: (request: RuntimeStart, key: string) => Delivery<string> | Promise<Delivery<string>>;
   onLookup?: (key: string) => readonly RuntimeRun[] | Promise<readonly RuntimeRun[]>;
   onCancel?: () => Promise<Delivery>;
+  recoverPendingStart?: AgentRuntime["recoverPendingStart"];
 
   start: AgentRuntime["start"] = async (request) => {
     const { launchKey: key } = request;
     this.calls.push(`${request.resume ? "fix" : "start"}:${key}`);
-    const reply = this.onStart ? await this.onStart(request, key) : this.create(key, request.resume?.reference);
+    const reply = this.onStart ? await this.onStart(request, key) : this.create(key);
     if (this.unclearFix && request.resume) throw new RuntimeError("unclear");
     if (reply.state === "unclear") throw new RuntimeError("unclear");
-    if (reply.state === "refused") throw new RuntimeError(reply.error_class === "permanent" ? "permanent" : "refused");
+    if (reply.state === "refused") {
+      if (reply.error_class === "resume_unavailable") throw new RuntimeError("permanent", { reason: "resume-unavailable" });
+      throw new RuntimeError(reply.error_class === "permanent" ? "permanent" : "refused");
+    }
     return { launchKey: key, reference: reply.value };
   };
 
@@ -754,6 +758,119 @@ test("the task-source safety check supplies the awaiting-PR hook and commits its
   assert.deepEqual(errors, []);
   await loop.stop();
   conn.close();
+});
+
+for (const unavailable of [false, true]) {
+  test(unavailable ? "owner Retry launches from the PR head after the thread is unavailable"
+    : "owner Retry creates a new fix send after a permanent refusal of the first send", async (t) => {
+    const clock = new FakeClock();
+    const conn = db.openDatabase(":memory:", { now: clock.now });
+    const { batchId, first } = fixture(conn, clock);
+    const runtime = new FakeRuntime();
+    const { loop, errors } = setup(conn, clock, runtime);
+    t.after(async () => {
+      await loop.stop();
+      conn.close();
+    });
+    startBatch(loop, batchId);
+    await drain();
+    const work = running(conn, first);
+    report(loop, work, { pr_number: 1, head_sha: SHA1, summary: "First version" });
+    loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA1 });
+    await drain();
+    const review = running(conn, first);
+    const findings = [{ severity: "major", title: "Handle the empty list" }];
+    if (unavailable) {
+      runtime.onStart = () => ({ state: "unclear" });
+      runtime.onLookup = () => { throw new RuntimeError("permanent", {
+        reason: "resume-unavailable", retainedStartRefusal: true,
+      }); };
+    } else {
+      runtime.onStart = () => ({ state: "refused", error_class: "permanent" });
+    }
+    report(loop, review, { reviewed_sha: SHA1, verdict: "changes", findings });
+    await drain();
+
+    const failed = db.listCardRuns(conn, first).find((run) => run.kind === "fix")!;
+    const oldSend = db.getOutboxByKey(conn, `send:${failed.launch_key}`)!;
+    assert.equal(failed.error_class, unavailable ? "refused_resume_unavailable" : "refused_permanent");
+    assert.equal(oldSend.state, "failed");
+    const [need] = db.listOpenNeedsOwner(conn);
+    assert.equal(need?.kind, "run_failed");
+    assert.equal(need.run_id, failed.id);
+
+    let retryRequest: RuntimeStart | undefined;
+    runtime.onLookup = undefined;
+    runtime.onStart = (request, key) => {
+      retryRequest = request;
+      return runtime.create(key);
+    };
+    const owner = db.insertUser(conn, "owner", clock.now());
+    assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option: "retry", user_id: owner }).reason, "applied");
+    await drain();
+    const fix = running(conn, first);
+    assert.equal(fix.kind, "fix");
+    assert.equal(fix.attempt, failed.attempt + 1);
+    assert.notEqual(fix.launch_key, failed.launch_key);
+    const newSend = db.getOutboxByKey(conn, `${unavailable ? "launch" : "send"}:${fix.launch_key}`);
+    assert.equal(newSend?.state, "sent");
+    assert.equal(db.getOutbox(conn, oldSend.id)?.state, "failed");
+    assert.deepEqual(JSON.parse(newSend.payload).findings, JSON.parse(oldSend.payload).findings);
+    assert.deepEqual(retryRequest?.resume, unavailable ? undefined : { launchKey: work.launch_key, reference: work.external_ref });
+    assert.deepEqual(retryRequest?.worktree, unavailable ? { base: SHA1 } : undefined);
+    assert.match(retryRequest?.prompt ?? "", /Handle the empty list/);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test("an invisible fix reaches its start deadline, recovers the same key and a queued turn reaches its run deadline", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const { loop, errors } = setup(conn, clock, runtime);
+  t.after(async () => {
+    await loop.stop();
+    conn.close();
+  });
+  startBatch(loop, batchId);
+  await drain();
+  const work = running(conn, first);
+  report(loop, work, { pr_number: 1, head_sha: SHA1, summary: "First version" });
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA1 });
+  await drain();
+  const review = running(conn, first);
+  runtime.onStart = () => ({ state: "unclear" });
+  runtime.onLookup = () => { throw new RuntimeError("unclear"); };
+  report(loop, review, {
+    reviewed_sha: SHA1, verdict: "changes", findings: [{ severity: "major", title: "Address the finding" }],
+  });
+  await drain();
+  const fix = db.getOpenRun(conn, first)!;
+  assert.equal(fix.state, "unknown");
+  clock.advance(30);
+  await drain();
+  assert.ok(db.listOpenNeedsOwner(conn).some((need) => need.kind === "start_unclear"));
+
+  runtime.recoverPendingStart = async (request) => {
+    assert.equal(request.launchKey, fix.launch_key);
+    assert.deepEqual(request.resume, { launchKey: work.launch_key, reference: work.external_ref });
+    const reference = "resumed-fix";
+    runtime.create(request.launchKey, reference);
+    return { launchKey: request.launchKey, reference };
+  };
+  runtime.status = async () => ({ status: "queued", id: "queued-fix" });
+  clock.advance(100);
+  await drain();
+  assert.equal(running(conn, first).id, fix.id);
+  assert.equal(db.listOpenNeedsOwner(conn).length, 0);
+  clock.advance(50);
+  await drain();
+  assert.equal(db.listOpenNeedsOwner(conn).find((need) => need.kind === "run_overdue")?.run_id, fix.id);
+  assert.equal(running(conn, first).id, fix.id);
+  assert.equal(runtime.calls.filter((call) => call === `fix:${fix.launch_key}`).length, 1);
+  assert.equal(db.listCardRuns(conn, first).filter((run) => run.kind === "fix").length, 1);
+  assert.deepEqual(errors, []);
 });
 
 test("a definite late refusal keeps its error class and does not start again", async () => {
@@ -2110,7 +2227,7 @@ function bridgeFixture(t: TestContext, conn: db.Db, withWorkerProbe = true) {
     workerHasStopped: withWorkerProbe ? async (target) => {
       assert.deepEqual(target, { threadId, runId: "native-run" });
       probes++;
-      return workerStopped;
+      return { ...target, stopped: workerStopped };
     } : undefined,
   });
   t.after(() => {

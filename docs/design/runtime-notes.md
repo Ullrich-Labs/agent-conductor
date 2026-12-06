@@ -15,6 +15,8 @@ The thread list can filter by title, and the reader uses an already known thread
 published tool surface does not offer a definitive lookup by request ID or document retention
 for deduplication. The v2 orchestration interface bundled with 0.1.14 accepts caller-assigned
 thread and message IDs, reads a thread projection, and targets interruption by native run ID.
+The bundled v2 `orchestration.dispatchCommand` API also supports `message.dispatch`
+with `queue_after_active`, which starts a distinct turn and preserves the thread and worktree.
 
 ## D-012 bridge trial
 
@@ -46,28 +48,96 @@ for one test run.
 | Private report delivery | FAIL, incomplete live evidence. The writer ran after the relay returned 204. The saved prompt, command arguments, both transcripts, state files, and logs had zero matches for the run's bearer format. A model-options assertion exited before saving the live `ps` result. The regression test separately verified the exact synthetic bearer was absent from the reporter's live arguments during an authenticated submission. |
 | Confirmed cancellation | PASS. T3 Code recorded the exact run and its provider turn as interrupted and cleared the active run. The writer PID was gone and the file stopped changing. |
 
-The bridge reserves the launch key before dispatch and uses the stable installation ID to derive
-thread and message IDs. It checks the project when reading the projected run and retains terminal
-evidence in SQLite. A reservation with no matching run stays unclear and requires manual
-reconciliation, including when the bridge stops before dispatch.
+The bridge reserves the launch key before validating the parent and uses the stable installation ID to derive
+its logical reference and message ID. A fresh launch derives a thread ID from that reference.
+A fix stores the existing worker's thread ID with a new launch key and message ID. The parent
+handle must match this installation's stored launch and the request's project, and the projected
+thread must still be available in that project. Archived and deleted threads are refused.
+A completed worker turn remains a valid target while its thread is available.
+
+Lookup matches the message ID to a native run in that thread. Pending validation, a lost reply,
+and an acknowledged dispatch with a missing run record all return an unclear outcome. The engine
+opens its start-unclear entry at the existing deadline and can continue looking up the original key.
+The outbox can replay a reservation before the bridge crosses its durable WebSocket send boundary.
+The replay uses the original command and message IDs. After that boundary, recovery uses lookup
+through the original message ID. The bridge retains definite pre-send and API refusals on the
+original key. A known thread that disappears or is archived produces a gone observation for its
+active run. A visible queued run has an explicit queued observation. The loop uses its existing
+running deadline and opens the overdue entry if the turn stays queued.
 
 The reporter subprocess gets `APP_REPORT_URL` and `APP_REPORT_TOKEN` in its environment. The
 agent submits JSON through an owner-only local socket and receives an HTTP status. A hostile
 agent running as the same OS user could read the reporter's environment during submission. The
 credential is scoped to one run and one stored report. It becomes unusable once the app closes
-the run. Each relay submission also checks SQLite for a terminal runtime run, including when a
-different bridge instance recorded it. Running the reporter as a separate OS user is a later
-hardening option. Startup removes app-owned relay directories whose recorded PID no longer exists.
+the run. Each newly reserved launch records a one-way credential digest to reject reuse across
+launches. A fix opens its own relay for its own credential. The owning bridge retires the relay
+when a terminal runtime observation is recorded, including when a different bridge recorded it.
+The app re-derives credentials for open runs at startup and waits up to 250 ms for recovery
+before continuing startup. Each bridge verifies up to four native turns at a time. A socket
+stays closed while its turn is unverified. The bridge retries with exponential backoff for
+up to 30 seconds and reopens the socket after observing an active turn whose ID matches any
+recorded native ID. It records terminal observations and logs once for those turns. Once the
+verification deadline passes, it logs once and Settings shows a server health warning while
+an affected run remains open in the app. A credential that cannot be verified against the stored
+digest also leaves the socket closed, logs a fixed error, and raises the same warning. Recovery
+requires the same report directory and signing key.
+Earlier bridge versions issued temporary socket paths. Running the reporter as a separate OS user
+is a later hardening option.
 
 The bridge checks that the exact T3 run has a terminal state and completion timestamp. The T3 projection
 has no worker PID or heartbeat. The bridge reports `workerProcess: "stopped"` only when a trusted
-run-specific probe confirms the worker stopped. A probe that still sees the worker leaves the stop unclear.
-A missing probe or unavailable run-specific evidence produces `workerProcess: "unchecked"`, which keeps the
+run-specific probe confirms the worker stopped and identifies that exact thread and run. A probe that
+still sees the worker leaves the stop unclear. Thread-level or unavailable evidence produces
+`workerProcess: "unchecked"`, which keeps the
 slot held. Processes started in the background by the agent are unchecked. The original live trial verified
 its writer separately.
 
-The bridge supports new threads. Sends, thread reuse, and report relay recovery across a bridge
-restart remain integration work.
+### Disposable fix-round trial checklist
+
+The bridge stub covers these paths locally. Repeat them on an isolated T3 Code instance after owner approval.
+
+1. Queue a fix behind an active turn. Confirm the queued native run appears under the bridge's
+   message ID before it starts and that a stalled queue reaches the overdue entry.
+2. Drop an accepted dispatch reply. Recover the same queued or running native run by launch key
+   and verify T3 Code received one message. Interrupt a bridge before dispatch in a separate
+   attempt and verify recovery sends the original command ID once.
+3. Cancel the queued fix while the other turn runs. Verify only the targeted run changes state
+   and the other turn keeps writing its heartbeat. Once a fix is executing, interrupt it and
+   verify the probe identifies the exact provider turn and its stopped worker. Check that
+   thread-level evidence keeps the slot held.
+4. Try the configured model or provider change while the thread is busy. Verify T3 Code's reply
+   and the bridge's classification. Also verify a fix sent after the worker finishes starts in
+   the same worktree with the existing branch and files.
+5. Submit reports from two fix turns through their own sockets. Verify distinct scoped credentials
+   and check the prompt, process arguments, and logs for bearer leakage. Restart the bridge during
+   an open fix and submit through the original socket. Verify the ended turn's relay is retired.
+6. Acknowledge a fix dispatch and keep its native record invisible through the start deadline.
+   Verify the owner sees the start-unclear entry. Reveal the record and confirm recovery of the
+   same turn with one dispatched message.
+7. Delete the target thread before the fix send. Verify the refusal reaches the owner.
+   Select **Retry** and confirm that the new worker receives the findings and starts from the
+   current pull request head in a fresh worktree.
+
+### Fix-round trial on `a989b2a`
+
+T3 Code 0.1.14 and the installed Codex app server ran in disposable home directories with
+an empty Git project and a local scripted Responses endpoint. The provider created real local
+shell workers. The endpoint supplied deterministic model responses with synthetic credentials.
+The trial covers the orchestration, worktree, relay, and process behavior of this setup.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Queued visibility and deadline | PASS | The fix appeared as queued under its message ID before a provider attempt started. The isolated engine opened an overdue entry while the turn was still queued. |
+| Lost replies and pre-dispatch recovery | PASS | Both the initial launch and the queued fix recovered after their successful replies were dropped. The fix had one matching native run and one dispatch. A separate attempt recorded zero sends before interruption and one send with the original command ID after recovery. |
+| Queued cancellation and slot | PASS | The targeted queued run became cancelled and the first turn's heartbeat advanced. Thread-level evidence returned unchecked. The isolated engine kept the slot and opened a cancellation entry. |
+| Executing fix cancellation | PASS | T3 Code marked the exact native run and its linked provider turn interrupted. The stop probe matched both thread and run, the worker PID exited, and its heartbeat stopped. An unrelated turn on the same isolated server kept writing. |
+| Busy model and provider changes | OBSERVED | A dispatch with a different model or an enabled alternate provider returned success and queued. An explicit provider switch returned `OrchestrationV2DispatchCommandError` citing the active turn. Dispatch to a disabled provider returned that error citing the disabled provider, and the bridge classified it as permanent. |
+| Fix after worker completion | PASS | The worker reached completed and its relay retired. The fix ran in the same worktree, with the existing branch and marker file. The worktree HEAD reflog showed zero checkout transitions. |
+| Report credentials and relay isolation | PASS | The worker and two fixes submitted scoped reports with HTTP 204. The queued fix socket returned HTTP 403 for the worker's report. For all three synthetic report bearers, the live reporter arguments, prompts, projected history, saved history, state, logs, and temporary files contained zero matches. The fix scans covered 18 history files, 358 state files, and over 5,900 temporary files. The harness saved the counts before evaluating them. |
+| Relay restart | PASS | The active fix socket returned `ENOENT` during an injected 503. Recovery retried and the original socket returned HTTP 204. When the fix finished while the bridge was down, restart recorded it as idle and the retired socket still returned `ENOENT`. |
+| Acknowledged but invisible fix | PASS | T3 Code acknowledged one dispatch. Hiding its run from the bridge through the start deadline produced a start-unclear entry. Revealing it recovered the same queued run, cleared the start issue, and let the run deadline produce the overdue entry. |
+| Thread deletion | PASS, live | Deleting the active target returned success and reads returned 404. The bridge reported gone and refused a subsequent resume as unavailable. |
+| Retry from the pull request head | PASS, engine stub | Owner Retry launched from the current pull request head with the original findings. |
 
 ### Second disposable run
 
@@ -104,7 +174,7 @@ in-memory transport exercises the adapter. A live transport needs to provide the
   outcome. The app's outbox can then check before retrying an ambiguous action.
 - Read the current phase and a durable occurrence revision. Repeated current-state reads and
   corresponding push events reuse the revision. A later visit to the same phase uses a new
-  revision. Retain a stable tombstone when a run is gone. The app maps runtime `running` to
+  revision. Retain a stable tombstone when a run is gone. The app maps runtime `queued` and `running` to
   engine `RunObserved` status `active`.
 - Send instructions to the logical run once per outbox dedupe key. Keep acceptance queryable
   by run and key across retries and after the run ends. Return false only when the bridge
@@ -155,13 +225,13 @@ returns a `T3CodeTransport` that satisfies the durable lookup and delivery contr
 The T3 Code CLI commands listed earlier do not supply that contract. Each configured host
 gets its own adapter. A transport with sockets, timers, or other owned resources releases
 or unreferences them in its shutdown `close()` hook. The transport factory is responsible for matching
-the runtime start request's repository to its T3 Code project. The trial bridge requires a
+the runtime start request's repository to its T3 Code project. A fresh thread requires a
 provider-qualified model name such as `provider/model`. The factory can supply one when the
-engine's routing has no explicit model.
+engine's routing has no explicit model. A fix send can inherit the thread's model selection.
 
 To enable automatic cancellation confirmation, the factory supplies `workerHasStopped({ threadId, runId })`
-to `T3CodeBridge`. Bind the probe to the worker for that exact run. It returns `true` when the worker stopped,
-`false` when it is still present, or `undefined` when evidence for that run is unavailable. If the factory omits
+to `T3CodeBridge`. Bind the probe to the worker for that exact run. Return its observed
+`{ threadId, runId, stopped }` or `undefined` when evidence is unavailable. If the factory omits
 the probe, runtime health reports `cancelConfirmation: "unchecked"` and Settings shows **Cancel cannot be
 confirmed automatically** on that server.
 
@@ -170,3 +240,9 @@ by agents first in `APP_ORIGINS`. The server gives the bridge the report URL and
 in the private reporting field of the start request. The same signing key also enables intake
 when the server runs without a transport. The Settings health check keeps its own configured
 bridge health URL.
+
+A factory wrapping the bridge forwards `restoreReportRelays(recover, signal)` and
+`recoverPendingStart(request, signal)` along with the other transport methods. The app validates
+both hooks for each registered server before starting the engine. Relay recovery uses the
+local app's scoped credential resolver and an authenticated T3 Code lookup. The wrapper
+returns the blocked launch keys reported by the bridge so the app can publish the health warning.

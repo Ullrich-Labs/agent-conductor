@@ -2,10 +2,14 @@ import {
   RuntimeError, type AgentRuntime, type ReportReader, type RuntimeCancellation, type RuntimeFailure, type RuntimeHandle,
   type RuntimeObservation, type RuntimeRun, type RuntimeStart, type RuntimeStatus,
 } from "./runtime.ts";
-import { T3CodeTransport, T3CodeTransportError, type T3CodeFailure, type T3CodeRun, type T3CodeStop } from "./t3-code.ts";
+import { bridgeReportDigest } from "./reports.ts";
+import {
+  T3CodeTransport, T3CodeTransportError, type ReportRelayRecovery, type T3CodeFailure, type T3CodeRun, type T3CodeStop,
+} from "./t3-code.ts";
 
 interface FakeRun {
   readonly handle: RuntimeHandle;
+  readonly thread: { readonly project: string; archived: boolean };
   readonly sent: Set<string>;
   observation: RuntimeObservation;
 }
@@ -14,6 +18,7 @@ type FakeFailure = RuntimeFailure | "lost-reply";
 
 export class FakeAgentRuntime implements AgentRuntime {
   readonly #runs = new Map<string, FakeRun>();
+  readonly #reportDigests = new Set<string>();
   readonly #readReport: ReportReader;
   #nextObservation = 0;
   #startFailure: FakeFailure | undefined;
@@ -37,12 +42,24 @@ export class FakeAgentRuntime implements AgentRuntime {
 
   async start(request: RuntimeStart): Promise<RuntimeHandle> {
     const existing = this.#runs.get(request.launchKey);
-    if (existing) return { ...existing.handle };
+    if (existing) {
+      if (existing.thread.project !== request.project) throw new RuntimeError("permanent");
+      return { ...existing.handle };
+    }
+    const thread = request.resume ? this.#get(request.resume).thread : { project: request.project, archived: false };
+    if (thread.project !== request.project) throw new RuntimeError("permanent");
+    if (thread.archived) throw new RuntimeError("permanent", { reason: "resume-unavailable" });
+    const bearer = request.reporting?.token;
+    const digest = bearer === undefined ? undefined : bridgeReportDigest(bearer);
+    if (bearer !== undefined && digest && (this.#reportDigests.has(digest) || request.prompt.includes(bearer))) {
+      throw new RuntimeError("refused");
+    }
     const failure = this.#startFailure;
     this.#startFailure = undefined;
     if (failure && failure !== "lost-reply") throw new RuntimeError(failure);
     const handle = { launchKey: request.launchKey, reference: `run-${this.starts + 1}` };
-    this.#runs.set(handle.launchKey, { handle, sent: new Set(), observation: this.#observe("running") });
+    this.#runs.set(handle.launchKey, { handle, thread, sent: new Set(), observation: this.#observe("running") });
+    if (digest) this.#reportDigests.add(digest);
     if (failure === "lost-reply") throw new RuntimeError("unclear");
     return { ...handle };
   }
@@ -62,6 +79,10 @@ export class FakeAgentRuntime implements AgentRuntime {
     if (run.observation.status === status) return;
     if (run.observation.status === "gone") throw new RuntimeError("permanent");
     run.observation = this.#observe(status);
+  }
+
+  archiveThread(handle: RuntimeHandle): void {
+    this.#get(handle).thread.archived = true;
   }
 
   async send(handle: RuntimeHandle, message: string, dedupeKey: string): Promise<void> {
@@ -107,7 +128,7 @@ export class FakeAgentRuntime implements AgentRuntime {
   }
 }
 
-const PHASES = { running: "executing", idle: "waiting", errored: "failed", gone: "absent" } as const;
+const PHASES = { queued: "queued", running: "executing", idle: "waiting", errored: "failed", gone: "absent" } as const;
 const FAILURES = {
   refused: "not-accepted", unclear: "outcome-unknown", permanent: "unsupported",
 } as const satisfies Record<RuntimeFailure, T3CodeFailure>;
@@ -121,6 +142,9 @@ async function transportCall<T>(operation: () => Promise<T>): Promise<T> {
     return await operation();
   } catch (error) {
     if (error instanceof T3CodeTransportError) throw error;
+    if (error instanceof RuntimeError && error.reason === "resume-unavailable") {
+      throw new T3CodeTransportError("resume-unavailable");
+    }
     throw new T3CodeTransportError(error instanceof RuntimeError ? FAILURES[error.kind] : "outcome-unknown");
   }
 }
@@ -155,12 +179,27 @@ export class FakeT3CodeTransport extends T3CodeTransport {
     this.#backend.setStatus(handle, status);
   }
 
+  archiveThread(handle: RuntimeHandle): void {
+    this.#backend.archiveThread(handle);
+  }
+
   ensureRun(request: RuntimeStart): Promise<string> {
     return transportCall(async () => {
       const handle = await this.#backend.start(request);
       this.#handles.set(handle.reference, handle);
       return handle.reference;
     });
+  }
+
+  async recoverPendingStart(): Promise<undefined> {
+    // The in-memory fake records only starts that reached dispatch.
+    return undefined;
+  }
+
+  restoreReportRelays(recover: ReportRelayRecovery): Promise<readonly string[]>;
+  async restoreReportRelays(): Promise<readonly string[]> {
+    // The in-memory fake has no report sockets.
+    return [];
   }
 
   #handle(reference: string): RuntimeHandle {

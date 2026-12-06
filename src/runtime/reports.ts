@@ -11,8 +11,9 @@ import { isReportRole, parseAgentReport, REPORT_VERSION, type AgentReport } from
 export const REPORT_PATH = "/api/agent/reports";
 const REPORT_CREDENTIAL = /^(?:(bridge)\.)?([1-9][0-9]{0,15})\.([\w-]{43})$/;
 
-export function isBridgeReportCredential(value: string): boolean {
-  return REPORT_CREDENTIAL.exec(value)?.[1] === "bridge";
+/** Record credential reuse without storing the bearer. */
+export function bridgeReportDigest(value: string): string | undefined {
+  if (REPORT_CREDENTIAL.exec(value)?.[1] === "bridge") return createHash("sha256").update(value).digest("hex");
 }
 
 function storedResult(report: AgentReport): object {

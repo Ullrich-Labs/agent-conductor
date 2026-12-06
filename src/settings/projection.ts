@@ -39,6 +39,7 @@ export interface ServerFact {
   enabled: boolean;
   reachable: boolean;
   cancelConfirmation?: "configured" | "unchecked" | null;
+  reportRelayWarning?: boolean;
   checkedAt: Ms | null;
   slots: SlotCounts;
   test: TestView | null;
@@ -107,10 +108,13 @@ function serverView(s: ServerFact): SettingsServer {
     ? (busy > 0 ? `Disabled · ${busy === 1 ? "the open run finishes" : `${busy} open runs finish`}, no new runs start` : "Disabled · no new runs start")
     : s.checkedAt === null ? `${runs} · not checked yet`
       : state === "unreachable" ? `${runs} · not reachable at the last check` : `${runs} · ${busy} of ${total} slots busy · reachable`;
+  const details = [line];
+  if (s.cancelConfirmation === "unchecked") details.push("Cancel cannot be confirmed automatically");
+  if (s.reportRelayWarning) details.push("Report relay recovery could not verify an open run");
   return {
     id: s.id, name: s.name, enabled: s.enabled, state, checkedAt: s.checkedAt,
     slots: Object.fromEntries(SLOT_ROLES.map((role) => [role, { ...s.slots[role] }])) as SlotCounts,
-    line: s.cancelConfirmation === "unchecked" ? `${line} · Cancel cannot be confirmed automatically` : line,
+    line: details.join(" · "),
     test: s.test && { ...s.test },
     commands: [testCommand(s.test), command("server.edit"), command("server.set_enabled")],
   };

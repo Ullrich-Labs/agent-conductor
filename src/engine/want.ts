@@ -257,16 +257,20 @@ function plan(view: View, kind: AgentKind, policy: Policy): NonNullable<Want["ru
     kind === "fix"
       ? (latest(runs, (r) => r.kind === "work" && r.state === "succeeded") ?? latest(runs, (r) => r.kind === "work"))
       : undefined;
-  // A fix goes back to the worker's agent, unless a fix try of this round already failed.
+  const lastTry = latest(runs, (r) => r.kind === kind);
+  const retryRefusedSend = lastTry?.state === "failed" && lastTry.error_class === "refused_permanent" &&
+    lastTry.start_was_send && lastTry.id > stepStart(runs) &&
+    view.needs.some((n) => n.run_id === lastTry.id && n.kind === "run_failed" &&
+      n.resolved_at !== null && n.resolution === "retry");
+  // The owner can retry a send that was refused before any work started.
   const toAgent =
     kind === "fix" &&
     parent !== undefined &&
     parent.external_ref !== null &&
     parent.host_id !== null &&
-    triesInRound(runs, "fix") === 0;
+    (triesInRound(runs, "fix") === 0 || retryRefusedSend);
   const lastWorker = latest(runs, (r) => (r.kind === "work" || r.kind === "fix") && r.host_id !== null);
   // A retry prefers another server than the try before it, when that try failed or was cancelled.
-  const lastTry = latest(runs, (r) => r.kind === kind);
   const avoid = lastTry !== undefined && (lastTry.state === "failed" || lastTry.state === "cancelled") ? lastTry.host_id : null;
   const launch = launchKey(policy.installation_id, card.id, kind, attempt);
   return {

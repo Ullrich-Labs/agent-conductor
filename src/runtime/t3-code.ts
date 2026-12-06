@@ -6,6 +6,7 @@ import {
 } from "./runtime.ts";
 
 const STATUSES = {
+  queued: "queued",
   executing: "running",
   waiting: "idle",
   failed: "errored",
@@ -24,21 +25,38 @@ export interface T3CodeStop {
   readonly workerProcess: RuntimeCancellation["workerProcess"];
 }
 
-export type T3CodeFailure = "not-accepted" | "outcome-unknown" | "unsupported";
+export type T3CodeFailure = "not-accepted" | "outcome-unknown" | "unsupported" | "resume-unavailable";
+
+export type ReportRelayRecovery = (launchKey: string) => RuntimeStart["reporting"];
+export const REPORT_RELAY_RECOVERY_MS = 30_000;
+
+const RECOVERY_HOOKS = ["restoreReportRelays", "recoverPendingStart"] as const;
+
+export class T3CodeConfigurationError extends Error {
+  constructor(hook: typeof RECOVERY_HOOKS[number]) {
+    super(`T3 Code transport is missing required hook ${hook}.`);
+    this.name = "T3CodeConfigurationError";
+  }
+}
 
 export class T3CodeTransportError extends Error {
   readonly kind: T3CodeFailure;
+  readonly retainedStartRefusal: boolean;
 
-  constructor(kind: T3CodeFailure) {
+  constructor(kind: T3CodeFailure, retainedStartRefusal = false) {
     super("T3 Code transport request failed.");
     this.name = "T3CodeTransportError";
     this.kind = kind;
+    this.retainedStartRefusal = retainedStartRefusal;
   }
 }
 
 /** Boundary for a T3 Code HTTP/CLI bridge. The bridge owns durable launch and message deduplication. */
 export abstract class T3CodeTransport {
   abstract ensureRun(request: RuntimeStart, signal?: AbortSignal): Promise<string>;
+  abstract recoverPendingStart(request: RuntimeStart, signal?: AbortSignal): Promise<string | undefined>;
+  /** Return the launch keys whose report relays remain blocked after verification. */
+  abstract restoreReportRelays(recover: ReportRelayRecovery, signal?: AbortSignal): Promise<readonly string[]>;
   abstract sendToRun(reference: string, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void>;
   abstract wasSentToRun(reference: string, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
   abstract readRun(reference: string, signal?: AbortSignal): Promise<T3CodeRun>;
@@ -68,8 +86,10 @@ async function call<T>(operation: () => T | Promise<T>): Promise<T> {
   } catch (error) {
     // Transport messages and their causes may contain a request, token or provider response.
     if (error instanceof T3CodeTransportError) {
-      if (error.kind === "not-accepted") throw new RuntimeError("refused");
-      if (error.kind === "unsupported") throw new RuntimeError("permanent");
+      const { retainedStartRefusal } = error;
+      if (error.kind === "not-accepted") throw new RuntimeError("refused", { retainedStartRefusal });
+      if (error.kind === "unsupported") throw new RuntimeError("permanent", { retainedStartRefusal });
+      if (error.kind === "resume-unavailable") throw new RuntimeError("permanent", { retainedStartRefusal, reason: "resume-unavailable" });
     }
     throw new RuntimeError("unclear");
   }
@@ -104,6 +124,9 @@ export class T3CodeRuntime implements AgentRuntime {
   readonly #readReport: ReportReader;
 
   constructor(transport: T3CodeTransport, readReport: ReportReader) {
+    for (const hook of RECOVERY_HOOKS) {
+      if (typeof transport[hook] !== "function") throw new T3CodeConfigurationError(hook);
+    }
     this.#transport = transport;
     this.#readReport = readReport;
   }
@@ -113,6 +136,13 @@ export class T3CodeRuntime implements AgentRuntime {
       const reference = await this.#transport.ensureRun(request, signal);
       if (typeof reference !== "string" || !reference) throw new RuntimeError("unclear");
       return { reference, launchKey: request.launchKey };
+    });
+  }
+
+  recoverPendingStart(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle | undefined> {
+    return call(async () => {
+      const reference = await this.#transport.recoverPendingStart(request, signal);
+      return reference === undefined ? undefined : { reference, launchKey: request.launchKey };
     });
   }
 
@@ -143,7 +173,7 @@ export class T3CodeRuntime implements AgentRuntime {
   cancel(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeCancellation> {
     return call(async () => {
       const { run, workerProcess } = await this.#transport.stopRun(handle.reference, signal);
-      if (run?.reference !== handle.reference || observation(run).status === "running" ||
+      if (run?.reference !== handle.reference || ["running", "queued"].includes(observation(run).status) ||
         (workerProcess !== "stopped" && workerProcess !== "unchecked")) {
         throw new RuntimeError("unclear");
       }

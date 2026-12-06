@@ -12,7 +12,7 @@ export function runtimeHandle(run: Pick<RunRow, "external_ref" | "launch_key">):
 }
 
 export function observedStatus(observation: RuntimeObservation): ObservedStatus {
-  return observation.status === "running" ? "active" : observation.status;
+  return observation.status === "running" || observation.status === "queued" ? "active" : observation.status;
 }
 
 /** Resolve the host and bound every invocation through the loop's port call. */
@@ -44,6 +44,16 @@ export class RunRuntime {
       throw new RuntimeError("unclear");
     }
     return match;
+  }
+
+  async recoverPendingStart(run: RunRow, request: RuntimeStart): Promise<RuntimeRun | undefined> {
+    const handle = await this.#invoke(run.host_id, (runtime, signal) =>
+      runtime.recoverPendingStart?.(request, signal) ?? Promise.resolve(undefined));
+    if (handle === undefined) return;
+    if (handle.launchKey !== run.launch_key || !handle.reference?.trim()) throw new RuntimeError("unclear");
+    // Recovery already observed the turn. Read its actual phase before the outbox confirms it.
+    const observation = await this.#invoke(run.host_id, (runtime, signal) => runtime.status(handle, signal));
+    return { handle, observation };
   }
 
   async #target(run: RunRow): Promise<RuntimeHandle> {

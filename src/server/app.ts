@@ -149,6 +149,7 @@ export function createApp(db: Db, options: AppOptions) {
     start: () => starting ??= startLoop(),
     write,
     setRuntimeHealth: live.setRuntimeHealth,
+    setReportRelayWarnings: live.setReportRelayWarnings,
     completeTest,
     tick,
     close() {

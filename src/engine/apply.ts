@@ -708,6 +708,7 @@ type RunFact = Extract<
 >;
 
 const OBSERVED = ["active", "idle", "errored", "gone"];
+const START_REFUSALS = ["transient", "permanent", "resume_unavailable"];
 
 function runFact(d: Draft, fact: RunFact): Outcome {
   if (d.card === null) return "no_card";
@@ -737,10 +738,10 @@ function runFact(d: Draft, fact: RunFact): Outcome {
       d.cancelReportedStart(run, run.external_ref ?? (isText(fact.external_ref) ? fact.external_ref : null));
       return null;
     case "StartRefused":
-      if (fact.error_class !== "transient" && fact.error_class !== "permanent") return "invalid";
+      if (!START_REFUSALS.includes(fact.error_class)) return "invalid";
       if (run.state === "reserved") return "not_sent";
       if (run.state !== "starting" || run.start_report_received) return "wrong_state";
-      d.failRun(run, `refused_${fact.error_class}`, fact.error_class === "permanent");
+      d.failRun(run, `refused_${fact.error_class}`, fact.error_class !== "transient");
       return null;
     case "StartUnclear":
       if (run.state === "reserved") return "not_sent";
@@ -760,8 +761,9 @@ function runFact(d: Draft, fact: RunFact): Outcome {
     case "LookupNotFound":
       if (run.state === "reserved") return "not_sent";
       if (run.state !== "unknown" || run.start_report_received) return "wrong_state";
-      if (fact.refusal !== undefined && fact.refusal !== "transient" && fact.refusal !== "permanent") return "invalid";
-      d.failRun(run, fact.refusal === undefined ? "not_found" : `refused_${fact.refusal}`, fact.refusal === "permanent");
+      if (fact.refusal !== undefined && !START_REFUSALS.includes(fact.refusal)) return "invalid";
+      d.failRun(run, fact.refusal === undefined ? "not_found" : `refused_${fact.refusal}`,
+        fact.refusal !== undefined && fact.refusal !== "transient");
       return null;
     case "RunObserved": {
       if (!isText(fact.observation_id) || !OBSERVED.includes(fact.status)) return "invalid";
