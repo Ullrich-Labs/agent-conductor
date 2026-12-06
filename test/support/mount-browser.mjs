@@ -46,10 +46,10 @@ const RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title"]);
 
 export function* activeTags(html) {
   // Tokenize the server's test markup so comment and template contents stay outside the document.
-  const tokens = /<!--.*?(?:--!?>|$)|<(\/?)([a-z][\w-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*)>/gis;
+  const markupPattern = /<!--.*?(?:--!?>|$)|<(\/?)([a-z][\w-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*)>/gis;
   let templateDepth = 0;
-  for (let token = tokens.exec(html); token; token = tokens.exec(html)) {
-    const [, closing, name, attributes] = token;
+  for (let match = markupPattern.exec(html); match; match = markupPattern.exec(html)) {
+    const [, closing, name, attributes] = match;
     if (name === undefined) continue;
     const tag = name.toLowerCase();
     const insideTemplate = templateDepth > 0;
@@ -59,8 +59,8 @@ export function* activeTags(html) {
     if (closing) continue;
     if (RAW_TEXT_TAGS.has(tag)) {
       const end = new RegExp("</" + tag + "\\s*>", "gi");
-      end.lastIndex = tokens.lastIndex;
-      tokens.lastIndex = end.exec(html) ? end.lastIndex : html.length;
+      end.lastIndex = markupPattern.lastIndex;
+      markupPattern.lastIndex = end.exec(html) ? end.lastIndex : html.length;
     }
     if (insideTemplate) continue;
 
