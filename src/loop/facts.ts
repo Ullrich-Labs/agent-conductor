@@ -95,7 +95,8 @@ export function applyTaskFact(conn: db.Db, fact: TaskFact, at: number, policy: F
     case "PullRequestObserved":
       engineFact = fact.state === "missing"
         ? { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: null }
-        : { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: fact.headSha, contains_sha: fact.containsSha };
+        : { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: fact.headSha,
+            contains_sha: fact.containsSha, fix_base_sha: fact.fixBaseSha };
       break;
     case "TaskIssueAccessChanged":
       engineFact = fact.status === "needs_owner"

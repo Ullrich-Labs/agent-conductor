@@ -47,8 +47,9 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   deadline timer and retry path. Fresh task-source observations and the persisted last observation let either
   event order confirm the publication. The run row keeps the reported commit.
   Findings stay open until the task source verifies a new PR head containing the reported fix.
-  Active PR verification has a separate request budget from issue discovery. Issue discovery
-  checkpoints the next page before yielding, and timed-out ancestry checks keep their retry
+  Active PR verification has a separate request budget from issue discovery. Paged issue discovery
+  orders by creation without an update-time filter and checkpoints the next page before yielding.
+  Timed-out ancestry checks keep their retry
   window even when applying the observation rolls back. PR misses expire after three poll intervals.
 - **Owner grants** count for the kind and step of the named run. The publication entry's rerun option also
   permits one more fix round.

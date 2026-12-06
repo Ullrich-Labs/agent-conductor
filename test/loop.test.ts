@@ -1693,6 +1693,65 @@ test("a permanent reminder refusal offers cancellation choices and keeps the wor
   assert.ok(db.getOpenLease(conn, run.id));
 });
 
+test("a refusal arriving after the deadline replaces the overdue choices", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let rejectSend!: (error: RuntimeError) => void;
+  runtime.send = () => new Promise((_resolve, reject) => { rejectSend = reject; });
+  const { loop } = setup(conn, clock, runtime);
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  loop.accept({ type: "RunObserved", run_id: run.id, observation_id: "idle", status: "idle" });
+  await drain();
+  clock.advance(50);
+  await drain();
+  const earlier = db.listOpenNeedsOwner(conn).find((need) => need.kind === "run_overdue")!;
+  assert.ok(JSON.parse(earlier.options!).includes("wait_longer"));
+  rejectSend(new RuntimeError("permanent"));
+  await drain();
+  const [replacement] = db.listOpenNeedsOwner(conn).filter((need) => need.kind === "run_overdue");
+  assert.notEqual(replacement?.id, earlier.id);
+  assert.match(replacement?.reason ?? "", /runtime refused the reminder/i);
+  assert.deepEqual(JSON.parse(replacement!.options!), ["cancel_retry", "cancel_hold"]);
+  assert.equal(db.getNeedsOwner(conn, earlier.id)?.resolution, "reminder_refused");
+  assert.ok(db.listCardHistory(conn, first).some((event) => event.kind === "ReminderRefused"));
+});
+
+test("temporary or unconfirmed reminder delivery ends in the same owner entry after the retry budget", async (t) => {
+  for (const failure of ["refused", "unclear"] as const) await t.test(failure, async (t) => {
+    const clock = new FakeClock();
+    const conn = db.openDatabase(":memory:");
+    const { batchId, first } = fixture(conn, clock);
+    const runtime = new FakeRuntime();
+    let deliveries = 0;
+    runtime.send = async () => { deliveries++; throw new RuntimeError(failure); };
+    runtime.wasSent = async () => { throw new RuntimeError("unclear"); };
+    const { loop } = setup(conn, clock, runtime, { maxOutboxAttempts: 2, maxLookupAttempts: 2, safetyIntervalMs: 15 });
+    t.after(async () => { await loop.stop(); conn.close(); });
+    startBatch(loop, batchId);
+    await drain();
+    const run = running(conn, first);
+    loop.accept({ type: "RunObserved", run_id: run.id, observation_id: "idle", status: "idle" });
+    await drain();
+    assert.equal(db.listOpenNeedsOwner(conn).length, 0);
+    clock.advance(15);
+    await drain();
+    clock.advance(15);
+    await drain();
+    assert.equal(db.getOutboxByKey(conn, `nudge:${run.launch_key}:1`)?.state, "failed");
+    assert.equal(deliveries, failure === "refused" ? 2 : 1);
+    const [need] = db.listOpenNeedsOwner(conn);
+    assert.equal(need?.kind, "run_overdue");
+    assert.match(need.reason, failure === "refused" ? /repeated attempts/i : /could not confirm delivery/i);
+    assert.deepEqual(JSON.parse(need.options!), ["cancel_retry", "cancel_hold"]);
+    assert.ok(db.getOpenLease(conn, run.id));
+  });
+});
+
 test("a runtime's unconfirmed gone observation cannot release a worker slot", async (t) => {
   const clock = new FakeClock();
   const conn = db.openDatabase(":memory:");
@@ -2283,12 +2342,13 @@ function bridgeFixture(t: TestContext, conn: db.Db, withWorkerProbe = true) {
   let terminalReads = 0;
   let probes = 0;
   let workerStopped = false;
+  let archivedAt: string | null = null;
   t.mock.method(globalThis, "fetch", async (url: URL) => {
     if (url.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
     if (url.pathname.endsWith("/shell")) return Response.json({});
     assert.equal(decodeURIComponent(url.pathname), `/api/orchestration/threads/${threadId}`);
     if (interrupted) terminalReads++;
-    return Response.json({ projection: { thread: { id: threadId, projectId: "example/tasks" }, runs: [{
+    return Response.json({ projection: { thread: { id: threadId, projectId: "example/tasks", archivedAt }, runs: [{
       id: "native-run", threadId, userMessageId: messageId,
       status: interrupted ? "interrupted" : "running", completedAt: interrupted ? "2026-12-06T12:00:00Z" : null,
     }] } });
@@ -2334,6 +2394,7 @@ function bridgeFixture(t: TestContext, conn: db.Db, withWorkerProbe = true) {
   });
   return { runtime: new T3CodeRuntime(bridge, () => undefined),
     get probes() { return probes; }, get terminalReads() { return terminalReads; },
+    archiveThread() { archivedAt = "earlier"; },
     stopWorker() { workerStopped = true; } };
 }
 
@@ -2424,6 +2485,38 @@ test("a bridge without a worker probe warns in Settings, retries unchecked stops
   assert.deepEqual(await runtime.health(), { available: true, cancelConfirmation: "unchecked" });
   const settings = readSettings(conn, readBoardRows(conn), "UTC", DEFAULT_CHOICES);
   assert.match(settings.servers.find((host) => host.id === worker)!.line, /cancel cannot be confirmed automatically/i);
+});
+
+test("an archived active turn reaches the audited cancel decision without a polling loop", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const owner = db.insertUser(conn, "owner", clock.now());
+  const bridge = bridgeFixture(t, conn);
+  const { loop } = setup(conn, clock, bridge.runtime, { policy: (id) => {
+    const policy = defaultPolicy(id);
+    policy.routing.work.model = "codex/example-model";
+    return policy;
+  } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  bridge.archiveThread();
+  clock.advance(run.deadline_at! - clock.now());
+  await drain();
+  const overdue = db.listOpenNeedsOwner(conn).find((need) => need.kind === "run_overdue")!;
+  assert.equal(loop.accept({ type: "OwnerDecision", need_id: overdue.id, option: "cancel_retry", user_id: owner }).reason, "applied");
+  await drain();
+  const key = `cancel:${run.launch_key}`;
+  assert.equal(db.getOutboxByKey(conn, key)?.state, "failed");
+  assert.equal(db.getOutboxByKey(conn, key)?.attempts, 1);
+  assert.equal(bridge.terminalReads, 0);
+  assert.ok(db.getOpenLease(conn, run.id));
+  const cancel = db.listOpenNeedsOwner(conn).find((need) => need.kind === "cancel_unclear")!;
+  assert.equal(loop.accept({ type: "OwnerDecision", need_id: cancel.id, option: "treat_as_gone", user_id: owner }).reason, "applied");
+  assert.deepEqual(JSON.parse(db.listOwnerActions(conn, first).at(-1)!.detail!), { option: "treat_as_gone" });
+  assert.equal(db.getOpenLease(conn, run.id), undefined);
 });
 
 test("look again re-arms one capped cancel round, keeps one entry, and lets the owner release the slot", async (t) => {

@@ -658,14 +658,24 @@ function handle(d: Draft, fact: Fact): Outcome {
         d.openNeed("label_delivery_unclear",
           `Confirm whether the label ${operation} for "${label.name}" on ${target} took effect. Wait until the request can no longer land.`,
           { outbox_id: fact.outbox_id });
-      } else if (fact.kind === "nudge" && fact.refused_run_id !== undefined) {
-        const run = openRunOf(d.runs);
-        if (run?.id !== fact.refused_run_id || run.state !== "running" || run.cancel_requested_at !== null) return "wrong_state";
-        d.openNeed("run_overdue", "The runtime refused the reminder to submit a report.", runScope(run), d.now,
-          ["cancel_retry", "cancel_hold"]);
       } else {
         d.openNeed("delivery_unclear", `Could not confirm delivery of ${fact.kind} (outbox item ${fact.outbox_id})`);
       }
+      return null;
+    }
+    case "ReminderRefused": {
+      const run = openRunOf(d.runs);
+      if (run?.id !== fact.run_id || run.state !== "running" || run.cancel_requested_at !== null) return "wrong_state";
+      if (!isId(fact.outbox_id)) return "invalid";
+      const existing = openNeedsOf(d.needs).find((need) => need.kind === "run_overdue");
+      if (existing) {
+        if (!(existing.options ?? NEED_OPTIONS.run_overdue).includes("wait_longer")) return "duplicate";
+        d.resolveNeed(existing, "reminder_refused", null);
+      }
+      const reason = fact.reason === "refused" ? "The runtime refused the reminder to submit a report."
+        : fact.reason === "attempts_exhausted" ? "The reminder to submit a report failed after repeated attempts."
+        : "The runtime could not confirm delivery of the reminder to submit a report.";
+      d.openNeed("run_overdue", reason, runScope(run), d.now, ["cancel_retry", "cancel_hold"]);
       return null;
     }
     case "OwnerDecision":
@@ -971,6 +981,15 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
   const headChanged = card.head_sha !== fact.head_sha;
   d.setPr(fact.number, fact.head_sha);
   d.observePr(observation);
+  if (d.stage === "fix" && card.publication_run_id != null) {
+    const run = d.runs.find((candidate) => candidate.id === card.publication_run_id);
+    if (run !== undefined && validFix(run.result) && run.result.head_sha !== run.base_sha && fact.head_sha !== run.base_sha &&
+      (run.result.head_sha === fact.head_sha || (run.result.head_sha === fact.contains_sha &&
+        run.base_sha !== null && run.base_sha === fact.fix_base_sha))) {
+      d.markAddressed(run, run.result);
+      d.acceptPublication(run);
+    }
+  }
   if (fact.state === "merged") {
     d.end("done", "merged");
     return null;
@@ -979,14 +998,6 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
     // A new head voids the approval, also when the pull request is closed at it (E17).
     for (const n of openNeedsOf(d.needs)) if (n.kind === "ready_to_merge") d.resolveNeed(n, "head_changed", null);
     d.stage = "review";
-  }
-  if (d.stage === "fix" && card.publication_run_id != null) {
-    const run = d.runs.find((candidate) => candidate.id === card.publication_run_id);
-    if (run !== undefined && validFix(run.result) && run.result.head_sha !== run.base_sha && fact.head_sha !== run.base_sha &&
-      (run.result.head_sha === fact.head_sha || run.result.head_sha === fact.contains_sha)) {
-      d.markAddressed(run, run.result);
-      d.acceptPublication(run);
-    }
   }
   if (fact.state === "open") {
     for (const n of openNeedsOf(d.needs)) if (n.kind === "pr_closed") d.resolveNeed(n, "pr_reopened", null);

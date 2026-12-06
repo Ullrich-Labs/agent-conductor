@@ -4,6 +4,7 @@ import { acquireLoopOwner, ownsLoop, releaseLoopOwner, renewLoopOwner } from "..
 import * as db from "../db/index.ts";
 import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy, type ProcessingFailed } from "../engine/index.ts";
 import { hasStartReport, InvalidStoredReport, readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
+import { DEFAULT_SAFETY_INTERVAL_MS } from "../runtime/runtime.ts";
 import { syncProjectTasks } from "../task-source/sync.ts";
 import { callPort, type PortCall } from "./call.ts";
 import { applyFact, applyTaskFact } from "./facts.ts";
@@ -89,7 +90,7 @@ export class EngineLoop {
     this.#options = options;
     this.#db = options.db;
     this.#clock = options.clock;
-    this.#safetyInterval = positive(options.safetyIntervalMs ?? 5 * 60_000);
+    this.#safetyInterval = positive(options.safetyIntervalMs ?? DEFAULT_SAFETY_INTERVAL_MS);
     this.#retryBaseMs = positive(options.retryBaseMs ?? 1_000);
     this.#leaseMs = positive(options.ownerLeaseMs ?? 30_000);
     if (this.#leaseMs < 3) throw new RangeError("The engine loop lease must last at least 3 ms");
@@ -455,7 +456,7 @@ export class EngineLoop {
       if (!this.#active) return;
       if (run.state !== "running" || run.host_id === null) continue;
       await this.#tryRead(async () => {
-        const found = await this.#runtime.status(run);
+        const found = await this.#runtime.status(run, this.#safetyInterval);
         if (!this.#active || found === undefined) return;
         this.#acceptObservation({ type: "RunObserved", run_id: run.id, observation_id: found.observation.id,
           status: observedStatus(found.observation), external_ref: found.handle.reference });
@@ -464,8 +465,8 @@ export class EngineLoop {
     for (const project of taskSource === undefined ? [] : db.listProjects(this.#db)) {
       if (!this.#active) return;
       if (!project.enabled || taskSource === undefined) continue;
-      const missExpiryMs = 3 * this.#safetyInterval;
-      const polls = taskSource.separatePolls ? [{ lane: "pulls", missExpiryMs }, { lane: "issues", missExpiryMs }] as const : [undefined];
+      const intervalMs = this.#safetyInterval;
+      const polls = taskSource.separatePolls ? [{ lane: "pulls", intervalMs }, { lane: "issues", intervalMs }] as const : [undefined];
       for (const poll of polls) await this.#tryRead(async () => {
         const at = this.#clock.now();
         await syncProjectTasks(this.#db, project.id, {

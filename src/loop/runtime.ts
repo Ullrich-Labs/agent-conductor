@@ -58,7 +58,7 @@ export class RunRuntime {
     if (handle === undefined) return;
     if (handle.launchKey !== run.launch_key || !handle.reference?.trim()) throw new RuntimeError("unclear");
     // Recovery already observed the turn. Read its actual phase before the outbox confirms it.
-    const observation = await this.#invoke(run.host_id, (runtime, signal) => runtime.status(handle, signal));
+    const observation = await this.#invoke(run.host_id, (runtime, signal) => runtime.status(handle, signal, "recovery"));
     return { handle, observation: requireConfirmedObservation(observation) };
   }
 
@@ -89,10 +89,10 @@ export class RunRuntime {
     }
   }
 
-  async status(run: RunRow): Promise<RuntimeRun | undefined> {
+  async status(run: RunRow, safetyIntervalMs: number): Promise<RuntimeRun | undefined> {
     const handle = runtimeHandle(run);
     if (handle === undefined) return this.lookup(run);
-    const observation = await this.#invoke(run.host_id, (runtime, signal) => runtime.status(handle, signal));
+    const observation = await this.#invoke(run.host_id, (runtime, signal) => runtime.status(handle, signal, { safetyIntervalMs }));
     return { handle, observation: requireConfirmedObservation(observation) };
   }
 

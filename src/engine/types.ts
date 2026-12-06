@@ -289,13 +289,18 @@ export interface OutboxLookupExhausted {
   card_id: Id;
   outbox_id: Id;
   kind: "comment" | "nudge" | "cancel" | "label";
-  refused_run_id?: Id;
   label?: { repo: string; issue: number; name: string; present: boolean };
+}
+export interface ReminderRefused {
+  type: "ReminderRefused";
+  run_id: Id;
+  outbox_id: Id;
+  reason: "refused" | "attempts_exhausted" | "delivery_unclear";
 }
 export interface CancelConfirmed { type: "CancelConfirmed"; run_id: Id }
 export interface DeadlinePassed { type: "DeadlinePassed"; run_id: Id; deadline_at: Ms }
 export type PullRequestObserved = { type: "PullRequestObserved"; card_id: Id; number: number } & (
-  | { state: "open" | "merged" | "closed"; head_sha: string; contains_sha?: string }
+  | { state: "open" | "merged" | "closed"; head_sha: string; contains_sha?: string; fix_base_sha?: string }
   | { state: "missing"; head_sha: null }
 );
 export interface PublicationDeadlinePassed {
@@ -385,6 +390,7 @@ export type Fact =
   | RunObserved
   | CancelConfirmed
   | OutboxLookupExhausted
+  | ReminderRefused
   | DeadlinePassed
   | PullRequestObserved
   | PublicationDeadlinePassed

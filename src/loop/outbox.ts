@@ -408,10 +408,13 @@ export class Outbox {
       lookup_attempts, next_attempt_at: exhausted ? null : at + safetyIntervalMs, last_error: "lookup_unclear",
     });
     // The alert already points to an owner entry. A failed alert must never generate another alert about itself.
-    if (exhausted && action.kind !== "alert" && action.kind !== "label") this.#escalate(row, action.kind, at);
+    if (exhausted && action.kind === "nudge" && row.run_id !== null) {
+      this.#options.apply({ type: "ReminderRefused", run_id: row.run_id, outbox_id: row.id, reason: "delivery_unclear" }, at);
+    }
+    if (exhausted && action.kind === "comment") this.#escalate(row, "comment", at);
   }
 
-  #escalate(row: db.OutboxRow, kind: "comment" | "nudge" | "cancel", at: number): void {
+  #escalate(row: db.OutboxRow, kind: "comment" | "cancel", at: number): void {
     if (row.card_id !== null) {
       this.#options.apply({ type: "OutboxLookupExhausted", card_id: row.card_id, outbox_id: row.id, kind }, at);
     }
@@ -469,10 +472,9 @@ export class Outbox {
       next_attempt_at: retry ? at + delay : null, last_error: reason,
     });
     if (!retry && row.kind === "cancel") this.#escalate(row, "cancel", at);
-    if (!retry && final && row.kind === "send" && row.dedupe_key.startsWith("nudge:") &&
-      row.card_id !== null && row.run_id !== null) {
-      this.#options.apply({ type: "OutboxLookupExhausted", card_id: row.card_id, outbox_id: row.id,
-        kind: "nudge", refused_run_id: row.run_id }, at);
+    if (!retry && row.kind === "send" && row.dedupe_key.startsWith("nudge:") && row.run_id !== null) {
+      this.#options.apply({ type: "ReminderRefused", run_id: row.run_id, outbox_id: row.id,
+        reason: final ? "refused" : "attempts_exhausted" }, at);
     }
   }
 }

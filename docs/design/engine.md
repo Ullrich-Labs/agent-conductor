@@ -154,7 +154,7 @@ back only on the two negative facts named in the table.
 | `up_next` | A `work` run, once it is in a running batch, has no hold, and every card it depends on is `done` | First `work` run reserved → `working` |
 | `working` | A `work` run, or verification of its successful report | Verified work PR and commit → `review` (E23, E25) |
 | `review` | A `review` run at the current head of an open pull request observed by the task source, if none is open | `approve` for the current head → next stage by policy. `changes` → `fix`. |
-| `fix` | A `fix` run with the open findings, or a task-source observation after a successful report | A fix reported a new commit and the task source observed the pull request at that head → `review` (E21) |
+| `fix` | A `fix` run with the open findings, or a task-source observation after a successful report | The task source verified the reported fix on the pull request → `review` (E21), or `done` if already merged |
 | `gate` | Slice 2: a gate run. Slice 1 skips this stage. | |
 | `merge` | Slice 1: an owner decision "ready to merge". Slice 2: a merge by the core. | Pull request observed `merged` → `done`. Head commit changed → `review`. Owner sends it back → `fix`. |
 | `done`, `dropped` | Nothing | Final in slice 1 |
@@ -173,9 +173,11 @@ back only on the two negative facts named in the table.
   reported commit or a descendant. Until verification, the PR is a candidate. The app does not attach or review
   it automatically. A missing or mismatching PR eventually opens `pr_not_observed` with the reported number
   and commit.
-- **Fix publication (E21).** A successful fix closes its run and releases the slot. A new commit must be
-  observed at the exact head of the card's pull request before it moves to `review`. The observation may
-  arrive before or after the report. A timeout opens `fix_not_published` with the reported commit.
+- **Fix publication (E21).** A successful fix closes its run and releases the slot. The task source must
+  observe a PR head different from the fix base. That head can equal the reported commit. A descendant
+  head also qualifies when GitHub verifies that it contains the reported commit and that the reported
+  commit descends from the fix base. This verification closes the addressed findings, including when the
+  first verified observation is already merged. A timeout opens `fix_not_published` with the reported commit.
 - **Publication decisions (E26, E27).** The loop reads the stored deadline from the database at startup and
   uses its deadline timer after startup. Both waits use the `unknown` duration (10 minutes by default).
   Check again re-arms the wait. Rerun grants another attempt and, for a fix, another fix round. Hold suspends
@@ -183,9 +185,9 @@ back only on the two negative facts named in the table.
   source has observed an open PR, the owner can explicitly choose to review its current head. This records
   the owner's adoption of that observed target. It keeps earlier findings open until review. A missing,
   closed, or already assigned PR cannot be adopted. Two consecutive committed misses for an attached PR
-  invalidate its prior observation (E29). Source comparisons have a short deadline within the remaining
-  poll budget. Failures leave the candidate unverified and store backoff with the other source observations
-  (E30).
+  invalidate its prior observation (E29). A miss expires after three configured poll intervals. Source
+  comparisons have a short deadline within the remaining poll budget. Failures leave the candidate
+  unverified and store backoff independently of applying the source observations (E30).
 - **Decisions on a PR (E28).** Publication choices, sending back an approval, and replacing a closed PR
   carry the number and head shown with the choice. The engine checks both against its current view before
   resolving the entry. A changed selection leaves the entry and card unchanged and asks the owner to refresh.

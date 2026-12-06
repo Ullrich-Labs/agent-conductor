@@ -152,7 +152,7 @@ test("an issue lane checkpoints the next page without advancing its watermark pa
   });
   const sync = () => syncProjectTasks(db, project, {
     readChanges: (repo, cursor, targets) => source.readChanges(repo, cursor, targets, undefined, () => 1_000,
-      { lane: "issues", missExpiryMs: 900_000 }),
+      { lane: "issues", intervalMs: 300_000 }),
   }, { at: start });
   await sync();
   assert.deepEqual(pages, [1, 2, 3, 4, 5]);
@@ -164,6 +164,35 @@ test("an issue lane checkpoints the next page without advancing its watermark pa
   const cursor = JSON.parse(getProject(db, project)!.task_cursor!);
   assert.equal(cursor.since, start);
   assert.equal(cursor.issuePage, undefined);
+});
+
+test("editing an already scanned issue does not move an unread issue behind the checkpoint", async () => {
+  const rows = Array.from({ length: 700 }, (_, index) => issue(index + 1, {
+    created_at: new Date(start + index * 1_000).toISOString(),
+    updated_at: new Date(start + index * 1_000).toISOString(),
+  }));
+  const { source } = fakeGitHub((url) => {
+    const sortField = url.searchParams.get("sort") === "created" ? "created_at" : "updated_at";
+    const since = url.searchParams.get("since");
+    const ordered = rows.filter((row) => since === null || String(row.updated_at) >= since)
+      .sort((a, b) => String(a[sortField]).localeCompare(String(b[sortField])));
+    const page = Number(url.searchParams.get("page") ?? 1);
+    const next = new URL(url);
+    next.searchParams.set("page", String(page + 1));
+    const headers = page * 100 < ordered.length ? { link: `<${next.href}>; rel="next"` } : undefined;
+    return Response.json(ordered.slice((page - 1) * 100, page * 100), { headers });
+  });
+  const poll = { lane: "issues", intervalMs: 30_000 } as const;
+  const initial = await source.readChanges(repo, null, noTargets, undefined, undefined, poll);
+  assert.equal(initial.cursor.since, null);
+  assert.equal(initial.issues.at(-1)?.number, 500);
+  rows[0]!.updated_at = at(59);
+  const remainder = await source.readChanges(repo, initial.cursor, noTargets, undefined, undefined, poll);
+  assert.equal(remainder.issues[0]?.number, 501);
+  assert.equal(new Set([...initial.issues, ...remainder.issues].map(({ number }) => number)).size, 700);
+  assert.equal(remainder.cursor.issuePage, undefined);
+  const rescanned = await source.readChanges(repo, remainder.cursor, noTargets, undefined, undefined, poll);
+  assert.equal(rescanned.issues.find(({ number }) => number === 1)?.updatedAt, Date.parse(at(59)));
 });
 
 test("posts comments, changes one label at a time, and writes issue state", async () => {
@@ -686,6 +715,8 @@ test("E30: a hanging compare fits inside the poll budget and commits healthy obs
     return new Promise<Response>(() => {});
   };
   const pollTimeout = 750;
+  db.exec(`CREATE TRIGGER test_extra_cursor_revision AFTER UPDATE OF task_cursor ON project
+    BEGIN UPDATE project SET task_sync_revision = task_sync_revision + 2 WHERE id = NEW.id; END`);
   const sync = (source: GitHubTaskSource, rollback = false) => syncProjectTasks(db, project, {
     readChanges(repo, cursor, targets) {
       const deadline = systemClock.now() + pollTimeout;
@@ -752,11 +783,15 @@ test("only a new published PR head containing a reported fix closes its findings
   assert.equal(applyFact(db, { type: "RunReported", card_id: card, launch_key,
     result: { head_sha: fix, addressed: [finding] } }, start, policy, "agent").reason, "applied");
   let contains = false;
+  let descendsFromBase = false;
   let malformed = true;
   const { source } = fakeGitHub((url) => {
     if (url.pathname === issuesPath) return Response.json([issue(1)]);
     if (url.pathname.endsWith("/pulls/7")) {
       return Response.json({ number: 7, state: "open", head: malformed ? {} : { sha: head } });
+    }
+    if (url.pathname.endsWith(`/compare/${base}...${fix}`)) {
+      return Response.json({ status: descendsFromBase ? "ahead" : "behind", merge_base_commit: { sha: descendsFromBase ? base : fix } });
     }
     assert.ok(url.pathname.endsWith(`/compare/${fix}...${head}`));
     return Response.json({ status: contains ? "ahead" : "diverged", merge_base_commit: { sha: fix } });
@@ -771,9 +806,45 @@ test("only a new published PR head containing a reported fix closes its findings
   assert.equal(getCard(db, card)?.stage, "fix");
   contains = true;
   await sync();
+  assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, null, "an older commit was already on the PR");
+  assert.equal(getCard(db, card)?.stage, "fix");
+  descendsFromBase = true;
+  await sync();
   assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, run.id);
   assert.equal(getCard(db, card)?.stage, "review");
   assert.equal(getCard(db, card)?.head_sha, head);
+});
+
+test("the first verified PR observation can be merged and still close the addressed findings", async (t) => {
+  const { db, project } = setup(t);
+  const policy = defaultPolicy("test");
+  const base = "1".repeat(40);
+  const fix = "2".repeat(40);
+  const head = "3".repeat(40);
+  const card = insertCard(db, { project_id: project, source_key: "1", title: "Merge a fix", url: `https://github.com/${repo}/issues/1` }, start, "test");
+  setCardStage(db, card, { stage: "fix", waiting_on: "merge", at: start, actor: "test" });
+  setCardPullRequest(db, card, { pr_number: 7, head_sha: base });
+  const review = reserveRun(db, { card_id: card, kind: "review", deadline_at: start }, start);
+  transitionRun(db, review.id, "starting", start, "test");
+  transitionRun(db, review.id, "succeeded", start, "test");
+  const finding = addFinding(db, { run_id: review.id, severity: "major", title: "Validate the input" }, start);
+  const run = reserveRun(db, { card_id: card, kind: "fix", base_sha: base, deadline_at: start }, start);
+  transitionRun(db, run.id, "starting", start, "test");
+  transitionRun(db, run.id, "running", start, "test");
+  const { launch_key } = run;
+  assert.equal(applyFact(db, { type: "RunReported", card_id: card, launch_key,
+    result: { head_sha: fix, addressed: [finding] } }, start, policy, "agent").reason, "applied");
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === issuesPath) return Response.json([issue(1)]);
+    if (url.pathname.endsWith("/pulls/7")) return Response.json({ number: 7, state: "closed", merged: true, head: { sha: head } });
+    if (url.pathname.endsWith(`/compare/${base}...${fix}`)) return Response.json({ status: "ahead", merge_base_commit: { sha: base } });
+    assert.ok(url.pathname.endsWith(`/compare/${fix}...${head}`));
+    return Response.json({ status: "ahead", merge_base_commit: { sha: fix } });
+  });
+  await syncProjectTasks(db, project, source, { at: start, applyFact: (fact) => applyTaskFact(db, fact, start, policy) });
+  assert.equal(getCard(db, card)?.stage, "done");
+  assert.equal(getCard(db, card)?.publication_run_id, null);
+  assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, run.id);
 });
 
 test("E29: a single PR miss preserves the active approval path and only consecutive misses invalidate", async (t) => {
@@ -822,4 +893,19 @@ test("E29: a single PR miss preserves the active approval path and only consecut
   const second = await sync();
   assert.ok(second.some(({ fact }) => fact.kind === "PullRequestObserved" && fact.state === "missing"));
   assert.equal(getCard(db, card)?.task_pull_request, JSON.stringify([7, "missing", null]));
+});
+
+test("PR miss expiry is derived from the configured poll interval", async () => {
+  const intervalMs = 20 * 60_000;
+  const poll = { lane: "pulls", intervalMs } as const;
+  let now = start;
+  const { source } = fakeGitHub(() => new Response(null, { status: 404 }), () => now);
+  const targets = { issues: [], pullRequests: [7] };
+  const first = await source.readChanges(repo, null, targets, undefined, undefined, poll);
+  now += 2.5 * intervalMs;
+  const withinWindow = await source.readChanges(repo, first.cursor, targets, undefined, undefined, poll);
+  assert.deepEqual(withinWindow.missingPullRequests, [7]);
+  now += 3 * intervalMs + 1;
+  const stale = await source.readChanges(repo, withinWindow.cursor, targets, undefined, undefined, poll);
+  assert.deepEqual(stale.missingPullRequests, []);
 });

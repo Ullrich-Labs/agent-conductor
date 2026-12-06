@@ -1,5 +1,8 @@
 import type { AgentReport } from "./report-schema.ts";
 
+export const DEFAULT_SAFETY_INTERVAL_MS = 5 * 60_000;
+export type RuntimeStatusCheck = { readonly safetyIntervalMs: number } | "recovery";
+
 export interface RuntimeHandle {
   /** One logical run, even when a later run reuses its thread. Safe to persist. */
   readonly reference: string;
@@ -59,7 +62,7 @@ export interface AgentRuntime {
   send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]): Promise<void>;
   /** False means the runtime can rule out acceptance, including a still-pending send. */
   wasSent(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
-  status(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeObservation>;
+  status(handle: RuntimeHandle, signal?: AbortSignal, check?: RuntimeStatusCheck): Promise<RuntimeObservation>;
   /** The explicit agent report, if accepted by the app. */
   result(handle: RuntimeHandle): Promise<AgentReport | undefined>;
   /** Idempotent stop of this logical run. Only `workerProcess: "stopped"` confirms worker termination. */

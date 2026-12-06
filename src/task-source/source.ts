@@ -44,10 +44,12 @@ export interface TaskPullRequestForCommit extends TaskPullRequest {
 export interface ReportedPullRequest {
   number: number;
   commit: string;
+  base?: string;
 }
 export interface ObservedReportedPullRequest extends ReportedPullRequest {
   pull: TaskPullRequest | null;
   containsCommit: boolean;
+  descendsFromBase?: boolean;
 }
 export interface TaskSourceBatch {
   cursor: TaskCursor;
@@ -81,5 +83,5 @@ export interface TaskSource {
 
 export interface TaskPoll {
   lane: "pulls" | "issues";
-  missExpiryMs: number;
+  intervalMs: number;
 }

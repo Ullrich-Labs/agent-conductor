@@ -61,18 +61,26 @@ opens its start-unclear entry at the existing deadline and can continue looking 
 The outbox can replay a reservation before the bridge crosses its durable WebSocket send boundary.
 The replay uses the original command and message IDs. After that boundary, recovery uses lookup
 through the original message ID. The bridge retains definite pre-send and API refusals on the
-original key. A known thread that disappears or is archived produces a gone observation for its
+original key. A confirmed missing or archived thread produces a gone observation for its
 active run. A visible queued run has an explicit queued observation. The loop uses its existing
 running deadline and opens the overdue entry if the turn stays queued.
 
 A reminder for a missing report sends a keyed turn into the same thread. It keeps the
-original app run and uses a new socket scoped to the reminder turn. While that turn is
-unresolved, status and cancellation follow it. A permanent reminder refusal opens the
-overdue entry with Cancel and retry and Cancel and hold.
+original app run and uses a new socket scoped to the reminder turn. Status follows it once
+acceptance is verified. Cancellation also checks for an unresolved dispatch before confirming
+that work stopped. A refusal or exhausted retry budget offers Cancel and retry and Cancel and
+hold, replacing any existing Wait longer entry. If the run closes during dispatch, the
+report transaction rejects any late relay submission.
 
-A thread 404 is provisional until a second consecutive 404 arrives at least one second
-later. The bridge persists the provisional timestamp across restarts and keeps the slot
-occupied while it verifies absence. A non-404 response or failed request breaks the sequence.
+Only periodic status checks count toward absence. The bridge needs two matching observations
+of a thread 404 or archive, between one and three safety intervals apart, with a successful
+host probe or a known healthy thread read between them. It waits for the host health probe
+after the status sweep so a multi-thread 404 pattern can veto the pair. The next status read can then report
+confirmed absence within the verification window. Provisional evidence survives restart and any
+successful projection of an available turn clears the thread's evidence. Concurrent 404s
+across threads raise a host reachability warning and keep the slots occupied. An archived
+thread with stale active work cannot confirm cancellation. The owner can use the audited
+Treat as gone decision after independently confirming the worker stopped.
 
 The reporter subprocess gets `APP_REPORT_URL` and `APP_REPORT_TOKEN` in its environment. The
 agent submits JSON through an owner-only local socket and receives an HTTP status. A hostile

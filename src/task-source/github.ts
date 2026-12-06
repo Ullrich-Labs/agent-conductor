@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
+import { DEFAULT_SAFETY_INTERVAL_MS } from "../runtime/runtime.ts";
 import type {
   ObservedReportedPullRequest, TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullRequest, TaskPullRequestForCommit, TaskSource, TaskSourceBatch, TaskState,
   TaskPoll, TaskTargets,
@@ -12,7 +13,6 @@ const PAGE_SIZE = 100;
 const MAX_COMMIT_PULL_PAGES = 10;
 const CURSOR_OVERLAP_MS = 60_000;
 const ISSUE_PAGES_PER_POLL = 5;
-const PR_MISS_EXPIRY_MS = 15 * 60_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const COMPARE_RETRY_MS = 10 * 60_000;
 const COMPARE_TIMEOUT_MS = 2_000;
@@ -109,7 +109,7 @@ export class GitHubTaskSource implements TaskSource {
     // against the exact head read from the PR, so a push during the comparison cannot change the result.
     const reportedPullRequests: ObservedReportedPullRequest[] = [];
     const reportedByNumber = new Map<number, TaskPullRequest | null | undefined>();
-    for (const { number, commit } of targets.reportedPullRequests ?? []) {
+    for (const { number, commit, base } of targets.reportedPullRequests ?? []) {
       if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) continue;
       let pull = reportedByNumber.get(number);
       if (!reportedByNumber.has(number)) {
@@ -123,14 +123,17 @@ export class GitHubTaskSource implements TaskSource {
         }
         reportedByNumber.set(number, pull);
       }
-      if (pull !== undefined) reportedPullRequests.push({ number, commit, pull, containsCommit: pull?.headSha === commit });
+      if (pull !== undefined) reportedPullRequests.push({
+        number, commit, pull, containsCommit: pull?.headSha === commit, ...(base && { base }),
+      });
     }
 
     const pullRequests: TaskPullRequest[] = [];
     const missingPullRequests: number[] = [];
     const now = this.#now();
     const age = now - (cursor?.pullRequestMissesAt ?? -Infinity);
-    const missedLastPoll = new Set(age >= 0 && age <= (poll?.missExpiryMs ?? PR_MISS_EXPIRY_MS) ? cursor?.missingPullRequests : []);
+    const missExpiryMs = 3 * (poll?.intervalMs ?? DEFAULT_SAFETY_INTERVAL_MS);
+    const missedLastPoll = new Set(age >= 0 && age <= missExpiryMs ? cursor?.missingPullRequests : []);
     const missedThisPoll: number[] = [];
     const observeMissing = (number: number) => {
       missedThisPoll.push(number);
@@ -210,15 +213,20 @@ export class GitHubTaskSource implements TaskSource {
       if (retryAt <= this.#now()) this.#compareRetryAt.delete(key);
     }
     const compareRetryAt: Record<string, number> = {};
+    const verify = async (number: number, ancestor: string, head: string) => {
+      const key = `${number}:${ancestor}...${head}`;
+      const remaining = (remainingMs?.() ?? Infinity) - POLL_FINISH_MARGIN_MS;
+      const result = await this.#verifyAncestry(root, key, ancestor, head, cursor?.compareRetryAt?.[key],
+        Math.min(COMPARE_TIMEOUT_MS, remaining), signal);
+      if (result.retryAt !== undefined) compareRetryAt[key] = result.retryAt;
+      return result.contains;
+    };
     for (const candidate of reportedPullRequests) {
-      if (candidate.pull !== null && !candidate.containsCommit) {
-        const head = candidate.pull.headSha;
-        const key = `${candidate.number}:${candidate.commit}...${head}`;
-        const remaining = (remainingMs?.() ?? Infinity) - POLL_FINISH_MARGIN_MS;
-        const result = await this.#verifyAncestry(root, key, candidate.commit, head, cursor?.compareRetryAt?.[key],
-          Math.min(COMPARE_TIMEOUT_MS, remaining), signal);
-        candidate.containsCommit = result.contains;
-        if (result.retryAt !== undefined) compareRetryAt[key] = result.retryAt;
+      if (candidate.pull === null || candidate.containsCommit) continue;
+      const { number, commit, base, pull } = candidate;
+      candidate.containsCommit = await verify(number, commit, pull.headSha);
+      if (candidate.containsCommit && base && base !== commit && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base)) {
+        candidate.descendsFromBase = await verify(number, base, commit);
       }
     }
 
@@ -243,10 +251,11 @@ export class GitHubTaskSource implements TaskSource {
     validators: Record<string, string>, signal: AbortSignal | undefined, bounded: boolean, remainingMs?: () => number) {
     const listUrl = new URL(`${root}/issues`, API);
     listUrl.search = new URLSearchParams({
-      state: "all", per_page: String(PAGE_SIZE), sort: "updated", direction: "asc",
+      state: "all", per_page: String(PAGE_SIZE), sort: bounded ? "created" : "updated", direction: "asc",
     }).toString();
     const previousSince = cursor?.since ?? null;
-    if (previousSince !== null) {
+    // A multi-poll scan must keep the same order and membership when an issue is edited.
+    if (!bounded && previousSince !== null) {
       const since = Math.max(0, Math.floor((previousSince - CURSOR_OVERLAP_MS) / 1000) * 1000);
       listUrl.searchParams.set("since", new Date(since).toISOString().replace(".000Z", "Z"));
     }

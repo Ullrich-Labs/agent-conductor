@@ -3,7 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { transaction } from "../db/connection.ts";
 import { bridgeReportDigest } from "./reports.ts";
-import type { RuntimeHandle, RuntimeStart } from "./runtime.ts";
+import { DEFAULT_SAFETY_INTERVAL_MS, type RuntimeHandle, type RuntimeStart } from "./runtime.ts";
+import { T3ThreadEvidence, type ThreadAbsence } from "./t3-thread-evidence.ts";
 import { cleanStaleReportRelays, openReportRelay } from "./t3-code-report.ts";
 import {
   REPORT_RELAY_RECOVERY_MS, T3CodeTransport, T3CodeTransportError,
@@ -15,7 +16,6 @@ const PHASE = {
   completed: "waiting", failed: "failed", interrupted: "absent", cancelled: "absent", rolled_back: "absent",
 } as const satisfies Record<string, T3CodeRun["phase"]>;
 const REQUEST_MS = 10_000;
-const MISSING_THREAD_MINIMUM_MS = 1_000;
 const RELAY_VERIFY_CONCURRENCY = 4;
 const RELAY_VERIFY_REQUEST_MS = 3_000;
 const FINAL_REFUSALS = ["not-accepted", "unsupported", "resume-unavailable"] as const;
@@ -34,7 +34,6 @@ interface Intent {
   native_run: string | null;
   terminal_run: string | null;
   terminal_phase: T3CodeRun["phase"] | null;
-  missing_since: number | null;
   nudge: number | null;
 }
 
@@ -115,6 +114,7 @@ function rpcRefusal(exit: { _tag?: string; cause?: unknown }, payload: { command
 /** One independently tracked T3 Code turn per logical run. */
 export class T3CodeBridge extends T3CodeTransport {
   readonly #options: BridgeOptions;
+  readonly #evidence: T3ThreadEvidence;
   readonly #reportRelays = new Map<string, () => void>();
   readonly #openingRelays = new Map<string, Promise<string>>();
   readonly #relayShutdown = new AbortController();
@@ -124,7 +124,7 @@ export class T3CodeBridge extends T3CodeTransport {
     super();
     if (!options.installationId) throw new Error("T3 Code bridge requires an installation ID.");
     this.#options = options;
-    transaction(options.store, () => {
+    this.#evidence = transaction(options.store, () => {
       options.store.exec(`CREATE TABLE IF NOT EXISTS t3_bridge_launch (
         launch_key TEXT PRIMARY KEY, reference TEXT UNIQUE NOT NULL, project TEXT NOT NULL,
         terminal_run TEXT, terminal_phase TEXT, thread_id TEXT, report_digest TEXT,
@@ -136,22 +136,18 @@ export class T3CodeBridge extends T3CodeTransport {
           options.store.exec(`ALTER TABLE t3_bridge_launch ADD COLUMN ${name} TEXT`);
         }
       }
-      if (!columns.some((column) => column.name === "missing_since")) {
-        options.store.exec(`ALTER TABLE t3_bridge_launch ADD COLUMN missing_since INTEGER;
-          UPDATE t3_bridge_launch SET terminal_run = NULL, terminal_phase = NULL
-          WHERE terminal_run = 'gone:' || reference`);
-      }
       if (!columns.some((column) => column.name === "nudge")) {
         options.store.exec("ALTER TABLE t3_bridge_launch ADD COLUMN nudge INTEGER");
       }
       options.store.exec("CREATE UNIQUE INDEX IF NOT EXISTS t3_bridge_report_digest ON t3_bridge_launch(report_digest)");
+      return new T3ThreadEvidence(options.store);
     });
     cleanStaleReportRelays(options.reportDirectory);
   }
 
   #intent(column: "launch_key" | "reference", value: string) {
     return this.#options.store.prepare(`SELECT launch_key, reference, project, terminal_run, terminal_phase,
-      parent_ref, native_run, report_digest, missing_since, nudge, coalesce(delivery, 'dispatching') AS delivery,
+      parent_ref, native_run, report_digest, nudge, coalesce(delivery, 'dispatching') AS delivery,
       coalesce(thread_id, 'bridge:' || reference) AS thread_id
       FROM t3_bridge_launch WHERE ${column} = ?`).get(value) as Intent | undefined;
   }
@@ -331,18 +327,11 @@ export class T3CodeBridge extends T3CodeTransport {
 
   async #projection(intent: Intent, forResume = false, signal?: AbortSignal): Promise<ThreadProjection | undefined> {
     const threadId = intent.thread_id;
-    let response: Response;
-    try {
-      response = await this.#http(`/api/orchestration/threads/${encodeURIComponent(threadId)}`, "GET", signal);
-    } catch (error) {
-      this.#clearMissing(intent);
-      throw error;
-    }
+    const response = await this.#http(`/api/orchestration/threads/${encodeURIComponent(threadId)}`, "GET", signal);
     if (response.status === 404) {
       void response.body?.cancel().catch(() => undefined);
       return;
     }
-    this.#clearMissing(intent);
     if (forResume && [400, 401, 403, 409, 422].includes(response.status)) throw new T3CodeTransportError("unsupported");
     if (!response.ok) return unknownOutcome();
     const { projection } = await response.json() as { projection?: ThreadProjection };
@@ -352,6 +341,7 @@ export class T3CodeBridge extends T3CodeTransport {
       if (forResume) throw new T3CodeTransportError("unsupported");
       return unknownOutcome();
     }
+    if (!unavailable(projection)) this.#evidence.healthyThread(threadId, Date.now());
     return projection;
   }
 
@@ -507,40 +497,32 @@ export class T3CodeBridge extends T3CodeTransport {
     return { reference: intent.reference, phase, revision: run.id };
   }
 
-  async #read(intent: Intent, signal?: AbortSignal): Promise<T3CodeRun> {
+  async #read(intent: Intent, signal?: AbortSignal, check?: number | "cancel"): Promise<T3CodeRun> {
     if (isRefusal(intent.delivery)) throw new T3CodeTransportError(intent.delivery, true);
     if (intent.delivery === "pending") return unknownOutcome();
     if (intent.terminal_run) return this.#cachedTerminal(intent);
     const projection = await this.#projection(intent, false, signal);
     signal?.throwIfAborted();
-    if (!projection) {
-      if (intent.delivery !== "accepted" && !intent.native_run &&
-        intent.thread_id === `bridge:${intent.reference}`) return unknownOutcome();
-      const now = Date.now();
-      return transaction(this.#options.store, () => {
-        const current = this.#byReference(intent.reference);
-        if (current.terminal_run) return this.#cachedTerminal(current);
-        if (current.missing_since !== null && now - current.missing_since >= MISSING_THREAD_MINIMUM_MS) {
-          return this.#terminal(current, `gone:${current.reference}`, "absent");
-        }
-        if (current.missing_since === null || now < current.missing_since) {
-          this.#options.store.prepare("UPDATE t3_bridge_launch SET missing_since = ? WHERE reference = ?")
-            .run(now, current.reference);
-        }
-        return undefined;
-      }) ?? unknownOutcome();
-    }
+    if (!projection) return this.#readAbsence(intent, "missing", check);
     if (unavailable(projection)) {
-      const run = this.#matchingRun(intent, projection);
-      if (isActive(PHASE[run.status])) return unknownOutcome();
-      return this.#observe(intent, run);
+      const run = projection.runs.find((item) => item.userMessageId === `bridge:message:${intent.reference}`);
+      if (run && Object.hasOwn(PHASE, run.status) && !isActive(PHASE[run.status]) && run.completedAt) {
+        return this.#observe(intent, this.#matchingRun(intent, projection));
+      }
+      return this.#readAbsence(intent, "archived", check);
     }
     return this.#observe(intent, this.#matchingRun(intent, projection));
   }
 
-  #clearMissing(intent: Intent): void {
-    this.#options.store.prepare("UPDATE t3_bridge_launch SET missing_since = NULL WHERE reference = ? AND missing_since IS NOT NULL")
-      .run(intent.reference);
+  #readAbsence(intent: Intent, kind: ThreadAbsence, check?: number | "cancel"): T3CodeRun {
+    if (kind === "archived" && check === "cancel") throw new T3CodeTransportError("resume-unavailable");
+    if (typeof check !== "number" || (intent.delivery !== "accepted" && !intent.native_run)) return unknownOutcome();
+    return transaction(this.#options.store, () => {
+      const current = this.#byReference(intent.reference);
+      if (current.terminal_run) return this.#cachedTerminal(current);
+      if (!this.#evidence.absent(current.thread_id, kind, check, Date.now())) return undefined;
+      return this.#terminal(current, `gone:${current.reference}`, "absent");
+    }) ?? unknownOutcome();
   }
 
   async findRun(launchKey: string, signal?: AbortSignal): Promise<T3CodeRun | undefined> {
@@ -556,18 +538,18 @@ export class T3CodeBridge extends T3CodeTransport {
 
   #currentTurn(intent: Intent): Intent {
     const latest = this.#options.store.prepare(`SELECT reference FROM t3_bridge_launch
-      WHERE parent_ref = ? AND nudge = 1 AND delivery IN ('dispatching', 'accepted') ORDER BY rowid DESC LIMIT 1`)
+      WHERE parent_ref = ? AND nudge = 1 AND delivery = 'accepted' ORDER BY rowid DESC LIMIT 1`)
       .get(intent.reference);
     return latest ? this.#byReference(String(latest.reference)) : intent;
   }
 
-  async #readLogicalRun(intent: Intent, signal?: AbortSignal): Promise<T3CodeRun> {
-    const turn = await this.#read(this.#currentTurn(intent), signal);
+  async #readLogicalRun(intent: Intent, signal?: AbortSignal, safetyIntervalMs?: number): Promise<T3CodeRun> {
+    const turn = await this.#read(this.#currentTurn(intent), signal, safetyIntervalMs);
     return { ...turn, reference: intent.reference };
   }
 
-  async readRun(reference: string, signal?: AbortSignal): Promise<T3CodeRun> {
-    return this.#readLogicalRun(this.#byReference(reference), signal);
+  async readRun(reference: string, signal?: AbortSignal, safetyIntervalMs = DEFAULT_SAFETY_INTERVAL_MS): Promise<T3CodeRun> {
+    return this.#readLogicalRun(this.#byReference(reference), signal, safetyIntervalMs);
   }
 
   async #confirmStop(intent: Intent, run: T3CodeRun): Promise<T3CodeStop> {
@@ -584,10 +566,14 @@ export class T3CodeBridge extends T3CodeTransport {
     return this.#options.workerHasStopped === undefined ? "unchecked" : "configured";
   }
 
-  async stopRun(reference: string): Promise<T3CodeStop> {
-    const intent = this.#currentTurn(this.#byReference(reference));
+  async stopRun(reference: string, signal?: AbortSignal): Promise<T3CodeStop> {
+    const parent = this.#byReference(reference);
+    const unsettled = this.#options.store.prepare(`SELECT reference FROM t3_bridge_launch
+      WHERE parent_ref = ? AND nudge = 1 AND delivery = 'dispatching' ORDER BY rowid DESC LIMIT 1`).get(reference);
+    if (unsettled) await this.#confirmReminder(this.#byReference(String(unsettled.reference)), signal);
+    const intent = this.#currentTurn(parent);
     const confirm = async (run: T3CodeRun) => this.#confirmStop(intent, { ...run, reference });
-    const run = await this.#read(intent);
+    const run = await this.#read(intent, signal, "cancel");
     if (!isActive(run.phase)) return confirm(run);
 
     await this.#rpc("orchestration.dispatchCommand", {
@@ -596,10 +582,10 @@ export class T3CodeBridge extends T3CodeTransport {
     });
     const deadline = Date.now() + REQUEST_MS;
     while (Date.now() < deadline) {
-      const current = await this.#read(intent);
+      const current = await this.#read(intent, signal, "cancel");
       if (!isActive(current.phase)) return confirm(current);
       if (current.revision !== run.revision) return unknownOutcome();
-      await delay(100);
+      await delay(100, undefined, { signal });
     }
     return unknownOutcome();
   }
@@ -622,20 +608,27 @@ export class T3CodeBridge extends T3CodeTransport {
     const intent = this.#intent("launch_key", this.#nudgeKey(reference, dedupeKey));
     if (!intent || intent.delivery === "pending" || isRefusal(intent.delivery)) return false;
     if (intent.delivery === "accepted") return true;
-    const turn = await this.#read(intent, signal);
-    if (turn.revision === `gone:${intent.reference}`) return unknownOutcome();
-    this.#moveDelivery(intent.reference, "dispatching", "accepted");
+    await this.#confirmReminder(intent, signal);
     return true;
   }
 
-  async checkHealth(): Promise<boolean> {
+  async #confirmReminder(intent: Intent, signal?: AbortSignal): Promise<void> {
+    const turn = await this.#read(intent, signal);
+    if (turn.revision === `gone:${intent.reference}`) return unknownOutcome();
+    this.#moveDelivery(intent.reference, "dispatching", "accepted");
+  }
+
+  async checkHealth(signal?: AbortSignal): Promise<boolean> {
+    let available = false;
     try {
-      const response = await this.#http("/api/orchestration/shell");
+      const response = await this.#http("/api/orchestration/shell", "GET", signal);
       void response.body?.cancel().catch(() => undefined);
-      return response.ok;
+      available = response.ok;
     } catch {
-      return false;
+      // A failed shell probe also clears any outstanding host proof.
     }
+    signal?.throwIfAborted();
+    return this.#evidence.hostHealth(available, Date.now());
   }
 
   close(): void {

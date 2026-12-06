@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import {
   RuntimeError, type AgentRuntime, type ReportReader, type RuntimeCancellation, type RuntimeHandle, type RuntimeObservation,
-  type RuntimeRun, type RuntimeStart, type RuntimeStatus,
+  type RuntimeRun, type RuntimeStart, type RuntimeStatus, type RuntimeStatusCheck,
 } from "./runtime.ts";
 
 const STATUSES = {
@@ -60,7 +60,7 @@ export abstract class T3CodeTransport {
   abstract restoreReportRelays(recover: ReportRelayRecovery, signal?: AbortSignal): Promise<readonly string[]>;
   abstract sendToRun(reference: string, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]): Promise<void>;
   abstract wasSentToRun(reference: string, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
-  abstract readRun(reference: string, signal?: AbortSignal): Promise<T3CodeRun>;
+  abstract readRun(reference: string, signal?: AbortSignal, safetyIntervalMs?: number): Promise<T3CodeRun>;
   abstract findRun(launchKey: string, signal?: AbortSignal): Promise<T3CodeRun | undefined>;
   abstract stopRun(reference: string, signal?: AbortSignal): Promise<T3CodeStop>;
   abstract checkHealth(signal?: AbortSignal): Promise<boolean>;
@@ -159,9 +159,10 @@ export class T3CodeRuntime implements AgentRuntime {
     });
   }
 
-  status(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeObservation> {
+  status(handle: RuntimeHandle, signal?: AbortSignal, check?: RuntimeStatusCheck): Promise<RuntimeObservation> {
     return call(async () => {
-      const run = await this.#transport.readRun(handle.reference, signal);
+      const run = check === "recovery" ? await this.#transport.findRun(handle.launchKey, signal)
+        : await this.#transport.readRun(handle.reference, signal, check?.safetyIntervalMs);
       if (run?.reference !== handle.reference) throw new RuntimeError("unclear");
       return observation(run);
     });

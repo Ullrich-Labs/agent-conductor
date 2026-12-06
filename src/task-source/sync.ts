@@ -18,7 +18,7 @@ export type TaskFact =
   | { kind: "TaskIssueAccessChanged"; cardId: number; status: "needs_owner"; reason: AccessFailure;
       observations: number; firstSeenAt: number }
   | { kind: "TaskIssueAccessChanged"; cardId: number; status: "restored" | "removed" }
-  | ({ kind: "PullRequestObserved"; cardId: number; containsSha?: string } & TaskPullRequest)
+  | ({ kind: "PullRequestObserved"; cardId: number; containsSha?: string; fixBaseSha?: string } & TaskPullRequest)
   | { kind: "PullRequestObserved"; cardId: number; number: number; state: "missing"; headSha: null };
 
 export interface RecordedTaskFact {
@@ -61,7 +61,8 @@ export async function syncProjectTasks(
     const result = JSON.parse(run?.result ?? "null") as { pr_number?: number; head_sha?: string } | null;
     const number = card.stage === "fix" ? card.pr_number : result?.pr_number;
     return typeof number === "number" && Number.isSafeInteger(number) && number > 0 && typeof result?.head_sha === "string"
-      ? [{ cardId: card.id, runId: card.publication_run_id, stage: card.stage, number, commit: result.head_sha }] : [];
+      ? [{ cardId: card.id, runId: card.publication_run_id, stage: card.stage, number, commit: result.head_sha,
+          base: card.stage === "fix" ? run?.base_sha ?? undefined : undefined }] : [];
   });
   const storedCursor = project.task_cursor === null ? null : JSON.parse(project.task_cursor) as TaskCursor;
   const cursor = full ? { since: null, validators: {}, compareRetryAt: storedCursor?.compareRetryAt } : storedCursor;
@@ -73,7 +74,7 @@ export async function syncProjectTasks(
         (observation?.removed === undefined && observation?.state !== "closed") ? [number] : [];
     }),
     pullRequests: cards.flatMap((card) => card.pr_number === null || card.stage === "done" ? [] : [card.pr_number]),
-    reportedPullRequests: pending.map(({ number, commit }) => ({ number, commit })),
+    reportedPullRequests: pending.map(({ number, commit, base }) => ({ number, commit, ...(base && { base }) })),
     headCommits: cards.flatMap((card) => awaitsPullRequest(card) ? [card.head_sha!] : []),
   });
 
@@ -86,12 +87,12 @@ export async function syncProjectTasks(
     }
   };
   if (Object.entries(batch.cursor.compareRetryAt ?? {}).some(([key, retryAt]) => retryAt > (storedCursor?.compareRetryAt?.[key] ?? 0))) {
-    transaction(db, () => {
+    expectedRevision = transaction(db, () => {
       verifyRevision();
       updateProjectTaskCursor(db, projectId, { since: null, validators: {}, ...storedCursor,
         compareRetryAt: { ...storedCursor?.compareRetryAt, ...batch.cursor.compareRetryAt } });
+      return getProject(db, projectId)!.task_sync_revision;
     });
-    expectedRevision++;
   }
 
   return transaction(db, () => {
@@ -129,6 +130,10 @@ export async function syncProjectTasks(
     for (const pull of batch.pullRequests) {
       const card = findCardByPullRequest(db, projectId, pull.number);
       if (card === undefined || card.stage === "done") continue;
+      // Apply the enriched observation first, including when the pull request is already merged.
+      const waiting = pending.find((target) => target.cardId === card.id && target.runId === card.publication_run_id);
+      if (waiting && batch.reportedPullRequests?.some(({ number, commit, pull: observed }) =>
+        number === pull.number && commit === waiting.commit && observed?.headSha === pull.headSha && observed.state === pull.state)) continue;
       observePull(card, pull);
     }
     for (const number of batch.missingPullRequests ?? []) {
@@ -148,8 +153,10 @@ export async function syncProjectTasks(
       if (pull.number !== target.number) continue;
       const observation = JSON.stringify([pull.number, pull.state, pull.headSha]);
       if (card.task_pull_request !== observation || observed.containsCommit || pull.headSha === target.commit) {
+        if (applyFact === undefined) updateCardTaskPullRequest(db, card.id, observation);
         report({ kind: "PullRequestObserved", cardId: card.id, ...pull,
-          ...(observed.containsCommit ? { containsSha: target.commit } : {}) });
+          ...(observed.containsCommit ? { containsSha: target.commit } : {}),
+          ...(observed.descendsFromBase && observed.base === target.base && target.base && { fixBaseSha: target.base }) });
       }
     }
     // A replacement pull request attaches to the card whose head it contains; the engine stores its number.
