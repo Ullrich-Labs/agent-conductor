@@ -350,14 +350,21 @@ export class T3CodeBridge extends T3CodeTransport {
 
   async restoreReportRelays(recover: ReportRelayRecovery): Promise<void> {
     const rows = this.#options.store.prepare(`SELECT launch_key FROM t3_bridge_launch
-      WHERE terminal_run IS NULL AND report_digest IS NOT NULL AND delivery IN ('pending', 'dispatching', 'accepted')`).all();
+      WHERE terminal_run IS NULL AND report_digest IS NOT NULL AND delivery IN ('dispatching', 'accepted')`).all();
     for (const { launch_key } of rows) {
       const intent = this.#intent("launch_key", String(launch_key));
       if (!intent || intent.reference !== this.#reference(intent.launch_key)) continue;
       const reporting = recover(intent.launch_key);
-      if (reporting && bridgeReportDigest(reporting.token) === intent.report_digest) {
-        await this.#reportInstruction(intent, reporting);
+      if (!reporting || bridgeReportDigest(reporting.token) !== intent.report_digest) continue;
+      let turn: T3CodeRun;
+      try {
+        turn = await this.#read(intent);
+      } catch {
+        this.#closeReportRelay(intent.reference);
+        console.error("T3 Code report relay recovery could not verify an active turn. The relay remains closed.");
+        continue;
       }
+      if (isActive(turn.phase)) await this.#reportInstruction(intent, reporting);
     }
   }
 

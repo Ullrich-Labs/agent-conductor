@@ -72,8 +72,10 @@ credential is scoped to one run and one stored report. It becomes unusable once 
 the run. Each newly reserved launch records a one-way credential digest to reject reuse across
 launches. A fix opens its own relay for its own credential. The owning bridge retires the relay
 when a terminal runtime observation is recorded, including when a different bridge recorded it.
-The app re-derives credentials for open runs at startup and the bridge reopens each still-needed
-relay at its original socket path. Recovery requires the same report directory and signing key.
+The app re-derives credentials for open runs at startup. The bridge checks the native turn and
+reopens its original socket after observing an active phase. It records terminal observations
+and logs a fixed error when it cannot verify the turn. Recovery requires the same report directory
+and signing key.
 Earlier bridge versions issued temporary socket paths. Running the reporter as a separate OS user
 is a later hardening option.
 
@@ -104,6 +106,12 @@ The bridge stub covers these paths locally. Repeat them on an isolated T3 Code i
 5. Submit reports from two fix turns through their own sockets. Verify distinct scoped credentials
    and check the prompt, process arguments, and logs for bearer leakage. Restart the bridge during
    an open fix and submit through the original socket. Verify the ended turn's relay is retired.
+6. Acknowledge a fix dispatch and keep its native record invisible through the start deadline.
+   Verify the owner sees the start-unclear entry. Reveal the record and confirm recovery of the
+   same turn with one dispatched message.
+7. Delete the target thread before the fix send. Verify the refusal reaches the owner.
+   Select **Retry** and confirm that the new worker receives the findings and starts from the
+   current pull request head in a fresh worktree.
 
 ### Second disposable run
 
@@ -201,5 +209,6 @@ when the server runs without a transport. The Settings health check keeps its ow
 bridge health URL.
 
 A factory wrapping the bridge forwards `restoreReportRelays(recover)` and
-`recoverPendingStart(request, signal)` along with the other transport methods. The relay recovery
-hook uses the local app's scoped credential resolver and requires no T3 Code request.
+`recoverPendingStart(request, signal)` along with the other transport methods. The app validates
+both hooks for each registered server before starting the engine. Relay recovery uses the
+local app's scoped credential resolver and an authenticated T3 Code lookup.

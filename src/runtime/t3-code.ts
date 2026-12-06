@@ -29,6 +29,15 @@ export type T3CodeFailure = "not-accepted" | "outcome-unknown" | "unsupported" |
 
 export type ReportRelayRecovery = (launchKey: string) => RuntimeStart["reporting"];
 
+const RECOVERY_HOOKS = ["restoreReportRelays", "recoverPendingStart"] as const;
+
+export class T3CodeConfigurationError extends Error {
+  constructor(hook: typeof RECOVERY_HOOKS[number]) {
+    super(`T3 Code transport is missing required hook ${hook}.`);
+    this.name = "T3CodeConfigurationError";
+  }
+}
+
 export class T3CodeTransportError extends Error {
   readonly kind: T3CodeFailure;
   readonly retainedStartRefusal: boolean;
@@ -44,8 +53,8 @@ export class T3CodeTransportError extends Error {
 /** Boundary for a T3 Code HTTP/CLI bridge. The bridge owns durable launch and message deduplication. */
 export abstract class T3CodeTransport {
   abstract ensureRun(request: RuntimeStart, signal?: AbortSignal): Promise<string>;
-  recoverPendingStart?(request: RuntimeStart, signal?: AbortSignal): Promise<string | undefined>;
-  restoreReportRelays?(recover: ReportRelayRecovery): Promise<void>;
+  abstract recoverPendingStart(request: RuntimeStart, signal?: AbortSignal): Promise<string | undefined>;
+  abstract restoreReportRelays(recover: ReportRelayRecovery): Promise<void>;
   abstract sendToRun(reference: string, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void>;
   abstract wasSentToRun(reference: string, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
   abstract readRun(reference: string, signal?: AbortSignal): Promise<T3CodeRun>;
@@ -113,6 +122,9 @@ export class T3CodeRuntime implements AgentRuntime {
   readonly #readReport: ReportReader;
 
   constructor(transport: T3CodeTransport, readReport: ReportReader) {
+    for (const hook of RECOVERY_HOOKS) {
+      if (typeof transport[hook] !== "function") throw new T3CodeConfigurationError(hook);
+    }
     this.#transport = transport;
     this.#readReport = readReport;
   }
@@ -127,7 +139,7 @@ export class T3CodeRuntime implements AgentRuntime {
 
   recoverPendingStart(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle | undefined> {
     return call(async () => {
-      const reference = await this.#transport.recoverPendingStart?.(request, signal);
+      const reference = await this.#transport.recoverPendingStart(request, signal);
       return reference === undefined ? undefined : { reference, launchKey: request.launchKey };
     });
   }

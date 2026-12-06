@@ -3,7 +3,9 @@ import {
   type RuntimeObservation, type RuntimeRun, type RuntimeStart, type RuntimeStatus,
 } from "./runtime.ts";
 import { bridgeReportDigest } from "./reports.ts";
-import { T3CodeTransport, T3CodeTransportError, type T3CodeFailure, type T3CodeRun, type T3CodeStop } from "./t3-code.ts";
+import {
+  T3CodeTransport, T3CodeTransportError, type ReportRelayRecovery, type T3CodeFailure, type T3CodeRun, type T3CodeStop,
+} from "./t3-code.ts";
 
 interface FakeRun {
   readonly handle: RuntimeHandle;
@@ -187,6 +189,16 @@ export class FakeT3CodeTransport extends T3CodeTransport {
       this.#handles.set(handle.reference, handle);
       return handle.reference;
     });
+  }
+
+  async recoverPendingStart(): Promise<undefined> {
+    // The in-memory fake records only starts that reached dispatch.
+    return undefined;
+  }
+
+  restoreReportRelays(recover: ReportRelayRecovery): Promise<void>;
+  async restoreReportRelays(): Promise<void> {
+    // The in-memory fake has no report sockets.
   }
 
   #handle(reference: string): RuntimeHandle {

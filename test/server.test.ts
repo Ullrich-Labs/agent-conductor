@@ -749,6 +749,25 @@ test("configured startup re-derives report capabilities only for the transport's
   assert.deepEqual(transports, [host, otherHost]);
 });
 
+for (const hook of ["restoreReportRelays", "recoverPendingStart"] as const) {
+  test(`configured startup fails when the T3 Code transport is missing ${hook}`, async (t) => {
+    const db = openDatabase(":memory:");
+    const host = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+    const material = randomBytes(32).toString("base64");
+    const transport = new FakeT3CodeTransport();
+    Object.defineProperty(transport, hook, { value: undefined });
+    const app = createConfiguredApp(db, {
+      origins: [ORIGIN], now: () => FIXED_CLOCK,
+      createTransport: (target) => {
+        assert.equal(target.id, host);
+        return transport;
+      },
+    }, { APP_REPORT_SIGNING_KEY: material });
+    t.after(async () => { await app.close(); db.close(); });
+    await assert.rejects(app.start(), { message: `T3 Code transport is missing required hook ${hook}.` });
+  });
+}
+
 function engineServer(t: TestContext, options: { now?: () => number; startupWaitMs?: number } = {}) {
   const db = openDatabase(":memory:");
   const admin = session(db, "engine-admin", "admin", FIXED_CLOCK);

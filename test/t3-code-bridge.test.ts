@@ -304,6 +304,44 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   assert.deepEqual(await next.start(fix), recovered.handle);
   assert.equal(launches, 1);
   assert.equal(sends, 3);
+
+  for (const outcome of ["completed", "unknown"]) {
+    await t.test(`restart keeps the relay closed when the fix is ${outcome}`, async (t) => {
+      const previous = new T3CodeBridge({ ...options, store });
+      const restored = new T3CodeBridge({ ...options, store: otherStore });
+      t.after(() => { previous.close(); restored.close(); });
+      const id = 2 + paths.length;
+      const reporting = { url: reportUrl, token: `bridge.${id}.${randomBytes(32).toString("base64url")}` };
+      const request = { ...testFix(`restart-${outcome}`), reporting };
+      projectionStatus = 200;
+      visibleRuns = runs.length + 1;
+      const handle = await new T3CodeRuntime(previous, () => undefined).start(request);
+      const path = paths.at(-1)!;
+      assert.ok(existsSync(path));
+      previous.close();
+      const run = runs.at(-1)!;
+      if (outcome === "completed") Object.assign(run, { status: "completed", completedAt: "while-offline" });
+      else projectionStatus = 503;
+
+      const log = t.mock.method(console, "error", () => {});
+      // The app still has the run open and can still derive its scoped credential.
+      await restored.restoreReportRelays((key) => key === request.launchKey ? reporting : undefined);
+      const beforeSubmit = received.length;
+      await assert.rejects(submit(path), { code: "ENOENT" });
+      assert.equal(received.length, beforeSubmit);
+      const saved = otherStore.prepare("SELECT terminal_run, terminal_phase FROM t3_bridge_launch WHERE reference = ?")
+        .get(handle.reference)!;
+      if (outcome === "completed") {
+        assert.equal(saved.terminal_run, run.id);
+        assert.equal(saved.terminal_phase, "waiting");
+        assert.equal(log.mock.callCount(), 0);
+      } else {
+        assert.equal(saved.terminal_run, null);
+        assert.deepEqual(log.mock.calls.map((call) => call.arguments),
+          [["T3 Code report relay recovery could not verify an active turn. The relay remains closed."]]);
+      }
+    });
+  }
 });
 
 test("bridge recovery, report isolation, and cancellation across connections", async (t) => {

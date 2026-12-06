@@ -3,8 +3,10 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadMasterKeys } from "./auth/index.ts";
-import { getHost, getRunByLaunchKey, isOpenRunState, listOpenRuns, openDatabase, type Db, type HostRow } from "./db/index.ts";
-import { createAgentReports, REPORT_PATH, T3CodeRuntime, type ReportRelayRecovery, type T3CodeTransport } from "./runtime/index.ts";
+import { getHost, getRunByLaunchKey, isOpenRunState, listHosts, listOpenRuns, openDatabase, type Db, type HostRow } from "./db/index.ts";
+import {
+  createAgentReports, REPORT_PATH, T3CodeConfigurationError, T3CodeRuntime, type ReportRelayRecovery, type T3CodeTransport,
+} from "./runtime/index.ts";
 import { isReportRole } from "./runtime/report-schema.ts";
 import { createApp, type AppOptions } from "./server/app.ts";
 import { loadAssets } from "./server/assets.ts";
@@ -56,6 +58,7 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   return {
     ...app,
     async start() {
+      bridge.validateTransports();
       await app.start();
       if (reporting) await bridge.restoreReportRelays(reporting);
     },
@@ -72,23 +75,29 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
 
 function runtimeProvider(db: Db, createTransport: TransportFactory, reports: ReturnType<typeof createAgentReports>) {
   const hosts = new Map<number, { runtime: T3CodeRuntime; transport: T3CodeTransport }>();
-  function forHost(hostId: number) {
+  const transports = new Set<T3CodeTransport>();
+  function adapterForHost(hostId: number) {
     const existing = hosts.get(hostId);
-    if (existing !== undefined) return existing.runtime;
+    if (existing !== undefined) return existing;
     const host = getHost(db, hostId);
     if (host === undefined) throw new Error("Runtime host unavailable.");
     const transport = createTransport(host);
+    transports.add(transport);
     const runtime = new T3CodeRuntime(transport, reports.result);
-    hosts.set(hostId, { runtime, transport });
-    return runtime;
+    const adapter = { runtime, transport };
+    hosts.set(hostId, adapter);
+    return adapter;
   }
   return {
-    forHost,
+    forHost: (hostId: number) => adapterForHost(hostId).runtime,
+    validateTransports() {
+      for (const host of listHosts(db)) adapterForHost(host.id);
+    },
     async restoreReportRelays(reporting: { url: string; credential(runId: number): string }) {
       const open = new Map(listOpenRuns(db).map((run) => [run.launch_key, run]));
       const hostIds = new Set([...open.values()].flatMap((run) => run.host_id === null ? [] : [run.host_id]));
       for (const hostId of hostIds) {
-        forHost(hostId);
+        const { transport } = adapterForHost(hostId);
         const recover: ReportRelayRecovery = (key) => {
           const run = open.get(key);
           if (!run || run.host_id !== hostId || !isReportRole(run.kind)) return;
@@ -97,13 +106,14 @@ function runtimeProvider(db: Db, createTransport: TransportFactory, reports: Ret
           const bearer = reporting.credential(run.id);
           return { url: reporting.url, token: bearer };
         };
-        await hosts.get(hostId)?.transport.restoreReportRelays?.(recover);
+        await transport.restoreReportRelays(recover);
       }
     },
     async close() {
-      const transports = new Set([...hosts.values()].map((host) => host.transport));
+      const closing = [...transports];
+      transports.clear();
       hosts.clear();
-      const closed = await Promise.allSettled([...transports].map(async (transport) => transport.close?.()));
+      const closed = await Promise.allSettled(closing.map(async (transport) => transport.close?.()));
       if (closed.some((result) => result.status === "rejected")) throw new Error("A transport could not close.");
     },
   };
@@ -144,9 +154,9 @@ export function serve(db: Db, app: ReturnType<typeof createConfiguredApp>, host:
     if (stopping) return;
     void app.start().then(() => {
       if (!stopping) console.log(`The app is listening on port ${port}.`);
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (stopping) return;
-      console.error("The engine loop could not start.");
+      console.error(error instanceof T3CodeConfigurationError ? error.message : "The engine loop could not start.");
       process.exitCode = 1;
       stop();
     });
