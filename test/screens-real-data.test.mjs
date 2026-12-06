@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SCENARIOS } from "./fixtures/now/scenarios.ts";
-import { mountBrowser } from "./support/mount-browser.mjs";
+import { mountBrowser, withoutHtmlComments } from "./support/mount-browser.mjs";
 import { dispatch, ORIGIN, session } from "./support/server-http.ts";
 import { databaseNowWorld, seedNow } from "./support/server-worlds.ts";
 
@@ -40,7 +40,7 @@ function build(t) {
 
 async function signInBrowser(ctx, html, request, options) {
   const page = mountBrowser(ctx, { ...options, html });
-  const moduleTag = /<script type="module" src="([^"]+)"/.exec(html);
+  const moduleTag = /<script type="module" src="([^"]+)"/.exec(withoutHtmlComments(html));
   assert.ok(moduleTag, "the sign-in page declares a module script");
   const script = await request(moduleTag[1]);
   assert.equal(script.statusCode, 200, moduleTag[1]);
@@ -314,6 +314,34 @@ test("production screens render SQLite snapshots and live changes from the compi
     await assert.rejects(signInBrowser(ctx, mutated, request, browserOptions(request)), {
       name: "TypeError",
       message: /Cannot set properties of null \(setting 'disabled'\)/,
+    });
+  });
+
+  await t.test("sign-in fails when the served submit button is commented out", async (ctx) => {
+    const { app } = openApp(ctx, "login-commented-button");
+    const request = (path) => dispatch(app.handler, path);
+    const html = await request("/sign-in");
+    assert.equal(html.statusCode, 200);
+    const markup = html.chunks.join("");
+    const mutated = markup.replace(/<button\b[^>]*\bid="sign-in-submit"[^>]*>.*?<\/button>/s, "<!--\n$&\n-->");
+    assert.notEqual(mutated, markup);
+    await assert.rejects(signInBrowser(ctx, mutated, request, browserOptions(request)), {
+      name: "TypeError",
+      message: /Cannot set properties of null \(setting 'disabled'\)/,
+    });
+  });
+
+  await t.test("sign-in fails when the served module script is commented out", async (ctx) => {
+    const { app } = openApp(ctx, "login-commented-script");
+    const request = (path) => dispatch(app.handler, path);
+    const html = await request("/sign-in");
+    assert.equal(html.statusCode, 200);
+    const markup = html.chunks.join("");
+    const mutated = markup.replace(/<script type="module"[^>]*><\/script>/, "<!--\n$&\n-->");
+    assert.notEqual(mutated, markup);
+    await assert.rejects(signInBrowser(ctx, mutated, request, browserOptions(request)), {
+      name: "AssertionError",
+      message: "the sign-in page declares a module script",
     });
   });
 

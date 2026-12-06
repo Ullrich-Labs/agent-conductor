@@ -42,9 +42,13 @@ class Form extends Element {
   querySelectorAll() { return [...this.inputs, ...this.selects]; }
 }
 
+export function withoutHtmlComments(html) {
+  return html.replace(/<!--.*?(?:--!?>|$)/gs, " ");
+}
+
 function elementsById(html) {
   const elements = new Map();
-  for (const [, tag, attributes] of html.matchAll(/<([a-z][\w-]*)\b([^>]*)>/gi)) {
+  for (const [, tag, attributes] of withoutHtmlComments(html).matchAll(/<([a-z][\w-]*)\b([^>]*)>/gi)) {
     const attrs = new Map();
     for (const [, name, doubleQuoted, singleQuoted, unquoted] of attributes.matchAll(
       /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g,
