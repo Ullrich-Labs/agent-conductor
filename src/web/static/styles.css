@@ -117,7 +117,7 @@ a { color: var(--accent); }
 .card .tk { color: var(--dim); font-size: 11.5px; margin-right: 6px; }
 .card .ti { font-weight: 600; }
 .card .m, .card .s { display: block; font-size: 11.5px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.card .m .dot, .card .s .dot { vertical-align: middle; margin: -2px 5px 0 0; }
+.card .m .dot, .card .s .dot { display: inline-block; vertical-align: middle; margin: -2px 5px 0 0; }
 .card .m { color: var(--dim); }
 .card.warn .s { color: var(--warn); }
 .card.bad .s { color: var(--bad); font-weight: 600; }
