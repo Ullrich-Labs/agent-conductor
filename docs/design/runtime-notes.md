@@ -48,40 +48,62 @@ for one test run.
 | Private report delivery | FAIL, incomplete live evidence. The writer ran after the relay returned 204. The saved prompt, command arguments, both transcripts, state files, and logs had zero matches for the run's bearer format. A model-options assertion exited before saving the live `ps` result. The regression test separately verified the exact synthetic bearer was absent from the reporter's live arguments during an authenticated submission. |
 | Confirmed cancellation | PASS. T3 Code recorded the exact run and its provider turn as interrupted and cleared the active run. The writer PID was gone and the file stopped changing. |
 
-The bridge reserves the launch key before dispatch and uses the stable installation ID to derive
+The bridge reserves the launch key before validating the parent and uses the stable installation ID to derive
 its logical reference and message ID. A fresh launch derives a thread ID from that reference.
 A fix stores the existing worker's thread ID with a new launch key and message ID. The parent
 handle must match this installation's stored launch and the request's project, and the projected
 thread must still be available in that project. Archived and deleted threads are refused.
 A completed worker turn remains a valid target while its thread is available.
 
-Lookup matches the message ID to a native run in that thread. The bridge recovers a lost reply
-through this lookup without dispatching again. Terminal evidence and cancellation use the native
-run ID for the matching turn. Existing bridge rows continue to derive their thread ID from the
-original reference. A reservation with no matching run stays unclear and requires manual
-reconciliation, including when the bridge stops before dispatch.
+Lookup matches the message ID to a native run in that thread. Pending validation, a lost reply,
+and an acknowledged dispatch with a missing run record all return an unclear outcome. The engine
+opens its start-unclear entry at the existing deadline and can continue looking up the original key.
+The outbox can replay a reservation before the bridge crosses its durable WebSocket send boundary.
+The replay uses the original command and message IDs. After that boundary, recovery uses lookup
+through the original message ID. The bridge retains definite pre-send and API refusals on the
+original key. A known thread that disappears or is archived produces a gone observation for its
+active run. A visible queued run has an explicit queued observation. The loop uses its existing
+running deadline and opens the overdue entry if the turn stays queued.
 
 The reporter subprocess gets `APP_REPORT_URL` and `APP_REPORT_TOKEN` in its environment. The
 agent submits JSON through an owner-only local socket and receives an HTTP status. A hostile
 agent running as the same OS user could read the reporter's environment during submission. The
 credential is scoped to one run and one stored report. It becomes unusable once the app closes
 the run. Each newly reserved launch records a one-way credential digest to reject reuse across
-launches. A fix opens its own relay for its own credential. Each relay submission also checks
-SQLite for a terminal runtime run, including when a
-different bridge instance recorded it. Running the reporter as a separate OS user is a later
-hardening option. Startup removes app-owned relay directories whose recorded PID no longer exists.
+launches. A fix opens its own relay for its own credential. The owning bridge retires the relay
+when a terminal runtime observation is recorded, including when a different bridge recorded it.
+The app re-derives credentials for open runs at startup and the bridge reopens each still-needed
+relay at its original socket path. Recovery requires the same report directory and signing key.
+Earlier bridge versions issued temporary socket paths. Running the reporter as a separate OS user
+is a later hardening option.
 
 The bridge checks that the exact T3 run has a terminal state and completion timestamp. The T3 projection
 has no worker PID or heartbeat. The bridge reports `workerProcess: "stopped"` only when a trusted
-run-specific probe confirms the worker stopped. A probe that still sees the worker leaves the stop unclear.
-A missing probe or unavailable run-specific evidence produces `workerProcess: "unchecked"`, which keeps the
+run-specific probe confirms the worker stopped and identifies that exact thread and run. A probe that
+still sees the worker leaves the stop unclear. Thread-level or unavailable evidence produces
+`workerProcess: "unchecked"`, which keeps the
 slot held. Processes started in the background by the agent are unchecked. The original live trial verified
 its writer separately.
 
-Fix-turn dispatch, lost-reply recovery, relay isolation and targeted cancellation are covered by
-the bridge stub. A disposable live trial should confirm those behaviors on an existing worktree.
-The bridge's reminder-message operation and report relay recovery across a bridge restart remain
-integration work.
+### Disposable fix-round trial checklist
+
+The bridge stub covers these paths locally. Repeat them on an isolated T3 Code instance after owner approval.
+
+1. Queue a fix behind an active turn. Confirm the queued native run appears under the bridge's
+   message ID before it starts and that a stalled queue reaches the overdue entry.
+2. Drop an accepted dispatch reply. Recover the same queued or running native run by launch key
+   and verify T3 Code received one message. Interrupt a bridge before dispatch in a separate
+   attempt and verify recovery sends the original command ID once.
+3. Cancel the queued fix while the other turn runs. Verify only the targeted run changes state
+   and the other turn keeps writing its heartbeat. Once a fix is executing, interrupt it and
+   verify the probe identifies the exact provider turn and its stopped worker. Check that
+   thread-level evidence keeps the slot held.
+4. Try the configured model or provider change while the thread is busy. Verify T3 Code's reply
+   and the bridge's classification. Also verify a fix sent after the worker finishes starts in
+   the same worktree with the existing branch and files.
+5. Submit reports from two fix turns through their own sockets. Verify distinct scoped credentials
+   and check the prompt, process arguments, and logs for bearer leakage. Restart the bridge during
+   an open fix and submit through the original socket. Verify the ended turn's relay is retired.
 
 ### Second disposable run
 
@@ -118,7 +140,7 @@ in-memory transport exercises the adapter. A live transport needs to provide the
   outcome. The app's outbox can then check before retrying an ambiguous action.
 - Read the current phase and a durable occurrence revision. Repeated current-state reads and
   corresponding push events reuse the revision. A later visit to the same phase uses a new
-  revision. Retain a stable tombstone when a run is gone. The app maps runtime `running` to
+  revision. Retain a stable tombstone when a run is gone. The app maps runtime `queued` and `running` to
   engine `RunObserved` status `active`.
 - Send instructions to the logical run once per outbox dedupe key. Keep acceptance queryable
   by run and key across retries and after the run ends. Return false only when the bridge
@@ -167,8 +189,8 @@ provider-qualified model name such as `provider/model`. The factory can supply o
 engine's routing has no explicit model. A fix send can inherit the thread's model selection.
 
 To enable automatic cancellation confirmation, the factory supplies `workerHasStopped({ threadId, runId })`
-to `T3CodeBridge`. Bind the probe to the worker for that exact run. It returns `true` when the worker stopped,
-`false` when it is still present, or `undefined` when evidence for that run is unavailable. If the factory omits
+to `T3CodeBridge`. Bind the probe to the worker for that exact run. Return its observed
+`{ threadId, runId, stopped }` or `undefined` when evidence is unavailable. If the factory omits
 the probe, runtime health reports `cancelConfirmation: "unchecked"` and Settings shows **Cancel cannot be
 confirmed automatically** on that server.
 
@@ -177,3 +199,7 @@ by agents first in `APP_ORIGINS`. The server gives the bridge the report URL and
 in the private reporting field of the start request. The same signing key also enables intake
 when the server runs without a transport. The Settings health check keeps its own configured
 bridge health URL.
+
+A factory wrapping the bridge forwards `restoreReportRelays(recover)` and
+`recoverPendingStart(request, signal)` along with the other transport methods. The relay recovery
+hook uses the local app's scoped credential resolver and requires no T3 Code request.

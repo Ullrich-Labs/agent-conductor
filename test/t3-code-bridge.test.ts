@@ -36,9 +36,13 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
     installationId: "installation-one" };
   const bridge = new T3CodeBridge({ ...options, store });
   const stops: unknown[] = [];
+  let threadOnly = false;
   const restarted = new T3CodeBridge({
     ...options, store: otherStore,
-    async workerHasStopped(target) { stops.push(target); return true; },
+    async workerHasStopped(target) {
+      stops.push(target);
+      return { ...target, runId: threadOnly ? undefined : target.runId, stopped: true };
+    },
   });
   const foreign = new T3CodeBridge({ ...options, store: otherStore, installationId: "installation-two" });
   const workerToken = `bridge.1.${randomBytes(32).toString("base64url")}`;
@@ -70,16 +74,26 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   let deletedAt: string | null = null;
   let projectedProject = "project";
   let projectionStatus = 200;
-  let includeFix = false;
+  let visibleRuns = 1;
+  let projectedThread: string | undefined;
+  let rejectDispatch: string | undefined;
+  const commandIds: string[] = [];
+  let validation: { reached(): void; wait: Promise<void> } | undefined;
   let sends = 0;
   let launches = 0;
   t.mock.method(globalThis, "fetch", async (input: URL) => {
     if (input.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
     assert.equal(input.pathname, `/api/orchestration/threads/${encodeURIComponent(threadId)}`);
+    if (validation) {
+      const gate = validation;
+      validation = undefined;
+      gate.reached();
+      await gate.wait;
+    }
     if (projectionStatus !== 200) return new Response(null, { status: projectionStatus });
     return Response.json({ projection: {
-      thread: { id: threadId, projectId: projectedProject, archivedAt, deletedAt },
-      runs: includeFix ? runs : runs.slice(0, 1),
+      thread: { id: projectedThread ?? threadId, projectId: projectedProject, archivedAt, deletedAt },
+      runs: runs.slice(0, visibleRuns),
     } });
   });
 
@@ -87,8 +101,8 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
     assert.ok(!prompt.includes(workerToken) && !prompt.includes(fixToken) && !prompt.includes(reportUrl));
     const relay = /' ([\w-]+) < "\$REPORT_FILE"/g;
     const [match, extra] = prompt.matchAll(relay);
-    assert.ok(match && !extra);
-    paths.push(Buffer.from(match[1], "base64url").toString());
+    assert.ok(!extra);
+    if (match) paths.push(Buffer.from(match[1], "base64url").toString());
     runs.push({ id: `native-${runs.length + 1}`, threadId, userMessageId: messageId,
       status, completedAt: status === "completed" ? "earlier" : null });
   }
@@ -112,17 +126,31 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
         if (payload.type === "message.dispatch") {
           sends++;
           assert.deepEqual(payload.dispatchMode, { type: "queue_after_active" });
-          assert.equal(payload.modelSelection, undefined, "reuse the worker model when none is requested");
+          if (rejectDispatch) assert.equal(payload.modelSelection.model, "different-model");
+          else assert.equal(payload.modelSelection, undefined, "reuse the worker model when none is requested");
           assert.deepEqual(payload.attachments, []);
           assert.notEqual(payload.messageId, runs[0]!.userMessageId);
           assert.ok(payload.commandId && payload.messageId);
-          addRun(payload.messageId, payload.text, "queued");
-          this.dispatchEvent(new Event("close"));
-          return;
+          if (rejectDispatch) {
+            this.dispatchEvent(new MessageEvent("message", {
+              data: JSON.stringify({ _tag: "Exit", requestId: "1", exit: { _tag: "Failure", cause: [{
+                _tag: "Fail", error: { _tag: "OrchestrationV2DispatchCommandError",
+                  commandId: payload.commandId, message: `Thread ${threadId} ${rejectDispatch}` },
+              }] } }),
+            }));
+            return;
+          }
+          commandIds.push(payload.commandId);
+          addRun(payload.messageId, payload.text, commandIds.length === 1 ? "queued" : "running");
+          if (commandIds.length === 1) {
+            this.dispatchEvent(new Event("close"));
+            return;
+          }
+        } else {
+          assert.equal(payload.type, "queued-run.cancel");
+          assert.equal(payload.runId, runs[1]!.id);
+          Object.assign(runs[1]!, { status: "cancelled", completedAt: "later" });
         }
-        assert.equal(payload.type, "queued-run.cancel");
-        assert.equal(payload.runId, runs[1]!.id);
-        Object.assign(runs[1]!, { status: "cancelled", completedAt: "later" });
       }
       this.dispatchEvent(new MessageEvent("message", {
         data: JSON.stringify({ _tag: "Exit", requestId: "1", exit: { _tag: "Success" } }),
@@ -143,49 +171,58 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   store.prepare("UPDATE t3_bridge_launch SET thread_id = NULL WHERE reference = ?").run(parent.reference);
   const fix = { launchKey: "fix", project: "project", prompt: "Address the findings.", resume: parent,
     reporting: { url: reportUrl, token: fixToken } };
-  const assertNoFix = async () => {
-    assert.deepEqual(await next.list(fix.launchKey), []);
-    assert.equal(sends, 0);
-    assert.equal(paths.length, 1);
-  };
+  const testFix = (key: string) => ({ ...fix, launchKey: key, reporting: undefined });
   await t.test("rejects a different project, including a mismatched projection", async () => {
-    await assert.rejects(runtime.start({ ...fix, project: "other" }), permanent);
+    await assert.rejects(runtime.start({ ...testFix("foreign-project"), project: "other" }), permanent);
     projectedProject = "other";
-    await assert.rejects(runtime.start(fix), permanent);
+    await assert.rejects(runtime.start(testFix("wrong-project")), permanent);
     projectedProject = fix.project;
-    await assertNoFix();
+    await assert.rejects(next.list("wrong-project"), permanent);
   });
-  await t.test("rejects unknown or foreign handles and missing threads", async () => {
-    await assert.rejects(runtime.start({ ...fix, resume: { ...parent, reference: "unknown" } }), permanent);
-    await assert.rejects(runtime.start({ ...fix, resume: { ...parent, launchKey: "unknown" } }), permanent);
-    await assert.rejects(new T3CodeRuntime(foreign, () => undefined).start(fix), permanent);
+  await t.test("records refusal of an unknown, foreign, archived or deleted target", async () => {
+    await assert.rejects(runtime.start({ ...testFix("unknown-ref"), resume: { ...parent, reference: "unknown" } }), permanent);
+    await assert.rejects(runtime.start({ ...testFix("unknown-key"), resume: { ...parent, launchKey: "unknown" } }), permanent);
+    await assert.rejects(new T3CodeRuntime(foreign, () => undefined).start(testFix("foreign-app")), permanent);
+    const unavailable = (error: unknown) => permanent(error) && (error as RuntimeError).reason === "resume-unavailable";
     projectionStatus = 404;
-    await assert.rejects(runtime.start(fix), permanent);
-    projectionStatus = 503;
-    await assert.rejects(runtime.start(fix), unclear);
+    await assert.rejects(runtime.start(testFix("missing")), unavailable);
     projectionStatus = 200;
-    await assertNoFix();
-  });
-  await t.test("rejects an archived or deleted thread", async () => {
     archivedAt = "earlier";
-    await assert.rejects(runtime.start(fix), permanent);
+    await assert.rejects(runtime.start(testFix("archived")), unavailable);
     archivedAt = null;
     deletedAt = "earlier";
-    await assert.rejects(runtime.start(fix), permanent);
+    await assert.rejects(runtime.start(testFix("deleted")), unavailable);
     deletedAt = null;
-    await assertNoFix();
+    for (const key of ["missing", "archived", "deleted"]) await assert.rejects(next.list(key), unavailable);
   });
   await t.test("rejects reusing the worker relay credential through another bridge", async () => {
     await assert.rejects(next.start({ ...fix, reporting: { ...fix.reporting, token: workerToken } }), refused);
-    await assertNoFix();
+    assert.deepEqual(await next.list(fix.launchKey), []);
+    assert.equal(sends, 0);
+    assert.equal(paths.length, 1);
   });
 
-  await assert.rejects(runtime.start(fix), unclear);
+  let reached!: () => void;
+  let resumeValidation!: () => void;
+  const entered = new Promise<void>((resolve) => { reached = resolve; });
+  const release = new Promise<void>((resolve) => { resumeValidation = resolve; });
+  validation = { reached, wait: release };
+  const pending = assert.rejects(runtime.start(fix), unclear);
+  await entered;
+  try {
+    await assert.rejects(next.list(fix.launchKey), unclear);
+  } finally {
+    resumeValidation();
+    await pending;
+  }
   await assert.rejects(next.start(fix), unclear);
   await assert.rejects(next.list(fix.launchKey), unclear);
-  includeFix = true;
+  visibleRuns = 2;
+  projectedThread = "wrong-thread";
+  await assert.rejects(next.list(fix.launchKey), unclear);
+  projectedThread = undefined;
   const [recovered] = await next.list(fix.launchKey);
-  assert.equal(recovered?.observation.status, "running");
+  assert.equal(recovered?.observation.status, "queued");
   assert.notEqual(recovered.handle.reference, parent.reference);
   assert.deepEqual(await next.start(fix), recovered.handle);
 
@@ -200,22 +237,73 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
     message.on("error", reject);
     message.end("{}");
   });
-  assert.equal(await submit(fixPath!), 204);
-  assert.deepEqual(received, [`Bearer ${fixToken}`]);
+  await t.test("reopens the original socket when the bridge restarts during a fix", async () => {
+    assert.ok(!existsSync(workPath!), "observing the parent during resume retired its relay");
+    assert.equal(await submit(fixPath!), 204);
+    bridge.close();
+    await assert.rejects(submit(fixPath!), { code: "ENOENT" });
+    // Leave the stale ownership marker that an interrupted bridge process would leave.
+    mkdirSync(dirname(fixPath!), { mode: 0o700 });
+    const deadPid = execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }).trim();
+    symlinkSync(deadPid, join(dirname(fixPath!), "owner"));
+    await restarted.restoreReportRelays((key) => key === fix.launchKey ? fix.reporting : undefined);
+    assert.equal(await submit(fixPath!), 204);
+    assert.deepEqual(received, Array(2).fill(`Bearer ${fixToken}`));
+  });
+
+  await t.test("identifies a definite rejection and preserves it on the launch key", async () => {
+    const busy = { ...testFix("busy"), model: { provider: "another-provider", name: "different-model" } };
+    rejectDispatch = "has an active turn. Wait for it to finish, then retry the provider selection change.";
+    await assert.rejects(next.start(busy), permanent);
+    rejectDispatch = undefined;
+    await assert.rejects(next.list("busy"), permanent);
+    await assert.rejects(next.start(busy), permanent);
+    assert.equal(sends, 2);
+  });
+
+  await t.test("resends only a pre-dispatch reservation and waits for the accepted turn to appear", async () => {
+    const fix2 = testFix("fix-two");
+    const interrupted = new T3CodeBridge({ ...options, store });
+    projectionStatus = 503;
+    await assert.rejects(new T3CodeRuntime(interrupted, () => undefined).start(fix2), unclear);
+    interrupted.close();
+    await assert.rejects(next.list(fix2.launchKey), unclear);
+    projectionStatus = 200;
+    await assert.rejects(next.recoverPendingStart(fix2), unclear);
+    assert.equal(commandIds.length, 2);
+    assert.notEqual(commandIds[0], commandIds[1]);
+    await assert.rejects(next.list(fix2.launchKey), unclear);
+    assert.equal(await next.recoverPendingStart(fix2), undefined);
+    visibleRuns = 3;
+    assert.equal((await next.list(fix2.launchKey))[0]?.observation.status, "running");
+    assert.equal(sends, 3);
+  });
+
   const before = await next.status(parent);
   assert.equal(before.status, "idle");
-  assert.equal(await submit(workPath!), 410);
   assert.deepEqual(await next.cancel(parent), { workerProcess: "stopped", backgroundProcesses: "unchecked" });
-  assert.equal((await next.status(recovered.handle)).status, "running");
+  const [secondFix] = await next.list("fix-two");
+  assert.ok(secondFix);
+  threadOnly = true;
+  assert.deepEqual(await next.cancel(recovered.handle), { workerProcess: "unchecked", backgroundProcesses: "unchecked" });
+  assert.equal((await next.status(secondFix.handle)).status, "running");
+  assert.equal((await next.status(recovered.handle)).status, "gone");
+  threadOnly = false;
   assert.deepEqual(await next.cancel(recovered.handle), { workerProcess: "stopped", backgroundProcesses: "unchecked" });
   assert.deepEqual(await next.status(parent), before);
-  assert.deepEqual(stops, [{ threadId, runId: runs[0]!.id }, { threadId, runId: runs[1]!.id }]);
-  assert.equal(await submit(fixPath!), 410);
-  includeFix = false;
+  assert.deepEqual(stops, [
+    { threadId, runId: runs[0]!.id },
+    { threadId, runId: runs[1]!.id },
+    { threadId, runId: runs[1]!.id },
+  ]);
+  await assert.rejects(submit(fixPath!), { code: "ENOENT" });
+  projectionStatus = 404;
+  assert.equal((await next.status(secondFix.handle)).status, "gone");
+  assert.deepEqual(await next.cancel(secondFix.handle), { workerProcess: "unchecked", backgroundProcesses: "unchecked" });
   assert.equal((await next.list(fix.launchKey))[0]?.observation.status, "gone");
   assert.deepEqual(await next.start(fix), recovered.handle);
   assert.equal(launches, 1);
-  assert.equal(sends, 1);
+  assert.equal(sends, 3);
 });
 
 test("bridge recovery, report isolation, and cancellation across connections", async (t) => {
@@ -246,7 +334,7 @@ test("bridge recovery, report isolation, and cancellation across connections", a
   let workerStopped: boolean | undefined;
   const second = new T3CodeBridge({ ...options, store: secondStore, async workerHasStopped(target) {
     assert.deepEqual(target, { threadId, runId });
-    return workerStopped;
+    return workerStopped === undefined ? undefined : { ...target, stopped: workerStopped };
   } });
   t.after(() => {
     first.close();

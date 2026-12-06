@@ -3,8 +3,9 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadMasterKeys } from "./auth/index.ts";
-import { getHost, openDatabase, type Db, type HostRow } from "./db/index.ts";
-import { createAgentReports, REPORT_PATH, T3CodeRuntime, type T3CodeTransport } from "./runtime/index.ts";
+import { getHost, getRunByLaunchKey, isOpenRunState, listOpenRuns, openDatabase, type Db, type HostRow } from "./db/index.ts";
+import { createAgentReports, REPORT_PATH, T3CodeRuntime, type ReportRelayRecovery, type T3CodeTransport } from "./runtime/index.ts";
+import { isReportRole } from "./runtime/report-schema.ts";
 import { createApp, type AppOptions } from "./server/app.ts";
 import { loadAssets } from "./server/assets.ts";
 import { SHUTDOWN_TIMEOUT_MS, stopServing } from "./server/shutdown.ts";
@@ -54,6 +55,10 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   let closing: Promise<void> | undefined;
   return {
     ...app,
+    async start() {
+      await app.start();
+      if (reporting) await bridge.restoreReportRelays(reporting);
+    },
     close() {
       return closing ??= Promise.allSettled([
         Promise.resolve().then(app.close),
@@ -67,16 +72,33 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
 
 function runtimeProvider(db: Db, createTransport: TransportFactory, reports: ReturnType<typeof createAgentReports>) {
   const hosts = new Map<number, { runtime: T3CodeRuntime; transport: T3CodeTransport }>();
+  function forHost(hostId: number) {
+    const existing = hosts.get(hostId);
+    if (existing !== undefined) return existing.runtime;
+    const host = getHost(db, hostId);
+    if (host === undefined) throw new Error("Runtime host unavailable.");
+    const transport = createTransport(host);
+    const runtime = new T3CodeRuntime(transport, reports.result);
+    hosts.set(hostId, { runtime, transport });
+    return runtime;
+  }
   return {
-    forHost(hostId: number) {
-      const existing = hosts.get(hostId);
-      if (existing !== undefined) return existing.runtime;
-      const host = getHost(db, hostId);
-      if (host === undefined) throw new Error("Runtime host unavailable.");
-      const transport = createTransport(host);
-      const runtime = new T3CodeRuntime(transport, reports.result);
-      hosts.set(hostId, { runtime, transport });
-      return runtime;
+    forHost,
+    async restoreReportRelays(reporting: { url: string; credential(runId: number): string }) {
+      const open = new Map(listOpenRuns(db).map((run) => [run.launch_key, run]));
+      const hostIds = new Set([...open.values()].flatMap((run) => run.host_id === null ? [] : [run.host_id]));
+      for (const hostId of hostIds) {
+        forHost(hostId);
+        const recover: ReportRelayRecovery = (key) => {
+          const run = open.get(key);
+          if (!run || run.host_id !== hostId || !isReportRole(run.kind)) return;
+          const current = getRunByLaunchKey(db, key);
+          if (!current || !isOpenRunState(current.state)) return;
+          const bearer = reporting.credential(run.id);
+          return { url: reporting.url, token: bearer };
+        };
+        await hosts.get(hostId)?.transport.restoreReportRelays?.(recover);
+      }
     },
     async close() {
       const transports = new Set([...hosts.values()].map((host) => host.transport));

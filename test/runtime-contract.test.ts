@@ -110,7 +110,8 @@ for (const [name, fixture] of Object.entries(implementations)) {
     assert.equal((await runtime.cancel(recovered)).workerProcess, "stopped");
     assert.equal((await runtime.status(parent)).status, "idle");
     archiveThread(parent);
-    await assert.rejects(runtime.start({ ...fix, launchKey: "fix-2", reporting: undefined }), failure("permanent"));
+    await assert.rejects(runtime.start({ ...fix, launchKey: "fix-2", reporting: undefined }),
+      (error) => error instanceof RuntimeError && error.kind === "permanent" && error.reason === "resume-unavailable");
     assert.deepEqual(await runtime.list("fix-2"), []);
     assert.deepEqual(await reconnect().start(fix), recovered);
   });

@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { readJson, RequestError } from "../auth/http.ts";
+import { transaction, type Db } from "../db/connection.ts";
 import { REPORT_COMMAND } from "./report-instructions.ts";
 import type { RuntimeStart } from "./runtime.ts";
 
@@ -67,9 +68,35 @@ function runReportCommand({ url, token }: NonNullable<RuntimeStart["reporting"]>
   });
 }
 
-export async function openReportRelay(root: string, reporting: NonNullable<RuntimeStart["reporting"]>, canSubmit: () => boolean) {
-  const directory = mkdtempSync(join(root, `${RELAY_PREFIX}${process.pid}-`));
+/** Stable across restarts so a previously delivered report command still reaches its own relay. */
+export async function openReportRelay(store: Db, root: string, reference: string,
+  reporting: NonNullable<RuntimeStart["reporting"]>, canSubmit: () => boolean) {
+  const directory = join(root, `${RELAY_PREFIX}${reference.slice(0, 24)}`);
   const socket = join(directory, "submit");
+  const owner = join(directory, "owner");
+  const instruction = `Submit the same report JSON through this run's private relay. Use this command for report submission:\n\n` +
+    `node -e '${RELAY_COMMAND}' ${Buffer.from(socket).toString("base64url")} < "$REPORT_FILE"`;
+  const claimed = transaction(store, () => {
+    const info = lstatSync(directory, { throwIfNoEntry: false });
+    if (info) {
+      if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) {
+        throw new Error("Invalid relay directory.");
+      }
+      if ((info.mode & 0o700) !== 0o700) chmodSync(directory, 0o700);
+      if (lstatSync(owner, { throwIfNoEntry: false })) {
+        const pid = Number(readlinkSync(owner));
+        if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) throw new Error("Invalid relay owner.");
+        if (!noLiveOwner(pid)) return false;
+      }
+      rmSync(directory, { force: true, recursive: true });
+    }
+    mkdirSync(directory, { mode: 0o700 });
+    chmodSync(directory, 0o700);
+    symlinkSync(String(process.pid), owner);
+    return true;
+  });
+  if (!claimed) return { instruction, close: undefined };
+
   const server = createServer({ requestTimeout: 15_000 }, async (req, res) => {
     if (req.method !== "POST" || req.url !== "/") return void res.writeHead(404).end();
     try {
@@ -81,23 +108,20 @@ export async function openReportRelay(root: string, reporting: NonNullable<Runti
     }
   });
   function close() {
-    server.close();
-    server.closeAllConnections();
-    rmSync(directory, { force: true, recursive: true });
+    transaction(store, () => {
+      server.close();
+      server.closeAllConnections();
+      rmSync(directory, { force: true, recursive: true });
+    });
   }
   try {
-    chmodSync(directory, 0o700);
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(socket, resolve);
     });
     chmodSync(socket, 0o600);
     server.unref();
-    return {
-      instruction: `Submit the same report JSON through this run's private relay. Use this command for report submission:\n\n` +
-        `node -e '${RELAY_COMMAND}' ${Buffer.from(socket).toString("base64url")} < "$REPORT_FILE"`,
-      close,
-    };
+    return { instruction, close };
   } catch (error) {
     close();
     throw error;

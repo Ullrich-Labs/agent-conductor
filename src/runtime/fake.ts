@@ -45,7 +45,8 @@ export class FakeAgentRuntime implements AgentRuntime {
       return { ...existing.handle };
     }
     const thread = request.resume ? this.#get(request.resume).thread : { project: request.project, archived: false };
-    if (thread.project !== request.project || thread.archived) throw new RuntimeError("permanent");
+    if (thread.project !== request.project) throw new RuntimeError("permanent");
+    if (thread.archived) throw new RuntimeError("permanent", { reason: "resume-unavailable" });
     const bearer = request.reporting?.token;
     const digest = bearer === undefined ? undefined : bridgeReportDigest(bearer);
     if (bearer !== undefined && digest && (this.#reportDigests.has(digest) || request.prompt.includes(bearer))) {
@@ -125,7 +126,7 @@ export class FakeAgentRuntime implements AgentRuntime {
   }
 }
 
-const PHASES = { running: "executing", idle: "waiting", errored: "failed", gone: "absent" } as const;
+const PHASES = { queued: "queued", running: "executing", idle: "waiting", errored: "failed", gone: "absent" } as const;
 const FAILURES = {
   refused: "not-accepted", unclear: "outcome-unknown", permanent: "unsupported",
 } as const satisfies Record<RuntimeFailure, T3CodeFailure>;
@@ -139,6 +140,9 @@ async function transportCall<T>(operation: () => Promise<T>): Promise<T> {
     return await operation();
   } catch (error) {
     if (error instanceof T3CodeTransportError) throw error;
+    if (error instanceof RuntimeError && error.reason === "resume-unavailable") {
+      throw new T3CodeTransportError("resume-unavailable");
+    }
     throw new T3CodeTransportError(error instanceof RuntimeError ? FAILURES[error.kind] : "outcome-unknown");
   }
 }

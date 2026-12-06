@@ -10,7 +10,9 @@ import {
 } from "../src/db/index.ts";
 import { acquireLoopOwner } from "../src/db/loop-owner.ts";
 import { createConfiguredApp } from "../src/index.ts";
-import { createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, type RuntimeStart } from "../src/runtime/index.ts";
+import {
+  createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, type ReportRelayRecovery, type RuntimeStart,
+} from "../src/runtime/index.ts";
 import { applyOps } from "../src/now/apply.ts";
 import type { NowSnapshot, StreamMessage } from "../src/now/contract.ts";
 import { checkSnapshot } from "./fixtures/now/rules.ts";
@@ -699,6 +701,52 @@ test("the configured server starts the engine and consumes scoped reports throug
       assert.equal(getCard(db, card)?.pr_number, 4);
     });
   }
+});
+
+test("configured startup re-derives report capabilities only for the transport's open runs", async (t) => {
+  const db = openDatabase(":memory:");
+  insertProject(db, { name: "work", repo: "example/work" }, FIXED_CLOCK);
+  const host = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+  const otherHost = insertHost(db, { name: "second worker" }, FIXED_CLOCK, null);
+  const makeRun = (number: number, hostId: number) => {
+    const card = newCard(db, FIXED_CLOCK, number);
+    const run = reserveRun(db, { card_id: card, kind: "work", host_id: hostId, deadline_at: FIXED_CLOCK + 60_000 },
+      FIXED_CLOCK);
+    transitionRun(db, run.id, "starting", FIXED_CLOCK, "test");
+    return run;
+  };
+  const open = makeRun(1, host);
+  const closed = makeRun(2, host);
+  const other = makeRun(3, otherHost);
+  transitionRun(db, closed.id, "failed", FIXED_CLOCK, "test");
+  const signing = randomBytes(32);
+  const encoded = signing.toString("base64");
+  const reports = createAgentReports(db, signing);
+  const transports: number[] = [];
+  class RestorableTransport extends FakeT3CodeTransport {
+    constructor(run: typeof open) {
+      super();
+      this.run = run;
+    }
+
+    readonly run: typeof open;
+
+    async restoreReportRelays(recover: ReportRelayRecovery) {
+      transports.push(this.run.host_id!);
+      const reporting = recover(this.run.launch_key);
+      assert.equal(reporting?.url, ORIGIN + REPORT_PATH);
+      assert.ok(reporting?.token === reports.bridgeCredential(this.run.id));
+      assert.equal(recover(closed.launch_key), undefined);
+      assert.equal(recover((this.run.id === open.id ? other : open).launch_key), undefined);
+    }
+  }
+  const app = createConfiguredApp(db, {
+    origins: [ORIGIN], now: () => FIXED_CLOCK,
+    createTransport: (target) => new RestorableTransport(target.id === host ? open : other),
+  }, { APP_REPORT_SIGNING_KEY: encoded });
+  t.after(async () => { await app.close(); db.close(); });
+  await app.start();
+  assert.deepEqual(transports, [host, otherHost]);
 });
 
 function engineServer(t: TestContext, options: { now?: () => number; startupWaitMs?: number } = {}) {
