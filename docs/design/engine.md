@@ -153,7 +153,7 @@ back only on the two negative facts named in the table.
 - **Fix rounds** are counted as `fix` run rows of the card, never by time. When a `changes` verdict arrives and
   `max_fix_rounds` is used up, the card gets a "needs you" entry instead of another round.
 - **Tries** (`max_attempts`) are counted per step: the runs of the kind since the card's last succeeded run that
-  moved it. A succeeded run that did not move it is a try of the step, not its end; it keeps the run's budget by
+  moved it. Every step allows at least one try, also with a limit below one. A succeeded run that did not move it is a try of the step, not its end; it keeps the run's budget by
   one of three error classes on the succeeded run: `stale_commit` (a verdict for an older commit), `same_head` (a
   fix that left the head unchanged) and `stage_moved` (a report that arrived after the card left the run's stage).
   An owner's grant of one more try ("retry", "one more attempt", "cancel and retry") counts for the kind of the

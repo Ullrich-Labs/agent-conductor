@@ -144,20 +144,20 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   by about four, about 40 s). States visited: 4,139 (limit 1), 8,351 (limit 2), 2,613 (limit 2 with a dependency),
   1,128 (pull request follow-ups), 10,041 (outage and batch control).
 - **Review findings:** `test/engine-review-fixes.test.ts`, tests for the findings of the first independent review
-  and of both re-checks (23 tests; four of them build the view from a real database). Each fails when its fix is
+  and of the three re-checks (25 tests; four of them build the view from a real database). Each fails when its fix is
   undone (checked by undoing them one at a time).
 - **E19:** `test/engine-combinations.test.ts`, 8 stages × 3 holds × 8 run states × 18 fact types.
 - **Check 1:** `test/engine-purity.test.ts` scans `src/engine/` for I/O, clock and random use, including
   `Math["random"]`, `const { random } = Math` and aliases of `Math` (fixtures for each).
-- **Check 6:** all engine tests (own and independent, 132: 128 pass, 4 skipped) take 8.8 to 9.6 s together on the
+- **Check 6:** all engine tests (own and independent, 134: 125 pass, 9 skipped) take about 9.0 s together on the
   development machine (Node 24, 6 cores, parallel test files, measured 2026-12-06 with other jobs running).
 
 ## Independent rule tests
 
-`test/engine-rules/` is byte for byte the suite written from engine.md without seeing the engine, except four
+`test/engine-rules/` is byte for byte the suite written from engine.md without seeing the engine, except nine
 `skip` options listed below (assertions untouched). It uses its own camelCase contract; `src/engine/index.ts` serves
 it through `src/engine/contract.ts` (translation only: names, shapes, ids, option names, commit names), told apart
-by the policy it is given. Result: 77 pass, 4 skipped, 0 fail.
+by the policy it is given. Result: 72 pass, 9 skipped, 0 fail.
 
 Remaining disagreements (rule; what the test assumes; what the engine does; which is right and why):
 
@@ -170,16 +170,19 @@ Remaining disagreements (rule; what the test assumes; what the engine does; whic
   `run.head_sha` and `card.head_sha`, which the database requires as 40 or 64 hex digits (data model rule 13), so
   the database refuses them whatever the engine does. A test defect: with the names hex-encoded on the way into
   the database (tried locally, not committed), all three pass.
-- **D4, owner grants without their run** (no test skipped). The contract keeps grants as counters per kind
-  (`extraAttempts`); production ties each grant to the run it was given for (`needs_owner.run_id`), so it lapses
-  when the step moves on (E14). The adapter binds a grant only where the view makes the run certain: a grant is about
-  a failed run that asked the owner (not `gone`, `refused_transient`, `not_found`), a run whose cancel was
-  requested, or the latest try when its step's tries ran out (at least `maxAttempts` of the kind in that step up to
-  it). If the runs that may carry a grant all lie in the current step, every grant counts; if all lie before it,
-  every grant lapsed. Otherwise the adapter throws (`engine-notes.md, D4`) instead of guessing. No test of the
-  suite reaches that case (the 77 tests and 60 extra seeds of every property test). An earlier version tied every
-  grant to the latest run of its kind, which revived lapsed grants (second re-check M5). Fix-round grants count for
-  the whole card in both, so they map exactly.
+- **D4, owner grants without their run** (five property tests skipped: E3, E4, E5, E12, E15). The contract keeps
+  grants as counters per kind (`extraAttempts`); production ties each grant to the run it was given for
+  (`needs_owner.run_id`), so it lapses when the step moves on (E14). The adapter binds a grant only where the run
+  history alone makes its run certain, never from a limit (it may have changed since the grant): a grant is about a
+  failed run, a run whose cancel was requested, or the latest try of a step whose tries ran out, never the
+  succeeded run that ended an earlier step without a cancel request (every step allows at least one try, engine.md
+  Tries). If the runs that may carry a grant all lie in the current step, every grant counts; if all lie before
+  it, every grant lapsed. Otherwise the link is missing and the adapter throws (`engine-notes.md, D4`) instead of
+  guessing. Some seeds of the five property tests reach that case, so they are skipped with that reason; the
+  engine's own random test and walk check the same rules (E3-E5, E12, E15) on every step. Earlier versions tied
+  every grant to the latest run of its kind (second re-check M5), then used today's attempt limit to find the
+  recipient (third re-check M2); both could revive a lapsed grant. Fix-round grants count for the whole card in
+  both, so they map exactly.
 - **D3, contract gaps the adapter bridges** (no failing test; listed so nobody relies on them):
   - Owner grants are counters instead of resolved entries; the adapter turns them into resolved entries (see D4)
     and emits `record_extra_allowance`.
