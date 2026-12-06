@@ -178,20 +178,25 @@ export class T3CodeBridge extends T3CodeTransport {
     return run;
   }
 
+  #closeReportRelay(reference: string): void {
+    this.#reportRelays.get(reference)?.();
+    this.#reportRelays.delete(reference);
+  }
+
   #observe(intent: Intent, run: NativeRun): T3CodeRun {
     const phase = PHASE[run.status];
     if (phase !== "executing") {
       if (typeof run.completedAt !== "string" || !run.completedAt) return unknownOutcome();
       this.#options.store.prepare(`UPDATE t3_bridge_launch SET terminal_run = ?, terminal_phase = ?
         WHERE reference = ? AND terminal_run IS NULL`).run(run.id, phase, intent.reference);
-      this.#reportRelays.get(intent.reference)?.();
-      this.#reportRelays.delete(intent.reference);
+      this.#closeReportRelay(intent.reference);
     }
     return { reference: intent.reference, phase, revision: run.id };
   }
 
   async #read(intent: Intent): Promise<T3CodeRun> {
     if (intent.terminal_run && intent.terminal_phase) {
+      this.#closeReportRelay(intent.reference);
       return { reference: intent.reference, revision: intent.terminal_run, phase: intent.terminal_phase };
     }
     return this.#observe(intent, await this.#nativeRun(intent));

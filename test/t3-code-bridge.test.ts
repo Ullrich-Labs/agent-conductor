@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { openDatabase } from "../src/db/index.ts";
 import { reportInstructions, RuntimeError, T3CodeBridge, T3CodeRuntime } from "../src/runtime/index.ts";
 
 function unclear(error: unknown) {
@@ -175,25 +176,68 @@ test("bridge recovery, report isolation, and cancellation across connections", a
     assert.equal(await submitReport(), 410);
     assert.equal(submissions, 1);
   });
-  assert.deepEqual(await runtime.cancel(found.handle), { workerProcess: "unchecked", backgroundProcesses: "unchecked" });
+  await t.test("the socket owner removes its relay when reading the other bridge's terminal record", async () => {
+    assert.ok(existsSync(reportPath));
+    assert.deepEqual(await runtime.cancel(found.handle), { workerProcess: "unchecked", backgroundProcesses: "unchecked" });
+    assert.equal(existsSync(reportPath), false);
+    assert.equal(existsSync(dirname(reportPath)), false);
+    await assert.rejects(submitReport(), { code: "ENOENT" });
+  });
   includeRun = false;
   assert.equal((await restarted.list(launch.launchKey))[0].observation.status, "gone");
   assert.deepEqual(await restarted.start(launch), found.handle);
   assert.equal(starts, 1);
+});
 
-  await t.test("a stable installation ID separates thread IDs across installations", async () => {
-    const originalThread = threadId;
-    const otherStore = new DatabaseSync(":memory:");
-    const other = new T3CodeBridge({ ...options, installationId: "installation-two", store: otherStore });
+test("independent bridge processes derive the same thread ID from the same stored installation and launch key", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "t3-bridge-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const appFile = join(directory, "app.sqlite");
+  const otherAppFile = join(directory, "other.sqlite");
+  openDatabase(appFile).close();
+  openDatabase(otherAppFile).close();
+  const dbModule = new URL("../src/db/index.ts", import.meta.url).href;
+  const runtimeModule = new URL("../src/runtime/index.ts", import.meta.url).href;
+
+  const deriveThreadId = (file: string) => execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from "node:sqlite";
+    const [file, reportDirectory, dbModule, runtimeModule] = process.argv.slice(1);
+    const { getInstallationId } = await import(dbModule);
+    const { T3CodeBridge } = await import(runtimeModule);
+    const app = new DatabaseSync(file, { readOnly: true });
+    const store = new DatabaseSync(":memory:");
+    globalThis.fetch = async () => Response.json({ ticket: "local-test" });
+    globalThis.WebSocket = class extends EventTarget {
+      constructor() {
+        super();
+        queueMicrotask(() => this.dispatchEvent(new Event("open")));
+      }
+      send(body) {
+        const { tag, payload } = JSON.parse(body);
+        if (tag !== "orchestration.launchThread") throw new Error("Expected a new launch.");
+        console.log(payload.threadId);
+        this.dispatchEvent(new MessageEvent("message", {
+          data: JSON.stringify({ _tag: "Exit", requestId: "1", exit: { _tag: "Success" } }),
+        }));
+      }
+      close() {}
+    };
+    const bridge = new T3CodeBridge({ endpoint: new URL("https://api.github.com"), bearer: "test-session",
+      installationId: getInstallationId(app), store, reportDirectory });
     try {
-      await assert.rejects(new T3CodeRuntime(other, () => undefined).start({ ...launch, reporting: undefined }), unclear);
-      assert.notEqual(threadId, originalThread);
-      assert.equal(starts, 2);
+      await bridge.ensureRun({ launchKey: "stable-key", project: "project", prompt: "Run the task.",
+        model: { provider: "codex", name: "example-model" } });
     } finally {
-      other.close();
-      otherStore.close();
+      bridge.close();
+      app.close();
+      store.close();
     }
-  });
+  `, file, directory, dbModule, runtimeModule], { encoding: "utf8" }).trim();
+
+  const first = deriveThreadId(appFile);
+  assert.ok(first);
+  assert.equal(deriveThreadId(appFile), first);
+  assert.notEqual(deriveThreadId(otherAppFile), first);
 });
 
 test("bridge startup removes owned stale relay directories and preserves live and unrelated entries", (t) => {
