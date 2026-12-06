@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type {
-  TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullRequest, TaskSource, TaskSourceBatch, TaskState, TaskTargets,
+  TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullRequest, TaskPullRequestForCommit, TaskSource, TaskSourceBatch, TaskState,
+  TaskTargets,
 } from "./source.ts";
 
 const API = "https://api.github.com";
@@ -142,7 +143,36 @@ export class GitHubTaskSource implements TaskSource {
       }
     }
 
-    return { cursor: { since: malformed ? previousSince : latest, validators }, issues: [...issues.values()], unavailable, pullRequests };
+    // A card that continues with a new pull request has a head but no number: find the open pull request that
+    // contains that commit (engine.md section 5, "Continue with a new pull request").
+    const replacements: TaskPullRequestForCommit[] = [];
+    for (const commit of new Set(targets.headCommits ?? [])) {
+      if (!/^(?:[\da-f]{40}|[\da-f]{64})$/.test(commit)) continue;
+      const url = new URL(`${root}/commits/${commit}/pulls`, API);
+      const response = await this.#request(url, {});
+      if (response.status === 404 || response.status === 422) {
+        await discardBody(response);
+        continue;
+      }
+      requireSuccess(response);
+      const rows = await readJson(response);
+      if (!Array.isArray(rows)) throw new Error("GitHub commit pull requests response must be an array");
+      const open = rows.flatMap((raw) => {
+        const pull = isRecord(raw) && typeof raw.number === "number" && raw.state === "open" ? parsePullRequest(raw, raw.number) : null;
+        return pull === null ? [] : [pull];
+      });
+      // The newest open pull request wins when there are several.
+      const newest = open.sort((a, b) => b.number - a.number)[0];
+      if (newest !== undefined) replacements.push({ commit, ...newest });
+    }
+
+    return {
+      cursor: { since: malformed ? previousSince : latest, validators },
+      issues: [...issues.values()],
+      unavailable,
+      pullRequests,
+      replacements,
+    };
   }
 
   async findComment(repo: string, issue: number, marker: string): Promise<number | null> {

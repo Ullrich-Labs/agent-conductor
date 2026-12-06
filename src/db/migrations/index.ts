@@ -2,6 +2,7 @@ import { sql as initialSchema } from "./0001-initial-schema.ts";
 import { sql as taskSource } from "./0002-task-source.ts";
 import { sql as authSchema } from "./0003-auth.ts";
 import { sql as accountEnabled } from "./0004-account-enabled.ts";
+import { sql as engineState } from "./0005-engine-state.ts";
 
 export interface Migration {
   readonly version: number;
@@ -15,4 +16,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 2, name: "task-source", sql: taskSource },
   { version: 3, name: "auth", sql: authSchema },
   { version: 4, name: "account-enabled", sql: accountEnabled },
+  { version: 5, name: "engine-state", sql: engineState },
 ];

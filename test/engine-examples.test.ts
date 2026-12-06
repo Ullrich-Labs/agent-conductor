@@ -182,8 +182,9 @@ test("section 4: reserved leaves on StartSending -> starting; deadline -> cancel
   assert.equal(w.runs.size, 2, "card should automatically reserve a second work attempt");
   assert.equal([...w.runs.values()][1]!.attempt, 2);
 
-  // Cancel on reserved (via TaskChanged closed without PR) closes immediately without outbox cancel
-  const cancelled = apply(v, { type: "TaskChanged", card_id: 1, closed: true }, T0 + 500, POLICY);
+  // Cancel on reserved (the owner drops the card) closes immediately without outbox cancel
+  const vDrop = mkView({ card: mkCard({ hold: "owner" }), runs: [run], needs: [mkNeed({ id: 51, kind: "run_failed" })] });
+  const cancelled = apply(vDrop, { type: "OwnerDecision", need_id: 51, option: "drop", user_id: 1 }, T0 + 500, POLICY);
   assert.ok(cancelled.changes.some((c) => c.type === "run_state" && c.to === "cancelled"));
   assert.ok(!cancelled.changes.some((c) => c.type === "outbox" && c.kind === "cancel"));
 });
@@ -610,7 +611,7 @@ test("section 5: every 'needs you' entry kind opens with recommended option firs
   );
   assert.ok(cycleDep.changes.some((c) => c.type === "need_open" && c.kind === "blocked"));
   assert.ok(!cycleDep.changes.some((c) => c.type === "dependency_add"), "cycle dependency must not be stored");
-  const vBlocked = mkView({ card: mkCard({ stage: "up_next", hold: "owner" }), dependencies: [{ card_id: 2, stage: "dropped" }], needs: [mkNeed({ id: 9, kind: "blocked", dependency_ids: [2] })] });
+  const vBlocked = mkView({ card: mkCard({ stage: "up_next", hold: "owner" }), dependencies: [{ card_id: 2, stage: "dropped" }], needs: [mkNeed({ id: 9, kind: "blocked" })] });
   assert.ok(apply(vBlocked, { type: "OwnerDecision", need_id: 9, option: "remove_dependency", user_id: 1 }, T0, POLICY).changes.some((c) => c.type === "card_hold" && c.hold === "none"));
 
   // 10. cannot_place

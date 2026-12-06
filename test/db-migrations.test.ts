@@ -21,7 +21,7 @@ import {
 
 const TABLES = [
   "audit", "batch", "batch_card", "card", "card_dependency", "event", "host", "host_slot", "needs_owner",
-  "outbox", "owner_action", "project", "review_finding", "run", "run_transition", "schema_migration", "secret",
+  "outbox", "owner_action", "project", "review_finding", "run", "run_observation", "run_transition", "schema_migration", "secret",
   "session", "setting", "slot_lease", "stage_interval", "user",
 ];
 
@@ -59,6 +59,7 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 2, name: "task-source", applied_at: 1000 },
     { version: 3, name: "auth", applied_at: 1000 },
     { version: 4, name: "account-enabled", applied_at: 1000 },
+    { version: 5, name: "engine-state", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");

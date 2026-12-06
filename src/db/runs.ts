@@ -171,24 +171,57 @@ export function transitionRun(
       { ...params, id: runId, state: to, at, starting: starting ? 1 : 0, closing: closing ? 1 : 0 },
     );
     writeTransition(db, runId, current.state, to, at, cause);
+    if (patch.last_observation_id) recordRunObservation(db, runId, patch.last_observation_id, at);
     if (closing) releaseLease(db, runId, at);
     return requireRun(db, runId);
   });
 }
 
-/** Sets fields of a run without changing its state. */
-export function updateRun(db: Db, runId: number, patch: RunPatch): void {
+/**
+ * Sets fields of a run without changing its state. Setting `last_observation_id` also stores the observation in
+ * `run_observation` (rule 23), at `at` (default: when the run started).
+ */
+export function updateRun(db: Db, runId: number, patch: RunPatch, at?: number): void {
   const { assignments, params } = patchSql(patch);
   if (assignments.length === 0) return;
-  run(db, `UPDATE run SET ${assignments.join(", ")} WHERE id = :id`, { ...params, id: runId });
+  transaction(db, () => {
+    run(db, `UPDATE run SET ${assignments.join(", ")} WHERE id = :id`, { ...params, id: runId });
+    if (patch.last_observation_id) recordRunObservation(db, runId, patch.last_observation_id, at);
+  });
 }
 
-/** Counts a reminder sent to an agent and stores the observation that caused it. */
-export function recordNudge(db: Db, runId: number, observationId: string | null): void {
-  run(db, "UPDATE run SET nudges = nudges + 1, last_observation_id = :obs WHERE id = :id", {
-    id: runId,
-    obs: observationId,
+/** Counts a reminder sent to an agent and stores the observation that caused it (also in `run_observation`). */
+export function recordNudge(db: Db, runId: number, observationId: string | null, at?: number): void {
+  transaction(db, () => {
+    run(db, "UPDATE run SET nudges = nudges + 1, last_observation_id = :obs WHERE id = :id", {
+      id: runId,
+      obs: observationId,
+    });
+    if (observationId) recordRunObservation(db, runId, observationId, at);
   });
+}
+
+/**
+ * Stores that the engine consumed an observation of a run (rule 23). Storing the same one again changes nothing.
+ * The loop loads them with listRunObservations so a replayed older observation is recognised (engine E9).
+ */
+export function recordRunObservation(db: Db, runId: number, observationId: string, at?: number): void {
+  run(
+    db,
+    `INSERT INTO run_observation (run_id, observation_id, created_at)
+     SELECT id, :obs, coalesce(:at, started_at, created_at) FROM run WHERE id = :run_id
+     ON CONFLICT (run_id, observation_id) DO NOTHING`,
+    { run_id: runId, obs: observationId, at: at ?? null },
+  );
+}
+
+/** The observations already consumed for a run, oldest first. */
+export function listRunObservations(db: Db, runId: number): string[] {
+  return all<{ observation_id: string }>(
+    db,
+    "SELECT observation_id FROM run_observation WHERE run_id = :id ORDER BY id",
+    { id: runId },
+  ).map((row) => row.observation_id);
 }
 
 export function getRun(db: Db, id: number): RunRow | undefined {

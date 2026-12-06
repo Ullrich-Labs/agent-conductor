@@ -87,6 +87,10 @@ export interface BatchCardRow {
 export interface DependencyRow {
   depends_on_card_id: number;
   stage: CardStage;
+  /** Set when the owner waived the dependency (rule 21); a waived dependency no longer blocks the card. */
+  waived_at: number | null;
+  /** When the card depended on reached done or dropped. */
+  closed_at: number | null;
 }
 
 // Projects ------------------------------------------------------------------------------------------------
@@ -376,10 +380,22 @@ export function addDependency(db: Db, cardId: number, dependsOnCardId: number, a
 export function listDependencies(db: Db, cardId: number): DependencyRow[] {
   return all<DependencyRow>(
     db,
-    `SELECT d.depends_on_card_id, c.stage
+    `SELECT d.depends_on_card_id, c.stage, d.waived_at, c.closed_at
      FROM card_dependency d JOIN card c ON c.id = d.depends_on_card_id
      WHERE d.card_id = :id ORDER BY d.depends_on_card_id`,
     { id: cardId },
+  );
+}
+
+/** Waives a dependency (rule 21: set once). Returns false when it was already waived or does not exist. */
+export function waiveDependency(db: Db, cardId: number, dependsOnCardId: number, at: number): boolean {
+  return (
+    run(
+      db,
+      `UPDATE card_dependency SET waived_at = max(:at, created_at)
+       WHERE card_id = :card_id AND depends_on_card_id = :depends_on AND waived_at IS NULL`,
+      { card_id: cardId, depends_on: dependsOnCardId, at },
+    ) > 0
   );
 }
 

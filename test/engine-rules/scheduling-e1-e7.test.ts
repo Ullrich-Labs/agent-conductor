@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { apply, assign, want } from "./support/adapter.ts";
+import { apply, assign, want } from "../../src/engine/index.ts";
 import {
   BATCH_STATES,
   CARD_STAGES,

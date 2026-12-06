@@ -14,9 +14,14 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   `duplicate`, `superseded`, `not_wanted`, ...). Section 2 asks for "no change with a reason code".
 - **The view carries the card's batch** (members, open runs, batch entries) and its open membership. Section 7
   needs it to end the batch in the same list as its last membership. Batch facts (`BatchCommand`, `BatchStuck`)
-  take a view with `card: null`, or with the card for add and remove.
-- **Two change types beyond the closed list:** `card_waiting` (a new `waiting_on` within a stage, rule 13 and
-  now-screen-data.md section 4.4) and `run_nudge` (a reminder counted on the run).
+  take a view with `card: null`, or with the card for add (remove works with either).
+- **The view comes from tables only** (data model rules 21-23, added by migration 5): `RunInfo.observation_ids`
+  from `run_observation`, `DependencyInfo.waived` from `card_dependency.waived_at` and `closed_at` from the card
+  depended on, `NeedInfo.run_id` and `opened_at` from `needs_owner`. `test/support/engine-db.ts`
+  (`cardViewFromDb`) builds a view that way; the random test compares it with the model's view.
+- **Three change types beyond the closed list:** `card_waiting` (a new `waiting_on` within a stage, rule 13 and
+  now-screen-data.md section 4.4), `run_nudge` (a reminder counted on the run) and `dependency_waive` (sets
+  `card_dependency.waived_at`).
 - **A new entry is `need_open` with a local negative `ref`.** The loop writes its cause event and its alert
   outbox row (`alert:needs_owner:<id>`), since both need ids that only the database gives.
 - **An outbox row for a run reserved in the same list names the run by `launch_key`**, for the same reason.
@@ -44,29 +49,34 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
 - **Fix rounds are all `fix` rows (section 5).** A fix retry therefore also needs a free round, or
   `fix_rounds_used` opens, so E14 holds for rows.
 - **Owner decisions that allow one more try** (`attempts_used`/`one_more`, `run_failed`/`retry`,
-  `run_overdue`/`cancel_retry`) count only for their run kind and step. `need_open` carries `run_kind` and
-  `last_run_id` (the card's latest run when the entry opened); the loop stores them in the entry's cause event data
-  and loads them into the view. A grant counts while `last_run_id` is not older than the step's start. An entry
-  without them (none exist yet) counts for every kind and step.
+  `run_overdue`/`cancel_retry`) count only for their run kind and step. `need_open` carries `run_id`, stored in
+  `needs_owner.run_id`: the failed or overdue run, or the last try for `attempts_used`. A grant counts for that
+  run's kind while the run is newer than the step's start. An entry without a run counts for every kind and step.
 - **The "hold" options leave hold `blocked`** once no entry is open (now-screen open point 6). Nothing releases
   hold `blocked` in slice 1 except drop or removal from the batch. **Needs a release fact; owner decision.**
-- **`remove_dependency` waives the dependencies its `blocked` entry names.** `need_open` carries `dependency_ids`
-  (stored in the cause event data, like the run kind above). A dependency dropped later opens a new entry. Database
-  rows are never deleted, so a dependency cannot be removed. A cycle dependency is never stored. E4 is checked with
-  waived dependencies counted as satisfied.
+- **`remove_dependency` waives the dropped dependencies its `blocked` entry was about**: those whose card closed
+  by the time the entry opened (`dependency_waive`, stored in `card_dependency.waived_at`, set once). A dependency
+  dropped later opens a new entry. Database rows are never deleted, so a dependency cannot be removed. A cycle
+  dependency is never stored. E4 is checked with waived dependencies counted as satisfied.
+- **`blocked` opens in every stage that waits for work** (`up_next`, and `working` when a retry is due), not only
+  in `up_next` (review finding M5).
 - **The loop sends `TaskChanged` (no new dependencies) to every card depending on a card that was just dropped.**
   Otherwise the dependent learns of it only through `batch_stuck`.
 - **Removing a card with an open run is refused (`open_run`).** Otherwise the run would leave the batch's limit
   while still open, and E15 would be unclear. Stop cancels instead. **Adding a card with an open run is refused
   (`card_has_open_run`):** after a stop its run may still await the cancel and would overfill the new batch (E6).
-- **Every consumed observation id is a duplicate.** `RunInfo.observation_ids` lists them; the loop reads them from
-  the audit log of the run's facts (the run row keeps only `last_observation_id`, unchanged).
+- **Every consumed observation id is a duplicate.** `RunInfo.observation_ids` lists them; the database keeps them
+  in `run_observation` (written by `updateRun`, `transitionRun` and `recordNudge` whenever they set
+  `last_observation_id`; `listRunObservations` reads them).
+- **An `idle` observation of a run still `starting` or `unknown`** makes it `running` and sends the reminder at
+  once (as for a running agent), so the observation id is stored with the reminder.
 - **One card per pull request number.** The loop fills `view.pr_owner_card_id` (another card of the project with
   the fact's number) before `apply`. `PullRequestObserved` then returns `pr_conflict`; a work report closes its run
   as `failed`/`pr_conflict` with a `run_failed` entry (the work may exist, so no automatic retry).
-- **A passed deadline is renewed from the later of now and the passed deadline.** The new deadline is always later,
-  so the renewal is recorded whatever the clock says (E18) and the same fact again is superseded (E9). An owner's
-  "wait longer" or "look again" sets now plus the timeout and is always recorded.
+- **A passed deadline is renewed from the later of now and the passed deadline**, also when a `starting` run turns
+  `unknown` (review finding M4). The new deadline is always later, so the renewal is recorded whatever the clock
+  says (E18) and the same fact again is superseded (E9). An owner's "wait longer" or "look again" sets now plus the
+  timeout and is always recorded.
 - **A retry prefers another server** than its failed or cancelled try before it (`RunPlan.avoid_host_id`); the
   same server only when no other has a free slot.
 - **`HostChanged` with `enabled` resolves the card's `cannot_place` entry.** The scheduler places the want again or
@@ -89,19 +99,26 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
 - **`StartSending` for a closed run returns `late`.** Task 5's sender must then cancel the outbox row, not send.
 - **`CannotPlace` is accepted although a grant in the same pass filled the batch.** The want is impossible
   whatever the limit.
-- **E10 needs the pull request to be known.** A card dropped by "task closed" before any pull request was seen
-  stays dropped when `merged` arrives (E13: dropped never changes). engine.md section 5 now says so; the task
-  source must observe a merge before it reports the task closed.
+- **E10 holds as written; narrow exception for a task closed without a known pull request.** With a pull request,
+  "task closed" changes nothing and `merged` ends in `done` in either order. Without one, a card with nothing in
+  flight (in `up_next`, no open run) is `dropped`; a card with work in flight gets a `task_closed` entry ("wait for
+  the pull request", recommended; "drop") instead of a silent drop: a pull request may exist that the task source
+  has not seen. A pull request stored meanwhile resolves it (`pr_found`). "Wait" is remembered (a resolved entry)
+  and not asked again. Safest of the options considered (review finding H3): dropping loses work, holding without
+  an entry would be a silent stall (E12).
 - **A pull request closed at a new head voids the approval** (`merge` → `review`), like a new head while open;
   observed `open` again, the `pr_closed` entry closes (`pr_reopened`).
-- **"Continue with a new pull request" frees the number and keeps head and stage.** Moving back to `working` (asked
-  by the review) would be a fourth backward move that E13 forbids, and the independent E13 tests fail on it. The
-  replacement attaches when observed; at a new head it voids an approval. **Open: owner decision** whether E13
-  should allow `review`/`fix`/`merge` → `working` on this decision.
+- **"Continue with a new pull request" frees the number and keeps head and stage** (E13 allows no move back to
+  `working`). In `merge` it closes `ready_to_merge` (`pr_replaced`) and opens `awaiting_pr` (options: open the pull
+  request on GitHub, a link; drop), so the card waits on the owner instead of on an entry it cannot act on. The task
+  source (`src/task-source/sync.ts`, `github.ts`) looks up cards with a head, no number and a stage past `up_next`
+  by their head commit (`GET /commits/{sha}/pulls`) and reports the newest open pull request as
+  `PullRequestObserved`; storing a number resolves `awaiting_pr`, and in `merge` an open one at the same head opens
+  `ready_to_merge` again (review finding H1).
 - **E5 excludes the server of the latest `work` or `fix` run with a server, whatever its outcome.**
 - **Error classes:** `refused_transient`, `refused_permanent`, `not_found`, `errored`, `gone`, `no_report`,
-  `not_sent` (a reserved run that timed out), `pr_conflict`; on succeeded runs that did not move the card:
-  `stale_commit`, `same_head`, `stage_moved`.
+  `not_sent` (a reserved run that timed out), `pr_conflict`; on succeeded runs that did not move the card, keeping
+  the step's budget of tries: `stale_commit`, `same_head`, `stage_moved`.
 
 ## Tests
 
@@ -112,23 +129,54 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   request numbers another card already has and replays of older observations. A failure prints
   `ENGINE_SEED=<seed>`. Planted defects (no reviewer exclusion, no hold sync, ignored dependencies, held card
   granted, fix after work, stale approval counts, batch never done, superseded deadline acts) are each caught.
-- **Check 4, the walk:** `test/engine-walk.test.ts` and `test/engine-walk-more.test.ts` (two files so they run in
-  parallel; the walk is in `test/support/engine-walk.ts`). To finish in seconds it uses limits of 1 try and 1 fix
+- **Check 4, the walk:** `test/engine-walk.test.ts` (limit 1), `test/engine-walk-limit2.test.ts` (limit 2) and
+  `test/engine-walk-more.test.ts` (three files so they run in parallel; the walk is in `test/support/engine-walk.ts`). To finish in seconds it uses limits of 1 try and 1 fix
   round (the owner's "one more" allows a second). It merges mirror states (swapped servers, swapped cards without a
   dependency); ties broken by server name make the server mirror an approximation. The state key holds the open
   run's base commit against the card's head and the tries left as the engine counts them. It walks the core facts,
   and tries the others (server outage, batch commands, pull request closed, owner grants, early reports, superseded
   deadlines) as one-step probes from every visited state and in extra walks. Pull request closed (also at a new
   head), reopened and replaced are walked moves in a one-card walk (in the two-card walks they multiply the states
-  by about four, about 40 s). States visited: 2,982 (limit 1), 5,972 (limit 2), 2,131 (limit 2 with a dependency),
-  819 (pull request follow-ups), 4,436 (outage and batch control).
-- **Review findings:** `test/engine-review-fixes.test.ts`, one test per finding of the first independent review
-  (13 tests). Each fails when its fix is undone (checked by undoing them one at a time).
+  by about four, about 40 s). States visited: 4,139 (limit 1), 8,351 (limit 2), 2,613 (limit 2 with a dependency),
+  1,152 (pull request follow-ups), 10,041 (outage and batch control).
+- **Review findings:** `test/engine-review-fixes.test.ts`, tests for the findings of the first independent review
+  and of the re-check (20 tests; three of them build the view from a real database). Each fails when its fix is
+  undone (checked by undoing them one at a time).
 - **E19:** `test/engine-combinations.test.ts`, 8 stages × 3 holds × 8 run states × 18 fact types.
 - **Check 1:** `test/engine-purity.test.ts` scans `src/engine/` for I/O, clock and random use, including
   `Math["random"]`, `const { random } = Math` and aliases of `Math` (fixtures for each).
-- **Check 6:** all engine tests (own and independent, 122) take 8.1 to 8.7 s together on the development machine
-  (Node 24, 6 cores, parallel test files, measured 2026-12-06 with other jobs running).
+- **Check 6:** all engine tests (own and independent, 129: 125 pass, 4 skipped) take 9.4 to 9.5 s together on the
+  development machine (Node 24, 6 cores, parallel test files, measured 2026-12-06 with other jobs running).
+
+## Independent rule tests
+
+`test/engine-rules/` is byte for byte the suite written from engine.md without seeing the engine, except four
+`skip` options listed below (assertions untouched). It uses its own camelCase contract; `src/engine/index.ts` serves
+it through `src/engine/contract.ts` (translation only: names, shapes, ids, option names, commit names), told apart
+by the policy it is given. Result: 77 pass, 4 skipped, 0 fail.
+
+Remaining disagreements (rule; what the test assumes; what the engine does; which is right and why):
+
+- **D1, E15/E10** (`E15: PR merged or task dropped while an open run is cancelling`, skipped). The test assumes a
+  task closed without a pull request drops the card at once, also with a run in flight. The engine opens
+  `task_closed` instead (see E10 above). The engine follows review finding H3: a silent drop can throw away work
+  whose pull request was not yet seen. The test's "merged" half still holds; its batch assertions hold after a
+  "drop" decision.
+- **D2, E20** (three DB tests, skipped). The tests write commit names such as `sha-1` into `run.base_sha`,
+  `run.head_sha` and `card.head_sha`, which the database requires as 40 or 64 hex digits (data model rule 13), so
+  the database refuses them whatever the engine does. A test defect: with the names hex-encoded on the way into
+  the database (tried locally, not committed), all three pass.
+- **D3, contract gaps the adapter bridges** (no failing test; listed so nobody relies on them):
+  - Owner grants are counters (`extraAttempts`, `extraFixRounds`) instead of resolved entries; the adapter turns
+    them into resolved entries tied to the card's latest run of that kind, and emits `record_extra_allowance`.
+  - No change stores an observation id except a reminder, and none stores `waiting_on` within a stage
+    (`card_waiting` is dropped). The engine's idle-observation rule above keeps E9 replays exact anyway.
+  - A batch view has no runs: other members' open runs become stand-ins that count against the limit; a stop
+    cannot express cancel requests for them (dropped). The loop's real batch view has the runs.
+  - A waived dependency is removed (`set_card_dependencies remove`) instead of marked, and resolved entries are not
+    in the view, so a "hold" decision is not remembered once another entry opens and closes.
+  - Commit names that are not hex are spelled as 64 hex digits for the engine and turned back on the way out.
+  - Only gate `off` and merge by the owner (slice 1); `gateEnabled` and `mergeMode` are not read.
 
 ## Open points of section 11
 

@@ -67,7 +67,9 @@ export type NeedKind =
   | "pr_closed"
   | "blocked"
   | "cannot_place"
-  | "batch_stuck";
+  | "batch_stuck"
+  | "awaiting_pr"
+  | "task_closed";
 
 // The card view ------------------------------------------------------------------------------------------------
 
@@ -103,9 +105,10 @@ export interface RunInfo {
   nudges: number;
   last_observation_id: string | null;
   /**
-   * Ids of every `RunObserved` already consumed for this run, `last_observation_id` among them. The loop reads them
-   * from the audit log of the run's facts (the run row keeps only the last one). A replayed observation changes
-   * nothing even after a newer one (E9). Absent: only `last_observation_id` is known.
+   * Ids of every `RunObserved` already consumed for this run, `last_observation_id` among them: the rows of
+   * `run_observation` (data-model.md rule 23, `listRunObservations`). The database stores one whenever a change
+   * sets `last_observation_id`. A replayed observation changes nothing even after a newer one (E9). Absent: only
+   * `last_observation_id` is known.
    */
   observation_ids?: readonly string[];
   /** What the agent reported (parsed `run.result`). */
@@ -131,22 +134,24 @@ export interface NeedInfo {
   options: readonly string[];
   resolved_at: Ms | null;
   resolution: string | null;
+  /** `needs_owner.opened_at`. "Remove the dependency" waives the dependencies dropped by then. Absent: all dropped. */
+  opened_at?: Ms;
   /**
-   * For `blocked`: the dependency cards the entry is about; "remove the dependency" waives exactly these. For
-   * `attempts_used`, `run_failed` and `run_overdue`: the run kind the entry is about, and the card's latest run id
-   * when it opened; an owner grant counts only for that kind and only in the step that run belongs to. The loop
-   * stores them in the data of the entry's cause event (`need_open` carries them) and loads them from there.
-   * Absent on older entries: a `blocked` entry waives nothing; a grant counts for every kind and step.
+   * `needs_owner.run_id` (data-model.md rule 22): the run the entry is about. An owner grant ("retry", "one more",
+   * "cancel and retry") counts for that run's kind, in that run's step only (E14). Null or absent: for every kind
+   * and step.
    */
-  dependency_ids?: readonly Id[];
-  run_kind?: AgentKind | null;
-  last_run_id?: Id | null;
+  run_id?: Id | null;
 }
 
 export interface DependencyInfo {
   /** The card depended on. */
   card_id: Id;
   stage: CardStage;
+  /** `card_dependency.waived_at` is set (data-model.md rule 21): the owner removed it, it blocks nothing. */
+  waived?: boolean;
+  /** `closed_at` of the card depended on: when it reached `done` or `dropped`. */
+  closed_at?: Ms | null;
 }
 
 export interface MemberInfo {
@@ -380,6 +385,8 @@ export type Change =
   | { type: "card_hold"; card_id: Id; hold: CardHold; reason: string | null; at: Ms }
   | { type: "card_pr"; card_id: Id; pr_number: number | null; head_sha: string | null }
   | { type: "dependency_add"; card_id: Id; depends_on_card_id: Id; at: Ms }
+  /** Sets `card_dependency.waived_at` (rule 21): the owner removed a dropped dependency. */
+  | { type: "dependency_waive"; card_id: Id; depends_on_card_id: Id; at: Ms }
   | { type: "finding_add"; run_id: Id; severity: FindingSeverity; title: string; location: string | null; at: Ms }
   | { type: "finding_fixed"; finding_id: Id; fix_run_id: Id }
   | {
@@ -391,10 +398,8 @@ export type Change =
       kind: NeedKind;
       reason: string;
       options: string[];
-      /** See `NeedInfo`: stored in the cause event's data. */
-      dependency_ids?: Id[];
-      run_kind?: AgentKind;
-      last_run_id?: Id;
+      /** `needs_owner.run_id`: the run the entry is about (see `NeedInfo`). */
+      run_id?: Id;
       at: Ms;
     }
   | { type: "need_resolve"; need_id: Id; resolution: string; resolved_by: Id | null; at: Ms }

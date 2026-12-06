@@ -211,7 +211,8 @@ interface CardAction {
 ```ts
 type NeedKind =
   | "ready_to_merge" | "run_overdue" | "start_unclear" | "cancel_unclear" | "run_failed"
-  | "attempts_used" | "fix_rounds_used" | "pr_closed" | "blocked" | "cannot_place" | "batch_stuck";
+  | "attempts_used" | "fix_rounds_used" | "pr_closed" | "blocked" | "cannot_place" | "batch_stuck"
+  | "awaiting_pr" | "task_closed";
 
 interface Need {
   id: Id;
@@ -466,6 +467,8 @@ facts of the card.
 | `pr_closed` | `drop`, `continue_new_pr` | |
 | `blocked` | `remove_dependency`, `drop` | |
 | `cannot_place` | `change_settings` (link to Settings), `hold` | |
+| `awaiting_pr` | `open_pr_on_github` (link to the branch), `drop` | After `continue_new_pr` in `merge`; closes when the new pull request is observed |
+| `task_closed` | `wait_for_pr`, `drop` | Task closed with work in flight and no pull request seen; closes when one is |
 | `batch_stuck` | none in slice 1; `stuck` lists each card and why it waits | See open point 5 |
 
 The nav count is the number of open entries. A card's `tone` is `bad` while it has one.

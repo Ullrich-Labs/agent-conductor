@@ -73,9 +73,13 @@ export function checkState(w: World): void {
     const stepStart = runs.reduce((m, r) => (r.state === "succeeded" && !NOT_COUNTED.has(r.error_class ?? "") ? Math.max(m, r.id) : m), 0);
     for (const kind of AGENT_KINDS) {
       const tries = runs.filter((r) => r.kind === kind && r.id > stepStart).length;
-      const grants = needs.filter(
-        (n) => GRANTS.has(`${n.kind}:${n.resolution}`) && (n.run_kind == null || n.run_kind === kind) && (n.last_run_id == null || n.last_run_id >= stepStart),
-      ).length;
+      // A grant counts for the kind of the run its entry is about, in that run's step (needs_owner.run_id).
+      const grants = needs.filter((n) => {
+        if (!GRANTS.has(`${n.kind}:${n.resolution}`)) return false;
+        if (n.run_id == null) return true;
+        const about = runs.find((r) => r.id === n.run_id);
+        return about !== undefined && about.kind === kind && about.id > stepStart;
+      }).length;
       if (tries > w.policy.max_attempts[kind] + grants) fail("E14", `card ${c.id} has ${tries} ${kind} tries in this step`);
     }
   }
@@ -200,10 +204,9 @@ export function checkPass(w: World, p: Pass, rand: () => number, full = true): v
     if (b.batches.get(g.batch_id)?.state !== "running") fail("E3", `card ${g.card_id} granted in a batch that is not running`);
     if (g.kind === "work") {
       const view = b.cardView(g.card_id);
-      // "Remove the dependency" waives only the dropped dependencies its entry names.
-      const waived = new Set(view.needs.filter((n) => n.kind === "blocked" && n.resolution === "remove_dependency").flatMap((n) => n.dependency_ids ?? []));
+      // Only a dropped dependency the owner waived (card_dependency.waived_at) stops blocking.
       for (const dep of view.dependencies) {
-        if (dep.stage !== "done" && !(dep.stage === "dropped" && waived.has(dep.card_id))) fail("E4", `card ${g.card_id} granted work while card ${dep.card_id} is ${dep.stage}`);
+        if (dep.stage !== "done" && !(dep.stage === "dropped" && dep.waived === true)) fail("E4", `card ${g.card_id} granted work while card ${dep.card_id} is ${dep.stage}`);
       }
     }
     if (g.kind === "review") {

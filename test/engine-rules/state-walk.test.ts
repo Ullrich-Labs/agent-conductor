@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assign, want } from "./support/adapter.ts";
+import { assign, want } from "../../src/engine/index.ts";
 import { isOpenRunState } from "../../src/db/index.ts";
 import { makePolicy, type Fact, type Policy } from "./support/contract.ts";
 import {

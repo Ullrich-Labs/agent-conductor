@@ -18,7 +18,8 @@ import {
   type SlotInfo,
   type Want,
 } from "../src/engine/index.ts";
-import { DbMirror } from "./support/engine-db.ts";
+import { allowedTries } from "../src/engine/want.ts";
+import { cardViewFromDb, DbMirror } from "./support/engine-db.ts";
 import { checkState } from "./support/engine-rules.ts";
 import { isOpenState, sha, World } from "./support/engine-world.ts";
 
@@ -52,6 +53,12 @@ function decide(w: World, cardId: Id, kind: string, option: string): void {
   const need = openNeeds(w, cardId, kind)[0];
   assert.ok(need !== undefined, `card ${cardId} has no open ${kind}`);
   w.deliver({ type: "OwnerDecision", need_id: need.id, option, user_id: null });
+}
+
+/** The task of a card with work in flight is closed and the owner drops it. */
+function drop(w: World, cardId: Id): void {
+  w.deliver({ type: "TaskChanged", card_id: cardId, closed: true });
+  decide(w, cardId, "task_closed", "drop");
 }
 
 /** One project, two servers (worker + reviewer each), `cards` cards in one running batch. */
@@ -149,17 +156,16 @@ test("E4: removing one dropped dependency does not waive a dependency dropped la
   const { w } = world(3, 3);
   w.addDependency(3, 1);
   w.addDependency(3, 2);
-  w.deliver({ type: "TaskChanged", card_id: 1, closed: true });
+  drop(w, 1);
   assert.equal(w.cards.get(1)!.stage, "dropped");
-  const first = openNeeds(w, 3, "blocked");
-  assert.equal(first.length, 1);
-  assert.deepEqual(first[0]!.dependency_ids, [1]);
+  const waived = (dep: Id) => w.deps.find((d) => d.card_id === 3 && d.depends_on === dep)!.waived === true;
+  assert.equal(openNeeds(w, 3, "blocked").length, 1);
   decide(w, 3, "blocked", "remove_dependency");
+  assert.deepEqual([waived(1), waived(2)], [true, false], "the waiver is stored on the dependency it covers");
   // Card 2 is dropped later: card 3 asks again, about card 2 only, and gets no work meanwhile.
-  w.deliver({ type: "TaskChanged", card_id: 2, closed: true });
-  const second = openNeeds(w, 3, "blocked");
-  assert.equal(second.length, 1);
-  assert.deepEqual(second[0]!.dependency_ids, [2]);
+  drop(w, 2);
+  assert.equal(openNeeds(w, 3, "blocked").length, 1);
+  assert.equal(waived(2), false);
   w.pass();
   assert.ok(![...w.runs.values()].some((r) => r.card_id === 3), "card 3 was granted work with a dropped dependency");
   decide(w, 3, "blocked", "remove_dependency");
@@ -213,7 +219,8 @@ test("E14: an owner grant counts only for the kind and step it was given in", ()
   const { w } = world(1, 1, policy);
   w.deliver({ type: "StartSending", run_id: openRun(w, 1).id });
   w.deliver({ type: "StartRefused", run_id: openRun(w, 1).id, error_class: "permanent" });
-  assert.equal(openNeeds(w, 1, "run_failed")[0]!.run_kind, "work");
+  const refused = [...w.runs.values()].find((r) => r.card_id === 1)!;
+  assert.equal(openNeeds(w, 1, "run_failed")[0]!.run_id, refused.id, "the entry names the run it is about");
   decide(w, 1, "run_failed", "retry");
   w.pass();
   start(w, 1);
@@ -252,25 +259,70 @@ test("E14: an owner grant for a review in an earlier step allows no extra review
 
 // 7. E10 / E13 ------------------------------------------------------------------------------------------------
 
-test("E10/E13: without a pull request, task closed then merged ends dropped; merged then closed ends done", () => {
+test("E10: merged and task closed end in done in either order, also with work in flight and no pull request yet", () => {
   const facts: Record<string, Fact> = {
     closed: { type: "TaskChanged", card_id: 1, closed: true },
     merged: { type: "PullRequestObserved", card_id: 1, number: 101, state: "merged", head_sha: HEAD_A },
   };
-  for (const [order, expected] of [[["closed", "merged"], "dropped"], [["merged", "closed"], "done"]] as const) {
+  for (const order of [["closed", "merged"], ["merged", "closed"]]) {
+    // Work in flight, no pull request seen: "task closed" asks the owner instead of dropping (narrow exception).
     const { w } = world();
     assert.equal(w.cards.get(1)!.pr_number, null);
+    assert.equal(w.cards.get(1)!.stage, "working");
     for (const f of order) w.deliver(facts[f]!);
-    assert.equal(w.cards.get(1)!.stage, expected, order.join(" then "));
+    assert.equal(w.cards.get(1)!.stage, "done", order.join(" then "));
+    assert.equal(openNeeds(w, 1).length, 0);
+    checkState(w);
   }
-  // With a pull request both orders end done (E10).
   for (const order of [["closed", "merged"], ["merged", "closed"]]) {
+    // With a known pull request both orders end done.
     const { w } = world();
     start(w, 1);
     report(w, 1, { pr_number: 101, head_sha: HEAD_A, summary: "done" });
     for (const f of order) w.deliver(facts[f]!);
     assert.equal(w.cards.get(1)!.stage, "done", order.join(" then "));
   }
+});
+
+test("E10 exception: task closed without a pull request drops a card with nothing in flight, else asks the owner", () => {
+  // Nothing in flight (the batch is not started): dropped at once.
+  const idle = new World(defaultPolicy("test"));
+  const p = idle.addProject();
+  idle.addHost("host-a", ["worker", "reviewer"]);
+  idle.addMember(idle.addBatch(p, 1), idle.addCard(p));
+  idle.deliver({ type: "TaskChanged", card_id: 1, closed: true });
+  assert.equal(idle.cards.get(1)!.stage, "dropped");
+
+  // Work in flight: a task_closed entry holds the card; the open run keeps going.
+  const { w } = world();
+  w.deliver({ type: "TaskChanged", card_id: 1, closed: true });
+  assert.equal(w.cards.get(1)!.stage, "working");
+  assert.equal(openNeeds(w, 1, "task_closed").length, 1);
+  assert.equal(w.cards.get(1)!.hold, "owner");
+  assert.equal(w.deliver({ type: "TaskChanged", card_id: 1, closed: true }).reason, "unchanged", "E9");
+  // "Wait for the pull request": the entry closes and is not asked again; the reported pull request then decides.
+  decide(w, 1, "task_closed", "wait_for_pr");
+  assert.equal(w.deliver({ type: "TaskChanged", card_id: 1, closed: true }).reason, "unchanged");
+  start(w, 1);
+  report(w, 1, { pr_number: 101, head_sha: HEAD_A, summary: "done" });
+  assert.equal(w.cards.get(1)!.stage, "review");
+  checkState(w);
+
+  // "Drop": dropped, and the open run gets a cancel request.
+  const second = world().w;
+  second.deliver({ type: "TaskChanged", card_id: 1, closed: true });
+  decide(second, 1, "task_closed", "drop");
+  assert.equal(second.cards.get(1)!.stage, "dropped");
+  assert.equal([...second.runs.values()].filter((r) => isOpenState(r.state)).length, 0, "the reserved run closed");
+
+  // A pull request reported while the entry is open settles it: the pull request decides (E10).
+  const third = world().w;
+  start(third, 1);
+  third.deliver({ type: "TaskChanged", card_id: 1, closed: true });
+  report(third, 1, { pr_number: 101, head_sha: HEAD_A, summary: "done" });
+  assert.equal(openNeeds(third, 1, "task_closed").length, 0);
+  assert.equal(third.cards.get(1)!.stage, "review");
+  checkState(third);
 });
 
 // 8. E12 ------------------------------------------------------------------------------------------------------
@@ -300,20 +352,36 @@ test("E12: a batch waiting only for a slot another batch holds waits on a busy s
 
 // 9. continue_new_pr --------------------------------------------------------------------------------------------
 
-test("pr_closed / continue_new_pr frees the number, keeps head and stage; the replacement attaches when observed", () => {
+test("pr_closed / continue_new_pr replaces ready_to_merge with awaiting_pr; a replacement at the same head is ready again", () => {
   const { w } = world();
   toMerge(w, 1, HEAD_A);
   w.deliver({ type: "PullRequestObserved", card_id: 1, number: 101, state: "closed", head_sha: HEAD_A });
   decide(w, 1, "pr_closed", "continue_new_pr");
-  let card = w.cards.get(1)!;
-  assert.equal(card.pr_number, null);
+  const card = w.cards.get(1)!;
+  assert.equal(card.pr_number, null, "the number is freed");
   assert.equal(card.head_sha, HEAD_A);
   assert.equal(card.stage, "merge", "E13 allows no move back to working");
-  // A replacement from the same branch keeps the approval; one at a new head voids it (E17).
+  assert.deepEqual(openNeeds(w, 1).map((n) => n.kind), ["awaiting_pr"], "no stale ready_to_merge without a pull request");
+  assert.equal(card.hold, "owner");
+  checkState(w);
+  // The task source finds the replacement by the card's head (engine.md section 5) and reports it.
+  w.deliver({ type: "PullRequestObserved", card_id: 1, number: 202, state: "open", head_sha: HEAD_A });
+  assert.equal(w.cards.get(1)!.pr_number, 202);
+  assert.equal(w.cards.get(1)!.stage, "merge");
+  assert.deepEqual(openNeeds(w, 1).map((n) => n.kind), ["ready_to_merge"]);
+  checkState(w);
+});
+
+test("pr_closed / continue_new_pr: a replacement at a new head voids the approval and asks for a review", () => {
+  const { w } = world();
+  toMerge(w, 1, HEAD_A);
+  w.deliver({ type: "PullRequestObserved", card_id: 1, number: 101, state: "closed", head_sha: HEAD_A });
+  decide(w, 1, "pr_closed", "continue_new_pr");
   w.deliver({ type: "PullRequestObserved", card_id: 1, number: 202, state: "open", head_sha: HEAD_B });
-  card = w.cards.get(1)!;
+  const card = w.cards.get(1)!;
   assert.equal(card.pr_number, 202);
   assert.equal(card.stage, "review");
+  assert.equal(openNeeds(w, 1).length, 0);
   w.pass();
   assert.equal(openRun(w, 1).kind, "review");
   checkState(w);
@@ -365,4 +433,83 @@ test("E18: an unknown run's renewal after a passed deadline does not depend on a
   w.now = next - w.policy.deadlines.unknown;
   w.deliver(fact);
   assert.equal(w.deliver(fact).reason, "superseded");
+});
+
+// Round 2 ---------------------------------------------------------------------------------------------------------
+// The loop builds views from tables only (data-model.md rules 21-23). Each test writes the world to a real database
+// and decides on the view built from it.
+
+test("H2: a view built from the database recognises an older observation replayed after a newer one (run_observation)", () => {
+  const mirror = new DbMirror();
+  const { w } = world(1, 1, defaultPolicy(mirror.installationId()), mirror);
+  const run = start(w, 1);
+  w.deliver({ type: "RunObserved", run_id: run.id, observation_id: "obs-A", status: "idle" });
+  w.deliver({ type: "RunObserved", run_id: run.id, observation_id: "obs-B", status: "active" });
+  const view = cardViewFromDb(mirror.conn, 1);
+  assert.deepEqual(view.runs.find((r) => r.id === run.id)!.observation_ids, ["obs-A", "obs-B"]);
+  const replay = apply(view, { type: "RunObserved", run_id: run.id, observation_id: "obs-A", status: "idle" }, w.now, w.policy);
+  assert.equal(replay.reason, "duplicate");
+  mirror.compare(w);
+});
+
+test("H2: a view built from the database knows which dropped dependencies the owner waived (card_dependency.waived_at)", () => {
+  const mirror = new DbMirror();
+  const { w } = world(3, 2, defaultPolicy(mirror.installationId()), mirror);
+  w.addDependency(3, 1);
+  w.addDependency(3, 2);
+  drop(w, 1);
+  decide(w, 3, "blocked", "remove_dependency");
+  drop(w, 2);
+  let view = cardViewFromDb(mirror.conn, 3);
+  assert.deepEqual(view.dependencies.map((d) => [d.card_id, d.waived]), [[1, true], [2, false]]);
+  assert.equal(want(view, w.policy).blocked, "owner_decision", "card 2's drop asks again");
+  const need = view.needs.find((n) => n.kind === "blocked" && n.resolved_at === null)!;
+  w.deliverTo({ type: "OwnerDecision", need_id: need.id, option: "remove_dependency", user_id: null }, view);
+  view = cardViewFromDb(mirror.conn, 3);
+  assert.deepEqual(view.dependencies.map((d) => [d.card_id, d.waived]), [[1, true], [2, true]]);
+  assert.equal(want(view, w.policy).blocked, null, "no open dependency is left");
+  mirror.compare(w);
+});
+
+test("H2: a view built from the database scopes an owner grant to its run's kind and step (needs_owner.run_id)", () => {
+  const mirror = new DbMirror();
+  const policy: Policy = { ...defaultPolicy(mirror.installationId()), max_attempts: { work: 1, review: 1, fix: 1 } };
+  const { w } = world(1, 1, policy, mirror);
+  const refused = openRun(w, 1);
+  w.deliver({ type: "StartSending", run_id: refused.id });
+  w.deliver({ type: "StartRefused", run_id: refused.id, error_class: "permanent" });
+  decide(w, 1, "run_failed", "retry");
+  let view = cardViewFromDb(mirror.conn, 1);
+  assert.equal(view.needs.find((n) => n.kind === "run_failed")!.run_id, refused.id);
+  assert.deepEqual([allowedTries(view, "work", policy), allowedTries(view, "review", policy)], [2, 1]);
+  w.pass();
+  start(w, 1);
+  report(w, 1, { pr_number: 101, head_sha: HEAD_A, summary: "done" });
+  view = cardViewFromDb(mirror.conn, 1);
+  assert.equal(allowedTries(view, "work", policy), 1, "the grant belonged to the step that has ended");
+  mirror.compare(w);
+});
+
+test("M4: a starting run's timeout replayed with the clock at the passed deadline minus the unknown timeout is superseded", () => {
+  const { w } = world();
+  const run = openRun(w, 1);
+  w.deliver({ type: "StartSending", run_id: run.id });
+  const deadline = w.runs.get(run.id)!.deadline_at!;
+  w.now = deadline - w.policy.deadlines.unknown;
+  const fact: Fact = { type: "DeadlinePassed", run_id: run.id, deadline_at: deadline };
+  assert.equal(w.deliver(fact).reason, "applied");
+  assert.equal(w.runs.get(run.id)!.state, "unknown");
+  assert.ok(w.runs.get(run.id)!.deadline_at! > deadline, "the new deadline is after the passed one");
+  assert.equal(w.deliver(fact).reason, "superseded");
+});
+
+test("M5: a card in working whose dependency is dropped asks the owner (blocked), not only in up_next", () => {
+  const { w } = world(2, 2);
+  start(w, 2);
+  w.deliver({ type: "TaskChanged", card_id: 2, closed: false, dependencies: [{ card_id: 1, stage: "working" }] });
+  drop(w, 1);
+  assert.equal(w.cards.get(2)!.stage, "working");
+  assert.equal(openNeeds(w, 2, "blocked").length, 1);
+  assert.equal(w.cards.get(2)!.hold, "owner");
+  checkState(w);
 });

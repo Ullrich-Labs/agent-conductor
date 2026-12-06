@@ -51,9 +51,7 @@ export function canonical(view: View): View {
 }
 
 function copyNeed(n: NeedInfo): NeedInfo {
-  const copy: NeedInfo = { ...n, options: [...n.options] };
-  if (n.dependency_ids !== undefined) copy.dependency_ids = [...n.dependency_ids].sort((a, b) => a - b);
-  return copy;
+  return { ...n, options: [...n.options] };
 }
 
 export function openRunOf(runs: readonly RunInfo[]): RunInfo | undefined {
@@ -107,16 +105,18 @@ export function triesInRound(runs: readonly RunInfo[], kind: RunKind): number {
   return runs.filter((r) => r.kind === kind && r.id > start).length;
 }
 
-/** Owner decisions that allow one more try of `kind` in the current step. */
+/**
+ * Owner decisions that allow one more try of `kind` in the current step: the entry's run (`needs_owner.run_id`) is
+ * of that kind and belongs to the current step. An entry without a run counts for every kind and step.
+ */
 export function grantsInRound(view: View, kind: AgentKind): number {
   const start = stepStart(view.runs);
-  return view.needs.filter(
-    (n) =>
-      n.resolved_at !== null &&
-      ATTEMPT_GRANTS.some(([k, r]) => n.kind === k && n.resolution === r) &&
-      (n.run_kind === undefined || n.run_kind === null || n.run_kind === kind) &&
-      (n.last_run_id === undefined || n.last_run_id === null || n.last_run_id >= start),
-  ).length;
+  return view.needs.filter((n) => {
+    if (n.resolved_at === null || !ATTEMPT_GRANTS.some(([k, r]) => n.kind === k && n.resolution === r)) return false;
+    if (n.run_id === undefined || n.run_id === null) return true;
+    const run = view.runs.find((r) => r.id === n.run_id);
+    return run !== undefined && run.kind === kind && run.id > start;
+  }).length;
 }
 
 export function allowedTries(view: View, kind: AgentKind, policy: Policy): number {
@@ -136,27 +136,14 @@ export function exhaustion(view: View, kind: AgentKind, policy: Policy): "fix_ro
   return null;
 }
 
-/** The dependency cards the owner waived ("remove the dependency"); each entry waives the cards it names. */
-export function waivedDependencies(needs: readonly NeedInfo[]): Set<Id> {
-  const waived = new Set<Id>();
-  for (const n of needs) {
-    if (n.kind === "blocked" && n.resolved_at !== null && n.resolution === "remove_dependency") {
-      for (const id of n.dependency_ids ?? []) waived.add(id);
-    }
-  }
-  return waived;
-}
-
-/** Dropped dependencies that no owner decision waived. */
+/** Dropped dependencies the owner has not waived (`card_dependency.waived_at`, rule 21). */
 export function unwaivedDropped(view: View): Id[] {
-  const waived = waivedDependencies(view.needs);
-  return view.dependencies.filter((d) => d.stage === "dropped" && !waived.has(d.card_id)).map((d) => d.card_id);
+  return view.dependencies.filter((d) => d.stage === "dropped" && d.waived !== true).map((d) => d.card_id);
 }
 
-/** Whether a dependency is open: not done, and not dropped and waived by the owner for that dependency. */
+/** Whether a dependency is open: not done, and not dropped and waived by the owner. */
 export function dependencyOpen(view: View): boolean {
-  const waived = waivedDependencies(view.needs);
-  return view.dependencies.some((d) => d.stage !== "done" && !(d.stage === "dropped" && waived.has(d.card_id)));
+  return view.dependencies.some((d) => d.stage !== "done" && !(d.stage === "dropped" && d.waived === true));
 }
 
 function latest(runs: readonly RunInfo[], test: (r: RunInfo) => boolean): RunInfo | undefined {

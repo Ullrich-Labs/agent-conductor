@@ -2,7 +2,7 @@
 // for the independent engine rule tests.
 
 import assert from "node:assert/strict";
-import { apply, assign, due, want } from "./adapter.ts";
+import { apply, assign, due, want } from "../../../src/engine/index.ts";
 import {
   isOpenRunState,
   SLOT_RUN_KINDS,
@@ -243,14 +243,6 @@ export function openNeedsOwnerForCard(world: World, cardId: number): NeedsOwnerS
   return [...world.needsOwner.values()].filter((e) => e.cardId === cardId && e.resolvedAt === null);
 }
 
-export function resolvedNeedsOwnerForCard(world: World, cardId: number): NeedsOwnerSnapshot[] {
-  return [...world.needsOwner.values()].filter((e) => e.cardId === cardId && e.resolvedAt !== null);
-}
-
-export function resolvedNeedsOwnerForBatch(world: World, batchId: number): NeedsOwnerSnapshot[] {
-  return [...world.needsOwner.values()].filter((e) => e.batchId === batchId && e.resolvedAt !== null);
-}
-
 export function openNeedsOwnerForBatch(world: World, batchId: number): NeedsOwnerSnapshot[] {
   return [...world.needsOwner.values()].filter((e) => e.batchId === batchId && e.resolvedAt === null);
 }
@@ -298,8 +290,6 @@ export function buildBatchContext(world: World, batchId: number): BatchContext {
     parallelLimit: batch.parallelLimit,
     members,
     openNeedsOwner: openNeedsOwnerForBatch(world, batchId),
-    resolvedNeedsOwner: resolvedNeedsOwnerForBatch(world, batchId).sort((a, b) => a.id - b.id),
-    openRuns: openRunsForBatch(world, batchId).sort((a, b) => a.id - b.id),
   };
 }
 
@@ -339,7 +329,6 @@ export function buildCardView(world: World, cardId: number): CardView {
     runs,
     findings,
     openNeedsOwner,
-    resolvedNeedsOwner: resolvedNeedsOwnerForCard(world, cardId).sort((a, b) => a.id - b.id),
     dependencies,
     dependencyGraph: world.dependencies,
     membership,
@@ -349,20 +338,12 @@ export function buildCardView(world: World, cardId: number): CardView {
   };
 }
 
-export function buildBatchView(world: World, batchId: number, cardId?: number): CardView {
-  if (cardId !== undefined && world.cards.has(cardId)) {
-    const cardView = buildCardView(world, cardId);
-    return {
-      ...cardView,
-      batch: buildBatchContext(world, batchId),
-    };
-  }
+export function buildBatchView(world: World, batchId: number): CardView {
   return {
     card: null,
     runs: [],
     findings: [],
     openNeedsOwner: openNeedsOwnerForBatch(world, batchId),
-    resolvedNeedsOwner: resolvedNeedsOwnerForBatch(world, batchId).sort((a, b) => a.id - b.id),
     dependencies: [],
     dependencyGraph: world.dependencies,
     membership: null,
@@ -490,8 +471,6 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
           externalRef: change.externalRef !== undefined ? change.externalRef : existing.externalRef,
           headSha: change.headSha !== undefined ? change.headSha : existing.headSha,
           errorClass: change.errorClass !== undefined ? change.errorClass : existing.errorClass,
-          lastObservationId:
-            change.lastObservationId !== undefined ? change.lastObservationId : existing.lastObservationId,
           slotId: closing ? null : existing.slotId,
         };
         world.runs.set(existing.id, next);
@@ -515,11 +494,7 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
             change.cancelRequestedAt !== undefined ? change.cancelRequestedAt : existing.cancelRequestedAt,
           externalRef: change.externalRef !== undefined ? change.externalRef : existing.externalRef,
           nudges: nudged ? existing.nudges + 1 : existing.nudges,
-          lastObservationId: nudged
-            ? change.nudgeObservationId!
-            : change.lastObservationId !== undefined
-              ? change.lastObservationId
-              : existing.lastObservationId,
+          lastObservationId: nudged ? change.nudgeObservationId! : existing.lastObservationId,
         });
         break;
       }
@@ -528,13 +503,7 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
         if (existing === undefined) throw new Error(`move_card_stage referenced unknown card ${change.cardId}`);
         const closedAt =
           change.toStage === "done" || change.toStage === "dropped" ? (existing.closedAt ?? change.at) : null;
-        world.cards.set(existing.id, { ...existing, stage: change.toStage, waitingOn: change.waitingOn, closedAt });
-        break;
-      }
-      case "set_card_waiting": {
-        const existing = world.cards.get(change.cardId);
-        if (existing === undefined) throw new Error(`set_card_waiting referenced unknown card ${change.cardId}`);
-        world.cards.set(existing.id, { ...existing, waitingOn: change.waitingOn });
+        world.cards.set(existing.id, { ...existing, stage: change.toStage, closedAt });
         break;
       }
       case "set_card_hold": {
@@ -606,17 +575,7 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
           world.needsOwner.set(existing.id, {
             ...existing,
             resolvedAt: Math.max(change.at, existing.openedAt),
-            resolution: change.resolution,
           });
-          if (
-            existing.cardId !== null &&
-            ((existing.kind === "attempts_used" && change.resolution === "one_more_attempt") ||
-              (existing.kind === "fix_rounds_used" && change.resolution === "one_more_round") ||
-              (existing.kind === "run_failed" && change.resolution === "retry") ||
-              (existing.kind === "run_overdue" && change.resolution === "cancel_and_retry"))
-          ) {
-            world.ownerGrantedExtra.add(existing.cardId);
-          }
         }
         break;
       }
@@ -701,7 +660,6 @@ export function shuffleCardView(view: CardView, rng: Rng): CardView {
     runs: rng.shuffle(view.runs),
     findings: rng.shuffle(view.findings),
     openNeedsOwner: rng.shuffle(view.openNeedsOwner),
-    ...(view.resolvedNeedsOwner !== undefined ? { resolvedNeedsOwner: rng.shuffle(view.resolvedNeedsOwner) } : {}),
     dependencies: rng.shuffle(view.dependencies),
     batch:
       view.batch === null
@@ -710,10 +668,6 @@ export function shuffleCardView(view: CardView, rng: Rng): CardView {
             ...view.batch,
             members: rng.shuffle(view.batch.members),
             openNeedsOwner: rng.shuffle(view.batch.openNeedsOwner),
-            ...(view.batch.resolvedNeedsOwner !== undefined
-              ? { resolvedNeedsOwner: rng.shuffle(view.batch.resolvedNeedsOwner) }
-              : {}),
-            ...(view.batch.openRuns !== undefined ? { openRuns: rng.shuffle(view.batch.openRuns) } : {}),
           },
   };
 }
@@ -1180,7 +1134,7 @@ export function applyFactToWorld(
     target.kind === "card"
       ? buildCardView(world, target.id)
       : target.kind === "batch"
-        ? buildBatchView(world, target.id, fact.kind === "BatchCommand" && "cardId" in fact ? fact.cardId : undefined)
+        ? buildBatchView(world, target.id)
         : buildHostView(world, target.id);
   const cardBefore = target.kind === "card" ? { ...world.cards.get(target.id)! } : null;
   const result = apply(view, fact, now, policy);

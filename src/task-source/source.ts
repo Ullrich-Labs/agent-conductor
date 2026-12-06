@@ -29,16 +29,25 @@ export interface TaskIssueUnavailable {
   reason: "not_found" | "forbidden" | "gone" | "transferred";
 }
 
+/** An open pull request whose commits include `commit`: the replacement for a card's closed pull request. */
+export interface TaskPullRequestForCommit extends TaskPullRequest {
+  commit: string;
+}
+
 export interface TaskSourceBatch {
   cursor: TaskCursor;
   issues: readonly TaskIssue[];
   unavailable: readonly TaskIssueUnavailable[];
   pullRequests: readonly TaskPullRequest[];
+  /** For `TaskTargets.headCommits`: the open pull request found for each commit, if any. */
+  replacements?: readonly TaskPullRequestForCommit[];
 }
 
 export interface TaskTargets {
   issues: readonly number[];
   pullRequests: readonly number[];
+  /** Head commits of cards that have a head but no pull request (after "continue with a new pull request"). */
+  headCommits?: readonly string[];
 }
 
 export interface TaskSource {

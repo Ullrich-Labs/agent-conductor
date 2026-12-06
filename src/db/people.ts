@@ -16,6 +16,8 @@ export interface NeedsOwnerRow {
   resolution: string | null;
   resolved_by: number | null;
   created_at: number;
+  /** The run the entry is about (rule 22), or null. */
+  run_id: number | null;
 }
 
 export interface OwnerActionRow {
@@ -37,6 +39,8 @@ export type NewNeedsOwner = NeedsOwnerSubject & {
   options?: unknown;
   /** The event that caused the entry. One entry per cause (rule 16). */
   cause_event_id: number;
+  /** The run of the card the entry is about (rule 22): an owner grant counts for its kind, in its step. */
+  run_id?: number | null;
 };
 
 /** Opens a "needs you" entry for a card or a batch. */
@@ -44,8 +48,8 @@ export function openNeedsOwner(db: Db, entry: NewNeedsOwner, at: number): number
   return insert(
     db,
     `INSERT INTO needs_owner (card_id, batch_id, kind, reason, recommended_action, options, cause_event_id,
-                              opened_at, created_at)
-     VALUES (:card_id, :batch_id, :kind, :reason, :recommended_action, :options, :cause_event_id, :at, :at)`,
+                              opened_at, created_at, run_id)
+     VALUES (:card_id, :batch_id, :kind, :reason, :recommended_action, :options, :cause_event_id, :at, :at, :run_id)`,
     {
       card_id: entry.card_id ?? null,
       batch_id: entry.batch_id ?? null,
@@ -54,6 +58,7 @@ export function openNeedsOwner(db: Db, entry: NewNeedsOwner, at: number): number
       recommended_action: entry.recommended_action ?? null,
       options: json(entry.options),
       cause_event_id: entry.cause_event_id,
+      run_id: entry.run_id ?? null,
       at,
     },
   );
@@ -82,6 +87,13 @@ export function getNeedsOwner(db: Db, id: number): NeedsOwnerRow | undefined {
 /** Open entries, oldest first. */
 export function listOpenNeedsOwner(db: Db): NeedsOwnerRow[] {
   return all<NeedsOwnerRow>(db, "SELECT * FROM needs_owner WHERE resolved_at IS NULL ORDER BY id");
+}
+
+/** All entries of a card or a batch, open and resolved, oldest first (the engine view counts owner grants). */
+export function listNeedsOwnerFor(db: Db, subject: NeedsOwnerSubject): NeedsOwnerRow[] {
+  return subject.card_id !== undefined
+    ? all<NeedsOwnerRow>(db, "SELECT * FROM needs_owner WHERE card_id = :id ORDER BY id", { id: subject.card_id })
+    : all<NeedsOwnerRow>(db, "SELECT * FROM needs_owner WHERE batch_id = :id ORDER BY id", { id: subject.batch_id });
 }
 
 /** Open entries of a card or a batch, oldest first. */

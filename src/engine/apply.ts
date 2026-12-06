@@ -19,7 +19,6 @@ import {
   wantOf,
 } from "./want.ts";
 import type {
-  AgentKind,
   ApplyResult,
   BatchCardState,
   BatchCommand,
@@ -197,9 +196,14 @@ class Draft {
    * the change is recorded whatever the clock says (E18), and the same fact again is superseded (E9).
    */
   renewDeadline(run: DraftRun, timeout: Ms): void {
+    this.runSet(run, { deadline_at: this.laterDeadline(run, timeout) });
+  }
+
+  /** `timeout` after the later of now and the run's deadline; always after the deadline that passed. */
+  laterDeadline(run: DraftRun, timeout: Ms): Ms {
     const current = run.deadline_at ?? this.now;
     const next = Math.max(this.now, current) + Math.max(timeout, 0);
-    this.runSet(run, { deadline_at: next > current ? next : current + 1 });
+    return next > current ? next : current + 1;
   }
 
   outbox(
@@ -235,7 +239,7 @@ class Draft {
   failRun(run: DraftRun, errorClass: string, entry: boolean, extra: RunFields = {}): void {
     const cancelling = run.cancel_requested_at !== null;
     this.runState(run, "failed", { ...extra, error_class: errorClass });
-    if (entry && !cancelling) this.openNeed("run_failed", `run ${run.kind} failed: ${errorClass}`, this.runScope(run.kind));
+    if (entry && !cancelling) this.openNeed("run_failed", `run ${run.kind} failed: ${errorClass}`, runScope(run));
   }
 
   /** An agent that is gone: cancelled if a cancel was asked for, else failed with an automatic retry. */
@@ -270,16 +274,9 @@ class Draft {
     if (openNeedsOf(this.needs).some((n) => n.kind === kind)) return false;
     const ref = this.newRef();
     const options = [...NEED_OPTIONS[kind]];
-    this.needs.push({ id: ref, card_id: this.card.id, batch_id: null, kind, options, resolved_at: null, resolution: null, ...scope });
+    this.needs.push({ id: ref, card_id: this.card.id, batch_id: null, kind, options, resolved_at: null, resolution: null, opened_at: this.now, ...scope });
     this.changes.push({ type: "need_open", ref, card_id: this.card.id, batch_id: null, kind, reason, options, ...scope, at: this.now });
     return true;
-  }
-
-  /** The run kind an entry is about and the card's latest run: an owner grant counts for that kind and step. */
-  runScope(kind: RunKind): NeedScope {
-    if (kind !== "work" && kind !== "review" && kind !== "fix") return {};
-    const last = this.runs.reduce((max, r) => (r.id > max ? r.id : max), 0);
-    return { run_kind: kind, last_run_id: last };
   }
 
   openBatchNeed(kind: NeedKind, reason: string): boolean {
@@ -323,6 +320,12 @@ class Draft {
     this.changes.push({ type: "card_pr", card_id: card.id, pr_number: prNumber, head_sha: headSha });
     card.pr_number = prNumber;
     card.head_sha = headSha;
+    if (prNumber !== null) {
+      // A known pull request settles the entries that waited for one: it now decides (E10).
+      for (const n of openNeedsOf(this.needs)) {
+        if (n.kind === "awaiting_pr" || n.kind === "task_closed") this.resolveNeed(n, "pr_found", null);
+      }
+    }
   }
 
   /** The card ends (done or dropped): open runs get a cancel request, entries about its progress close. */
@@ -362,11 +365,30 @@ class Draft {
 
   // Final pass ------------------------------------------------------------------------------------------------------------
 
-  /** Each dropped dependency the owner has not waived asks the owner; a waiver covers only the cards it names. */
+  /**
+   * A dropped dependency the owner has not waived asks the owner, in every stage that waits for work (`up_next`,
+   * `working`): dependencies hold back work only (E4).
+   */
   checkDroppedDependencies(): void {
-    if (this.card === null || this.stage !== "up_next") return;
+    if (this.card === null || this.stage === null || needOfStage(this.stage) !== "work") return;
     const dropped = unwaivedDropped(this.view());
-    if (dropped.length > 0) this.openNeed("blocked", `dependency dropped: ${dropped.join(", ")}`, { dependency_ids: dropped });
+    if (dropped.length > 0) this.openNeed("blocked", `dependency dropped: ${dropped.join(", ")}`);
+  }
+
+  /**
+   * "Remove the dependency": waives the dropped dependencies the entry was about, those closed by the time it
+   * opened (rule 21). One dropped later is not covered and asks again.
+   */
+  waiveDropped(need: NeedInfo): void {
+    const card = this.card;
+    if (card === null) return;
+    for (const dep of this.dependencies) {
+      if (dep.stage !== "dropped" || dep.waived === true) continue;
+      const closed = dep.closed_at ?? null;
+      if (closed !== null && need.opened_at !== undefined && closed > need.opened_at) continue;
+      this.changes.push({ type: "dependency_waive", card_id: card.id, depends_on_card_id: dep.card_id, at: this.now });
+      dep.waived = true;
+    }
   }
 
   heldByDecision(): boolean {
@@ -392,8 +414,9 @@ class Draft {
     ) {
       const used = exhaustion(this.view(), need, this.policy);
       if (used !== null) {
+        const lastTry = this.runs.reduce<RunInfo | undefined>((found, r) => (r.kind === need && r.id > (found?.id ?? 0) ? r : found), undefined);
         this.openNeed(used, `${need}: ${used === "fix_rounds_used" ? "fix rounds" : "attempts"} used up`,
-          used === "attempts_used" ? this.runScope(need) : {});
+          lastTry === undefined ? {} : runScope(lastTry));
       }
     }
 
@@ -444,7 +467,12 @@ class Draft {
 type Outcome = NoChangeReason | null;
 
 /** What a new entry is about (see `NeedInfo`). */
-type NeedScope = { dependency_ids?: number[]; run_kind?: AgentKind; last_run_id?: number };
+type NeedScope = { run_id?: number };
+
+/** The run an entry is about (`needs_owner.run_id`); a run reserved in the same list has no id yet. */
+function runScope(run: DraftRun): NeedScope {
+  return run.id > 0 ? { run_id: run.id } : {};
+}
 
 export function apply(view: View, fact: Fact, now: Ms, policy: Policy): ApplyResult {
   const d = new Draft(canonical(view), fact, now, policy);
@@ -568,9 +596,12 @@ function runFact(d: Draft, fact: RunFact): Outcome {
       const obs = { last_observation_id: fact.observation_id };
       if (fact.status === "errored") d.failRun(run, "errored", true, obs);
       else if (fact.status === "gone") d.goneRun(run, obs);
-      else if (run.state !== "running") d.confirmRunning(run, run.external_ref, obs);
-      else if (fact.status === "active" || run.cancel_requested_at !== null) d.runSet(run, obs);
+      else if (run.state !== "running" && (fact.status === "active" || run.cancel_requested_at !== null)) {
+        d.confirmRunning(run, run.external_ref, obs);
+      } else if (fact.status === "active" || run.cancel_requested_at !== null) d.runSet(run, obs);
       else if (run.nudges < policy.max_nudges) {
+        // An idle agent of a run still starting or unclear is running too, and gets the same reminder.
+        if (run.state !== "running") d.confirmRunning(run, run.external_ref, obs);
         // Idle without a report: one reminder per idle observation, up to max_nudges.
         d.changes.push({ type: "run_nudge", run_id: run.id, observation_id: fact.observation_id });
         run.nudges += 1;
@@ -595,7 +626,8 @@ function runFact(d: Draft, fact: RunFact): Outcome {
           d.runState(run, "cancelled", { error_class: "not_sent" });
           break;
         case "starting":
-          d.runState(run, "unknown", { deadline_at: d.now + policy.deadlines.unknown });
+          // Strictly after the passed deadline, so the same fact again is superseded (E9).
+          d.runState(run, "unknown", { deadline_at: d.laterDeadline(run, policy.deadlines.unknown) });
           d.openNeed("start_unclear", `${run.kind}: start unclear`);
           break;
         case "unknown":
@@ -608,7 +640,7 @@ function runFact(d: Draft, fact: RunFact): Outcome {
             d.openNeed("cancel_unclear", `${run.kind}: cancel not confirmed`);
             d.renewDeadline(run, policy.deadlines.cancel);
           } else {
-            d.openNeed("run_overdue", `${run.kind}: over time`, d.runScope(run.kind));
+            d.openNeed("run_overdue", `${run.kind}: over time`, runScope(run));
             d.renewDeadline(run, d.runningTimeout(run.kind));
           }
       }
@@ -732,6 +764,8 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
   }
   if (fact.state === "open") {
     for (const n of openNeedsOf(d.needs)) if (n.kind === "pr_closed") d.resolveNeed(n, "pr_reopened", null);
+    // A replacement pull request at the approved head (after "continue with a new pull request"): ready again.
+    if (d.stage === "merge") d.openNeed("ready_to_merge", "review approved");
   } else {
     d.openNeed("pr_closed", `pull request ${fact.number} closed without a merge`);
   }
@@ -760,7 +794,15 @@ function taskChanged(d: Draft, fact: Extract<Fact, { type: "TaskChanged" }>): Ou
       d.dependencies.push({ card_id: dep.card_id, stage: dep.stage });
     }
   }
-  if (fact.closed && card.pr_number === null) d.end("dropped", "task_closed");
+  if (fact.closed && card.pr_number === null) {
+    // Without a known pull request: a card with no work in flight is dropped. One with work in flight asks the owner
+    // (a pull request may exist that the task source has not seen yet); a "wait" decision is not asked again.
+    const inFlight = d.stage !== "up_next" || openRunOf(d.runs) !== undefined;
+    if (!inFlight) d.end("dropped", "task_closed");
+    else if (!d.needs.some((n) => n.kind === "task_closed" && n.resolution === "wait_for_pr")) {
+      d.openNeed("task_closed", "task closed before a pull request was seen");
+    }
+  }
   d.checkDroppedDependencies();
   return null;
 }
@@ -806,10 +848,20 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
       }
       break;
     case "pr_closed":
-      // A new pull request from the same branch replaces the closed one: the number is freed for it, the head and
-      // the stage stay (E13 allows no move back to `working`). The task source attaches the replacement when it
-      // observes it; a different head there voids an approval like any head change (engine-notes.md).
-      if (option === "continue_new_pr" && d.card !== null && !isFinalStage(d.stage!)) d.setPr(null, d.card.head_sha);
+      // A new pull request from the same branch replaces the closed one: the number is freed, head and stage stay
+      // (E13 allows no move back to `working`). In `merge` the approval waits on an `awaiting_pr` entry; elsewhere
+      // the card goes on. The task source reports the pull request it finds for the card's head (engine.md 5).
+      if (option === "continue_new_pr" && d.card !== null && !isFinalStage(d.stage!)) {
+        d.setPr(null, d.card.head_sha);
+        if (d.stage === "merge") {
+          // Nothing to merge until the replacement exists: the owner opens it, the task source reports it.
+          for (const n of openNeedsOf(d.needs)) if (n.kind === "ready_to_merge") d.resolveNeed(n, "pr_replaced", null);
+          d.openNeed("awaiting_pr", "waiting for a new pull request from the same branch");
+        }
+      }
+      break;
+    case "blocked":
+      if (option === "remove_dependency") d.waiveDropped(need);
       break;
     default:
       if (option === "hold") d.holdChosen = true;
@@ -869,12 +921,13 @@ function batchCommand(d: Draft, fact: BatchCommand): Outcome {
       return null;
     }
     case "remove": {
+      // A batch command: the batch's members and open runs decide; the card, when in the view, must match.
       const card = d.card;
       if (!isId(fact.card_id)) return "invalid";
-      if (card === null || card.id !== fact.card_id) return "no_card";
-      const member = unfinished().find((m) => m.card_id === card.id);
+      if (card !== null && card.id !== fact.card_id) return "no_card";
+      const member = unfinished().find((m) => m.card_id === fact.card_id);
       if (member === undefined) return "not_member";
-      if (openRunOf(d.runs) !== undefined || batch.open_runs.some((r) => r.card_id === card.id)) return "open_run";
+      if ((card !== null && openRunOf(d.runs) !== undefined) || batch.open_runs.some((r) => r.card_id === fact.card_id)) return "open_run";
       d.memberState(member, "removed");
       if (d.membership?.id === member.id) d.membership = null;
       d.finishBatchIfEmpty();

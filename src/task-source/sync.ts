@@ -61,6 +61,7 @@ export async function syncProjectTasks(
         (observation?.removed === undefined && observation?.state !== "closed") ? [number] : [];
     }),
     pullRequests: cards.flatMap((card) => card.pr_number === null || card.stage === "done" ? [] : [card.pr_number]),
+    headCommits: cards.flatMap((card) => awaitsPullRequest(card) ? [card.head_sha!] : []),
   });
 
   return transaction(db, () => {
@@ -86,13 +87,22 @@ export async function syncProjectTasks(
       const card = findCardBySource(db, projectId, String(access.number));
       if (card !== undefined && syncIssueAccess(db, card, access.reason, at, report)) issueWritten = true;
     }
+    const observePull = (card: CardRow, pull: TaskPullRequest) => {
+      const observation = JSON.stringify([pull.number, pull.state, pull.headSha]);
+      if (card.task_pull_request === observation) return;
+      updateCardTaskPullRequest(db, card.id, observation);
+      report({ kind: "PullRequestObserved", cardId: card.id, ...pull });
+    };
     for (const pull of batch.pullRequests) {
       const card = findCardByPullRequest(db, projectId, pull.number);
       if (card === undefined || card.stage === "done") continue;
-      const observation = JSON.stringify([pull.number, pull.state, pull.headSha]);
-      if (card.task_pull_request === observation) continue;
-      updateCardTaskPullRequest(db, card.id, observation);
-      report({ kind: "PullRequestObserved", cardId: card.id, ...pull });
+      observePull(card, pull);
+    }
+    // A replacement pull request attaches to the card whose head it contains; the engine stores its number.
+    for (const { commit, ...pull } of batch.replacements ?? []) {
+      for (const card of listProjectCards(db, projectId)) {
+        if (awaitsPullRequest(card) && card.head_sha === commit) observePull(card, pull);
+      }
     }
 
     if (issueWritten || facts.length > 0 || project.task_cursor !== JSON.stringify(batch.cursor)) {
@@ -100,6 +110,11 @@ export async function syncProjectTasks(
     }
     return facts;
   });
+}
+
+/** A card with a head commit but no pull request, past `up_next` and not ended: its pull request was replaced. */
+function awaitsPullRequest(card: CardRow): boolean {
+  return card.pr_number === null && card.head_sha !== null && !["up_next", "done", "dropped"].includes(card.stage);
 }
 
 function storedIssue(card: CardRow): StoredTaskIssue | null {

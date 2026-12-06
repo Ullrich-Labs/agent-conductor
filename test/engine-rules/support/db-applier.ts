@@ -15,7 +15,6 @@ import {
   getInstallationId,
   getOpenLease,
   getOpenStageInterval,
-  getRunByLaunchKey,
   insertBatch,
   insertCard,
   insertHost,
@@ -39,7 +38,6 @@ import {
   setCardHold,
   setCardPullRequest,
   setCardStage,
-  setCardWaitingOn,
   setHostEnabled,
   SLOT_RUN_KINDS,
   transaction,
@@ -51,7 +49,6 @@ import {
   type RunRow,
   type SlotLeaseRow,
 } from "../../../src/db/index.ts";
-import { toEngineSha } from "./adapter.ts";
 import type { Change, Fact } from "./contract.ts";
 import type { WorldSetup } from "./world.ts";
 
@@ -205,7 +202,7 @@ export function commitChangesToDb(
               runtime: change.runtime,
               model: change.model,
               effort: change.effort,
-              base_sha: toEngineSha(change.baseSha),
+              base_sha: change.baseSha,
             },
             now,
             change.cause,
@@ -229,11 +226,10 @@ export function commitChangesToDb(
           const dbRunId = ctx.runIds.get(change.runId)!;
           transitionRun(ctx.db, dbRunId, change.toState, change.at, change.cause, {
             ...(change.externalRef !== undefined ? { external_ref: change.externalRef } : {}),
-            ...(change.headSha !== undefined ? { head_sha: toEngineSha(change.headSha) } : {}),
+            ...(change.headSha !== undefined ? { head_sha: change.headSha } : {}),
             ...(change.deadlineAt !== undefined ? { deadline_at: change.deadlineAt } : {}),
             ...(change.result !== undefined ? { result: change.result } : {}),
             ...(change.errorClass !== undefined ? { error_class: change.errorClass } : {}),
-            ...(change.lastObservationId !== undefined ? { last_observation_id: change.lastObservationId } : {}),
           });
           break;
         }
@@ -246,12 +242,10 @@ export function commitChangesToDb(
             deadline_at?: number | null;
             cancel_requested_at?: number | null;
             external_ref?: string | null;
-            last_observation_id?: string | null;
           } = {};
           if (change.deadlineAt !== undefined) patch.deadline_at = change.deadlineAt;
           if (change.cancelRequestedAt !== undefined) patch.cancel_requested_at = change.cancelRequestedAt;
           if (change.externalRef !== undefined) patch.external_ref = change.externalRef;
-          if (change.lastObservationId !== undefined) patch.last_observation_id = change.lastObservationId;
           updateRun(ctx.db, dbRunId, patch);
           break;
         }
@@ -264,11 +258,6 @@ export function commitChangesToDb(
             actor: "engine",
             cause: change.cause,
           });
-          break;
-        }
-        case "set_card_waiting": {
-          const dbCardId = ctx.cardIds.get(change.cardId)!;
-          setCardWaitingOn(ctx.db, dbCardId, change.waitingOn, change.at);
           break;
         }
         case "set_card_hold": {
@@ -285,7 +274,7 @@ export function commitChangesToDb(
           const dbCardId = ctx.cardIds.get(change.cardId)!;
           setCardPullRequest(ctx.db, dbCardId, {
             pr_number: change.prNumber,
-            head_sha: toEngineSha(change.headSha),
+            head_sha: change.headSha,
           });
           break;
         }
@@ -356,12 +345,7 @@ export function commitChangesToDb(
         }
         case "enqueue_outbox": {
           const dk = change.dedupeKey;
-          const dbRunId =
-            change.runId !== null
-              ? (ctx.runIds.get(change.runId) ?? null)
-              : change.launchKey != null
-                ? (getRunByLaunchKey(ctx.db, change.launchKey)?.id ?? null)
-                : null;
+          const dbRunId = change.runId !== null ? (ctx.runIds.get(change.runId) ?? null) : null;
           const dbCardId = change.cardId !== null ? (ctx.cardIds.get(change.cardId) ?? null) : null;
           enqueueOutbox(
             ctx.db,

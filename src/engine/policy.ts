@@ -39,10 +39,12 @@ export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
   blocked: ["remove_dependency", "drop"],
   cannot_place: ["change_settings", "hold"],
   batch_stuck: [],
+  awaiting_pr: ["open_pr_on_github", "drop"],
+  task_closed: ["wait_for_pr", "drop"],
 };
 
 /** Options that are links in the screen; deciding them is refused. */
-export const LINK_OPTIONS: readonly string[] = ["merge_on_github", "change_settings"];
+export const LINK_OPTIONS: readonly string[] = ["merge_on_github", "change_settings", "open_pr_on_github"];
 
 /** Resolutions that allow one more try of a kind beyond `max_attempts`. */
 export const ATTEMPT_GRANTS: readonly (readonly [NeedKind, string])[] = [

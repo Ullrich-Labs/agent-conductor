@@ -48,6 +48,9 @@ Rules for all four functions:
 - Every input has a defined result. A fact that does not fit the current state returns "no change" with a reason
   code. The functions never throw on valid data.
 - The output never asks for a write that the database of task 3 would refuse.
+- The loop builds every view from tables, never from the event log (data model, "the log is a record"): the
+  consumed observations of a run (`run_observation`), the waived dependencies (`card_dependency.waived_at`), and
+  the run each "needs you" entry is about (`needs_owner.run_id`, which scopes an owner grant to a kind and step).
 
 `apply` returns changes from a closed list: move a run to a state, move a card to a stage, set or clear a hold, set
 card fields (pull request, head commit), add findings or mark them fixed, open or resolve a "needs you" entry, add
@@ -99,7 +102,7 @@ Rules for facts:
 | State | Meaning | Leaves on | When the deadline passes |
 |---|---|---|---|
 | `reserved` | The run row, its slot and the start request are stored. Nothing was sent. | `StartSending` → `starting` | → `cancelled`. Safe, because nothing was sent. The card wants again. |
-| `starting` | The request is being sent. | `StartConfirmed` → `running`. `StartRefused` → `failed`. `StartUnclear` → `unknown`. | → `unknown`, opens the `start_unclear` entry and sets the lookup deadline, all in the same list of changes |
+| `starting` | The request is being sent. | `StartConfirmed` → `running`. `StartRefused` → `failed`. `StartUnclear` → `unknown`. | → `unknown`, opens the `start_unclear` entry and sets the lookup deadline, all in the same list of changes. Every new deadline after a passed one lies after it (`unknown` timeout from the later of now and the passed deadline), so the same fact again is superseded (E9). |
 | `unknown` | Sent, answer unclear. Keeps its slot. | `LookupFound` → `running`, or closed if it has ended. `LookupNotFound` → `failed`. | "Needs you" entry and a new deadline. **Never a second start.** |
 | `running` | The agent works. | `RunReported` → `succeeded`. `RunObserved` `errored` or `gone` → `failed`. `CancelConfirmed` → `cancelled`. | "Needs you" entry and a new deadline. |
 | `succeeded`, `failed`, `cancelled` | Closed. | Nothing. | No deadline. |
@@ -114,11 +117,12 @@ Rules for facts:
   `LookupNotFound`, a `reserved` run that ran out of time) and for a run that is `gone`, up to `max_attempts` for
   that kind. A retry prefers another server than the failed or cancelled try before it, and takes the same server
   only when no other has a free slot. Every other failure opens a `run_failed` entry.
-- **Observations carry a stable id.** The core stores the id of the last `RunObserved` it consumed on the run, and
-  the loop gives `apply` every id already consumed for the run (from the audit log of its facts), so a replayed
-  observation changes nothing, also after a newer one (E9). The reminder count below moves only on a new id.
-- **No report.** When a running agent is observed `idle` without a report, the core sends one reminder and counts it
-  on the run. At `max_nudges`, the next `idle` closes the run as `failed` with the class `no_report` and opens a
+- **Observations carry a stable id.** Every change that stores a `RunObserved` id on the run (`last_observation_id`)
+  also stores it in `run_observation` (data model rule 23), and the loop gives `apply` every id of that table for
+  the run, so a replayed observation changes nothing, also after a newer one (E9). The reminder count below moves
+  only on a new id.
+- **No report.** When an agent is observed `idle` without a report, the core sends one reminder and counts it on
+  the run; a run still `starting` or `unknown` is `running` from that observation on. At `max_nudges`, the next `idle` closes the run as `failed` with the class `no_report` and opens a
   `run_failed` entry. The work may exist, so there is no automatic retry.
 - **Cancel.** A cancel request is stored on the run with a short deadline, and an outbox row asks the runtime. The
   run closes on `CancelConfirmed` or `RunObserved` `gone`. A `reserved` run closes at once. For a run in `starting`
@@ -148,8 +152,11 @@ back only on the two negative facts named in the table.
 - **Fix rounds** are counted as `fix` run rows of the card, never by time. When a `changes` verdict arrives and
   `max_fix_rounds` is used up, the card gets a "needs you" entry instead of another round.
 - **Tries** (`max_attempts`) are counted per step: the runs of the kind since the card's last succeeded run that
-  moved it. A succeeded run that did not move it (a verdict for an older commit, a fix with the same head) is a
-  try of the step, not its end. An owner's grant of one more try counts for the kind and step it was given in.
+  moved it. A succeeded run that did not move it is a try of the step, not its end; it keeps the run's budget by
+  one of three error classes on the succeeded run: `stale_commit` (a verdict for an older commit), `same_head` (a
+  fix that left the head unchanged) and `stage_moved` (a report that arrived after the card left the run's stage).
+  An owner's grant of one more try ("retry", "one more attempt", "cancel and retry") counts for the kind of the
+  run its entry is about (`needs_owner.run_id`) and only while that run's step lasts.
 - **A fix goes back to the worker.** The `fix` run points to the `work` run as its parent. If that agent still
   exists, the fix is a message to it and needs a slot on its server. If the agent is gone or its server is switched
   off, a new agent gets the findings.
@@ -163,16 +170,24 @@ back only on the two negative facts named in the table.
   closes the run as `failed` with the class `pr_conflict` and opens a `run_failed` entry. The loop tells `apply`
   which card has the number (the database holds one card per number and project).
 - **Continue with a new pull request** (`pr_closed` entry) frees the closed pull request's number and keeps the
-  head commit and the stage: E13 allows no move back to `working`. The replacement is attached when the task
-  source observes it; at another head commit it voids an approval like any head change.
-- **Task closed.** With a pull request: no change, the pull request decides. Without one: `dropped`, and open runs
-  get a cancel request. A `merged` fact and a `closed` task therefore end in `done` in either order **once the card
-  has a pull request**. Without one, a `closed` task first ends in `dropped`, and a later `merged` changes nothing
-  (E13: `dropped` never changes); `merged` first ends in `done`. The task source therefore observes a pull request's
-  merge before it reports the task closed.
+  head commit and the stage: E13 allows no move back to `working`. In `merge` the "ready to merge" entry closes
+  (nothing to merge yet) and an `awaiting_pr` entry opens: the owner opens the new pull request on GitHub. In other
+  stages the card goes on. **What the task source produces:** for every card with a head commit, no pull request
+  number and a stage past `up_next` that is not final, it looks up the open pull requests that contain the head
+  commit (GitHub: `GET /repos/{repo}/commits/{head}/pulls`) and reports
+  `PullRequestObserved(card, number, state = open, head commit of that pull request)` for the newest one. `apply`
+  stores the number and closes `awaiting_pr`; in `merge` at the same head the "ready to merge" entry opens again,
+  at another head the approval is void and the card moves to `review` like any head change. From then on the pull
+  request is followed by its number.
+- **Task closed.** With a pull request: no change, the pull request decides, so `merged` and a closed task end in
+  `done` in either order (E10). **Narrow exception, without a pull request:** a card with no work in flight (still
+  in `up_next`, no open run) is `dropped`. A card with work in flight is not dropped silently: a `task_closed`
+  entry asks the owner (wait for the pull request; drop). A pull request reported meanwhile closes the entry and
+  decides (a later `merged` ends in `done`); "wait" is not asked again; "drop" drops the card and cancels its runs.
 - **A dependency that is `dropped`** gives the waiting card the hold `owner` and a "needs you" entry of kind
-  `blocked` naming the dropped dependencies. "Remove the dependency" waives exactly those; a dependency dropped
-  later opens a new entry.
+  `blocked`, in every stage that waits for work (`up_next`, and `working` for a retry). "Remove the dependency"
+  waives the dependencies that were dropped when the entry opened (`card_dependency.waived_at`); a dependency
+  dropped later opens a new entry.
 
 Holds and "needs you":
 
@@ -192,6 +207,8 @@ Holds and "needs you":
 | `fix_rounds_used` | `max_fix_rounds` reached | One more round; hold; drop |
 | `pr_closed` | Pull request closed without a merge | Drop; continue with a new pull request |
 | `blocked` | A dependency was dropped, or would form a cycle | Remove the dependency; drop |
+| `awaiting_pr` | "Continue with a new pull request" in `merge` | Open the pull request on GitHub (the entry closes when the task source reports it); drop |
+| `task_closed` | The task was closed while work is in flight and no pull request is known | Wait for the pull request; drop |
 | `cannot_place` | No server can ever take this run | Change servers or rules; hold |
 | `batch_stuck` | A running batch cannot move (section 7) | Shows the reasons |
 
@@ -275,7 +292,7 @@ every step of a random sequence of facts and passes.
 | E7 | No `work` grant takes a slot that a grantable `fix` could have used, and no `review` or `work` grant uses the last place under a batch limit while a `fix` of that batch is grantable. |
 | E8 | The same input gives the same output, also when the input lists are shuffled. |
 | E9 | Applying a fact twice equals applying it once. A fact about a closed run changes nothing. |
-| E10 | `merged` and "task closed" end in `done` in either order, once the card has a pull request (section 5). `StartConfirmed` after `StartUnclear` ends in `running` with no second run. |
+| E10 | `merged` and "task closed" end in `done` in either order. `StartConfirmed` after `StartUnclear` ends in `running` with no second run. |
 | E11 | No sequence of `DeadlinePassed` facts closes an `unknown` run or leads to a second run for its card. |
 | E12 | No silent stall: a `running` batch always has an open run with a deadline, a possible grant, an open "needs you" entry, or it becomes `done` in this step. A want waiting for a slot held by another batch's run is a possible grant. |
 | E13 | A card moves forward only as section 5 lists. It moves back only from `review` to `fix` (verdict `changes`), from `merge` to `review` (head commit changed) and from `merge` to `fix` (the owner sends it back). `done` and `dropped` never change. |

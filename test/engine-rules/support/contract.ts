@@ -146,7 +146,6 @@ export interface CardSnapshot {
   readonly headSha: string | null;
   readonly orderKey: number;
   readonly closedAt: number | null;
-  readonly waitingOn?: WaitingOn | null;
 }
 
 export interface RunSnapshot {
@@ -193,7 +192,6 @@ export interface NeedsOwnerSnapshot {
   readonly options: readonly OwnerDecisionOption[];
   readonly openedAt: number;
   readonly resolvedAt: number | null;
-  readonly resolution?: string | null;
 }
 
 export interface DependencySnapshot {
@@ -217,8 +215,6 @@ export interface BatchContext {
   readonly parallelLimit: number;
   readonly members: readonly BatchMemberSnapshot[];
   readonly openNeedsOwner: readonly NeedsOwnerSnapshot[];
-  readonly resolvedNeedsOwner?: readonly NeedsOwnerSnapshot[];
-  readonly openRuns?: readonly RunSnapshot[];
 }
 
 export interface HostSnapshot {
@@ -233,7 +229,6 @@ export interface CardView {
   readonly runs: readonly RunSnapshot[];
   readonly findings: readonly FindingSnapshot[];
   readonly openNeedsOwner: readonly NeedsOwnerSnapshot[];
-  readonly resolvedNeedsOwner?: readonly NeedsOwnerSnapshot[];
   readonly dependencies: readonly DependencySnapshot[];
   readonly dependencyGraph?: ReadonlyMap<number, readonly number[]>;
   readonly membership: BatchMemberSnapshot | null;
@@ -293,10 +288,6 @@ export interface RunWant {
   readonly agentAlive: boolean;
   readonly dependenciesDone: boolean;
   readonly waitingOn: WaitingOn;
-  readonly launchKey?: string;
-  readonly baseSha?: string | null;
-  readonly agentRef?: string | null;
-  readonly findings?: readonly number[];
 }
 
 export interface OwnerWant {
@@ -454,14 +445,12 @@ export interface HostChangedFact {
 export interface GrantedFact {
   readonly kind: "Granted";
   readonly cardId: number;
-  readonly batchId?: number;
   readonly runKind: ActiveRunKind;
   readonly slotId: number;
   readonly hostId: number;
   readonly parentRunId: number | null;
   readonly attempt: number;
   readonly launchKey: string;
-  readonly agentRef?: string | null;
   readonly runtime: string;
   readonly model: string;
   readonly effort: string;
@@ -530,7 +519,6 @@ export interface TransitionRunChange {
   readonly deadlineAt?: number | null;
   readonly result?: unknown;
   readonly errorClass?: string | null;
-  readonly lastObservationId?: string | null;
 }
 
 export interface UpdateRunChange {
@@ -540,14 +528,6 @@ export interface UpdateRunChange {
   readonly cancelRequestedAt?: number | null;
   readonly externalRef?: string | null;
   readonly nudgeObservationId?: string | null;
-  readonly lastObservationId?: string | null;
-}
-
-export interface SetCardWaitingChange {
-  readonly kind: "set_card_waiting";
-  readonly cardId: number;
-  readonly waitingOn: WaitingOn;
-  readonly at: number;
 }
 
 export interface MoveCardStageChange {
@@ -601,7 +581,7 @@ export interface OpenNeedsOwnerChange {
   readonly batchId: number | null;
   readonly entryKind: NeedsOwnerKind;
   readonly reason: string;
-  readonly recommendedAction: OwnerDecisionOption | null;
+  readonly recommendedAction: OwnerDecisionOption;
   readonly options: readonly OwnerDecisionOption[];
   readonly at: number;
 }
@@ -620,7 +600,6 @@ export interface EnqueueOutboxChange {
   readonly dedupeKey: string;
   readonly payload: unknown;
   readonly runId: number | null;
-  readonly launchKey?: string | null;
   readonly cardId: number | null;
   readonly nextAttemptAt: number | null;
 }
@@ -666,7 +645,6 @@ export type Change =
   | TransitionRunChange
   | UpdateRunChange
   | MoveCardStageChange
-  | SetCardWaitingChange
   | SetCardHoldChange
   | SetCardPullRequestChange
   | SetCardDependenciesChange

@@ -399,3 +399,42 @@ test("further guards: closed runs, run identity, card closing, resolutions, JSON
   refuses(db, "INSERT INTO run (card_id, kind, attempt, launch_key, state, deadline_at, created_at) VALUES (99, 'work', 1, 'k9', 'reserved', 1, 0)", FOREIGN_KEY);
   refuses(db, "DELETE FROM card WHERE id = 1", /never deleted/);
 });
+
+// Migration 5 (engine state the loop reads instead of the log) ---------------------------------------------------
+
+test("rule 21: a waived dependency stays waived, and is not waived before it existed", () => {
+  const db = rawFixture();
+  db.exec("INSERT INTO card_dependency (id, card_id, depends_on_card_id, created_at) VALUES (1, 1, 2, 10)");
+  refuses(db, "UPDATE card_dependency SET waived_at = 5 WHERE id = 1", CHECK);
+  db.exec("UPDATE card_dependency SET waived_at = 20 WHERE id = 1");
+  db.exec("UPDATE card_dependency SET waived_at = 20 WHERE id = 1");
+  refuses(db, "UPDATE card_dependency SET waived_at = 30 WHERE id = 1", /a waived dependency stays waived/);
+  refuses(db, "UPDATE card_dependency SET waived_at = NULL WHERE id = 1", /a waived dependency stays waived/);
+});
+
+test("rule 22: an entry names a run of its own card, and keeps it", () => {
+  const db = rawFixture();
+  db.exec(`INSERT INTO run (id, card_id, kind, attempt, launch_key, state, ended_at, created_at)
+           VALUES (2, 2, 'work', 1, 'key-2', 'failed', 1, 0)`);
+  db.exec("INSERT INTO event (id, at, kind, actor) VALUES (2, 0, 'test', 'test'), (3, 0, 'test', 'test'), (4, 0, 'test', 'test')");
+  db.exec(`INSERT INTO needs_owner (id, card_id, kind, reason, cause_event_id, opened_at, created_at, run_id)
+           VALUES (1, 1, 'run_failed', 'r', 1, 0, 0, 1)`);
+  refuses(db, `INSERT INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at, run_id)
+               VALUES (1, 'attempts_used', 'r', 2, 0, 0, 2)`, /an entry names a run of its own card/);
+  refuses(db, `INSERT INTO needs_owner (batch_id, kind, reason, cause_event_id, opened_at, created_at, run_id)
+               VALUES (1, 'batch_stuck', 'r', 3, 0, 0, 1)`, /an entry names a run of its own card/);
+  db.exec(`INSERT INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at) VALUES (1, 'blocked', 'r', 4, 0, 0)`);
+  refuses(db, "UPDATE needs_owner SET run_id = NULL WHERE id = 1", /an entry keeps its run/);
+  db.exec("UPDATE needs_owner SET resolved_at = 1, resolution = 'retry' WHERE id = 1");
+});
+
+test("rule 23: a consumed observation is kept once and never changed or deleted", () => {
+  const db = rawFixture();
+  db.exec("INSERT INTO run_observation (id, run_id, observation_id, created_at) VALUES (1, 1, 'obs-1', 0)");
+  refuses(db, "INSERT INTO run_observation (run_id, observation_id, created_at) VALUES (1, 'obs-1', 1)", UNIQUE);
+  refuses(db, "INSERT INTO run_observation (run_id, observation_id, created_at) VALUES (1, '', 1)", CHECK);
+  refuses(db, "INSERT INTO run_observation (run_id, observation_id, created_at) VALUES (99, 'obs-2', 1)", FOREIGN_KEY);
+  refuses(db, "UPDATE run_observation SET observation_id = 'obs-9' WHERE id = 1", /append-only/);
+  refuses(db, "DELETE FROM run_observation WHERE id = 1", /never deleted/);
+  db.exec("INSERT INTO run_observation (run_id, observation_id, created_at) VALUES (1, 'obs-2', 1)");
+});

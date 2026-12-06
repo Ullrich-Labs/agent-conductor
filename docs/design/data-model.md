@@ -37,7 +37,7 @@ Columns are listed without the obvious `id` (integer primary key) and `created_a
 |---|---|---|
 | `project` | `name`, `repo` (owner/name), `default_branch`, `enabled` | One per repository. |
 | `card` | `project_id`, `source` (`github`), `source_key` (issue number), `title`, `url`, `external_url`, `size`, `risk`, `order_key`, `stage`, `stage_since`, `hold`, `hold_reason`, `pr_number`, `head_sha`, `closed_at` | The task as the app sees it. Text stays in GitHub; only what orchestration needs is copied. |
-| `card_dependency` | `card_id`, `depends_on_card_id` | A card starts only when every card it depends on is done. |
+| `card_dependency` | `card_id`, `depends_on_card_id`, `waived_at` | A card starts only when every card it depends on is done. `waived_at`: the owner removed a dropped dependency (rule 21). |
 | `batch` | `project_id`, `name`, `state`, `parallel_limit`, `started_at`, `finished_at` | A set of cards started together. |
 | `batch_card` | `batch_id`, `card_id`, `position`, `state` | Membership and order. |
 
@@ -52,6 +52,7 @@ Columns are listed without the obvious `id` (integer primary key) and `created_a
 |---|---|---|
 | `run` | `card_id`, `kind`, `attempt`, `parent_run_id`, `host_id`, `runtime`, `model`, `effort`, `launch_key`, `external_ref`, `state`, `base_sha`, `head_sha`, `started_at`, `ended_at`, `deadline_at`, `cancel_requested_at`, `nudges`, `result`, `error_class`, `tokens_in`, `tokens_out`, `cost` | One row per agent run. `result` holds what the agent reported: pull request, verdict, summary. |
 | `run_transition` | `run_id`, `from_state`, `to_state`, `at`, `cause` | Append-only. One row per state change. |
+| `run_observation` | `run_id`, `observation_id`, `created_at` | Append-only. Every runtime observation the engine consumed for a run (rule 23). |
 | `review_finding` | `run_id`, `severity`, `title`, `location`, `fixed_by_run_id` | What a reviewer found. |
 | `stage_interval` | `card_id`, `stage`, `waiting_on`, `entered_at`, `left_at` | How long a card spent where, and what it waited for. |
 
@@ -86,7 +87,7 @@ reference it. The database refuses to retire a slot while a lease on it is open,
 | Table | Columns | Notes |
 |---|---|---|
 | `outbox` | `kind`, `dedupe_key`, `payload`, `state`, `attempts`, `next_attempt_at`, `run_id`, `card_id`, `sent_at`, `last_error` | Every outside action, written in the same transaction as the change that causes it. |
-| `needs_owner` | `card_id`, `batch_id`, `kind`, `reason`, `recommended_action`, `options`, `cause_event_id`, `opened_at`, `resolved_at`, `resolution`, `resolved_by` | One row per decision asked of a person. It belongs to a card or to a batch, never to both. |
+| `needs_owner` | `card_id`, `batch_id`, `kind`, `reason`, `recommended_action`, `options`, `cause_event_id`, `opened_at`, `resolved_at`, `resolution`, `resolved_by`, `run_id` | One row per decision asked of a person. It belongs to a card or to a batch, never to both. `run_id`: the run it is about (rule 22). |
 | `owner_action` | `user_id`, `kind`, `card_id`, `needs_owner_id`, `at`, `detail` | Every manual step, for the "your time per card" figure. |
 | `event` | `at`, `kind`, `card_id`, `run_id`, `actor`, `data` | Append-only audit record. |
 
@@ -135,6 +136,9 @@ functions of task 4, which are the only writers of that field.
 | 18 | A stage or state value is always a known one. | Database: `CHECK` on every enumeration |
 | 19 | Every change of `card.stage` or `run.state` writes its log row. | Function: one writer per field, in one transaction; verified by a test that compares the tables after random sequences |
 | 20 | A batch is `done` exactly when every card in it is finished or removed. | Function; a finished batch refuses new cards (database: trigger on `batch_card` insert) |
+| 21 | A waived dependency stays waived and no longer blocks its card. The engine reads `waived_at`, never the decision in the log. | Database: trigger refuses changing a set `waived_at`, `CHECK` it is not before `created_at` (migration 5) |
+| 22 | An entry's `run_id` is a run of the entry's own card and never changes. An owner grant counts for that run's kind, in that run's step. | Database: triggers on `needs_owner` insert and update (migration 5); the counting is the engine's |
+| 23 | Every observation id the engine consumed for a run is kept once, so a replayed one changes nothing. | Database: unique `(run_id, observation_id)`, append-only triggers; function: every write of `run.last_observation_id` also writes `run_observation` |
 
 ## 5. Indexes for reading
 

@@ -33,7 +33,7 @@ import {
 export interface HostRec { id: Id; name: string; enabled: boolean }
 export interface SlotRec { id: Id; host_id: Id; role: SlotRole }
 export interface BatchRec { id: Id; project_id: Id; state: BatchState; parallel_limit: number }
-export interface DepRec { card_id: Id; depends_on: Id }
+export interface DepRec { card_id: Id; depends_on: Id; waived?: boolean }
 export interface OutboxRec { kind: string; run_id: Id | null; card_id: Id | null }
 
 /** Receives every write of the world, in order. */
@@ -86,6 +86,9 @@ export class World {
   findings = new Map<Id, FindingInfo>();
   needs = new Map<Id, NeedInfo>();
   deps: DepRec[] = [];
+  /** `card.closed_at` of the cards that reached done or dropped, and when the open stage interval began. */
+  closedAt = new Map<Id, number>();
+  stageSince = new Map<Id, number>();
   batches = new Map<Id, BatchRec>();
   members = new Map<Id, MemberInfo>();
   hosts = new Map<Id, HostRec>();
@@ -112,6 +115,8 @@ export class World {
     for (const [k, v] of this.findings) w.findings.set(k, { ...v });
     for (const [k, v] of this.needs) w.needs.set(k, { ...v });
     w.deps = this.deps.map((d) => ({ ...d }));
+    w.closedAt = new Map(this.closedAt);
+    w.stageSince = new Map(this.stageSince);
     for (const [k, v] of this.batches) w.batches.set(k, { ...v });
     for (const [k, v] of this.members) w.members.set(k, { ...v });
     for (const [k, v] of this.hosts) w.hosts.set(k, { ...v });
@@ -156,6 +161,7 @@ export class World {
       waiting_on: "slot",
     };
     this.cards.set(card.id, card);
+    this.stageSince.set(card.id, this.now);
     this.mirror?.addCard(card);
     return card.id;
   }
@@ -251,7 +257,12 @@ export class World {
       needs: [...this.needs.values()].filter((n) => n.card_id === cardId).map((n) => ({ ...n })),
       dependencies: this.deps
         .filter((d) => d.card_id === cardId)
-        .map((d) => ({ card_id: d.depends_on, stage: this.cards.get(d.depends_on)!.stage })),
+        .map((d) => ({
+          card_id: d.depends_on,
+          stage: this.cards.get(d.depends_on)!.stage,
+          waived: d.waived === true,
+          closed_at: this.closedAt.get(d.depends_on) ?? null,
+        })),
       membership,
       batch: batch === undefined ? null : this.batchInfo(batch),
     };
@@ -450,11 +461,19 @@ export class World {
           if (card.stage !== c.from) throw new Error(`card ${c.card_id} is ${card.stage}, not ${c.from}`);
           card.stage = c.to;
           card.waiting_on = c.waiting_on;
+          // A clock earlier than the stage's start is raised to it (src/db/work.ts setCardStage).
+          const since = Math.max(c.at, this.stageSince.get(c.card_id) ?? c.at);
+          this.stageSince.set(c.card_id, since);
+          if (c.to === "done" || c.to === "dropped") this.closedAt.set(c.card_id, since);
           break;
         }
-        case "card_waiting":
-          this.cards.get(c.card_id)!.waiting_on = c.waiting_on;
+        case "card_waiting": {
+          const card = this.cards.get(c.card_id)!;
+          // A new interval within the stage starts here, raised like the database does.
+          if (card.waiting_on !== c.waiting_on) this.stageSince.set(c.card_id, Math.max(c.at, this.stageSince.get(c.card_id) ?? c.at));
+          card.waiting_on = c.waiting_on;
           break;
+        }
         case "card_hold": {
           const card = this.cards.get(c.card_id)!;
           card.hold = c.hold;
@@ -470,6 +489,12 @@ export class World {
         case "dependency_add":
           this.deps.push({ card_id: c.card_id, depends_on: c.depends_on_card_id });
           break;
+        case "dependency_waive": {
+          const dep = this.deps.find((d) => d.card_id === c.card_id && d.depends_on === c.depends_on_card_id)!;
+          if (dep.waived === true) throw new Error(`dependency ${c.card_id} -> ${c.depends_on_card_id} is already waived`);
+          dep.waived = true;
+          break;
+        }
         case "finding_add":
           id = this.next.finding++;
           this.findings.set(id, { id, run_id: c.run_id, severity: c.severity, title: c.title, location: c.location, fixed_by_run_id: null });
@@ -487,8 +512,8 @@ export class World {
             options: c.options,
             resolved_at: null,
             resolution: null,
-            ...(c.dependency_ids !== undefined ? { dependency_ids: [...c.dependency_ids] } : {}),
-            ...(c.run_kind !== undefined ? { run_kind: c.run_kind, last_run_id: c.last_run_id ?? null } : {}),
+            opened_at: c.at,
+            run_id: c.run_id ?? null,
           });
           break;
         case "need_resolve": {
@@ -527,7 +552,7 @@ export class World {
   }
 }
 
-/** The loop keeps every consumed observation id of a run (from the audit log), not only the last. */
+/** The loop keeps every consumed observation id of a run (table run_observation), not only the last. */
 function seen(run: RunInfo, observationId: string | null | undefined): void {
   if (typeof observationId === "string") run.observation_ids = [...(run.observation_ids ?? []), observationId];
 }

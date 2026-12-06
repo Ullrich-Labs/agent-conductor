@@ -62,7 +62,7 @@ test("holds, pull requests and dependencies", () => {
   assert.equal(db.findCardBySource(conn, project, "1")!.id, card);
   const other = db.insertCard(conn, { project_id: project, source_key: "2", title: "Second", url: "u" }, 13, "test");
   db.addDependency(conn, other, card, 14);
-  assert.deepEqual(db.listDependencies(conn, other).map((d) => ({ ...d })), [{ depends_on_card_id: card, stage: "up_next" }]);
+  assert.deepEqual(db.listDependencies(conn, other).map((d) => ({ ...d })), [{ depends_on_card_id: card, stage: "up_next", waived_at: null, closed_at: null }]);
   assert.throws(() => db.addDependency(conn, other, card, 15), /UNIQUE/);
 });
 
@@ -85,7 +85,7 @@ test("runs: attempts, launch keys, transitions and lease release on close", () =
   db.transitionRun(conn, first.id, "starting", 21, "sending", { deadline_at: 200 });
   db.transitionRun(conn, first.id, "running", 22, "confirmed", { external_ref: "thread-1" });
   db.updateRun(conn, first.id, { tokens_in: 10 });
-  db.recordNudge(conn, first.id, "obs-1");
+  db.recordNudge(conn, first.id, "obs-1", 1);
   // The clock jumps back on close: the end time is raised to the start.
   const closed = db.transitionRun(conn, first.id, "failed", 5, "errored", { error_class: "transient" });
   assert.deepEqual(
@@ -400,4 +400,26 @@ test("acceptance check 4: only the two history lists read event or run_transitio
     }
   }
   assert.deepEqual(readers.sort(), ["log.ts:event", "log.ts:run_transition"]);
+});
+
+test("observations, waivers and entry runs are stored where the engine view reads them", () => {
+  const conn = db.openDatabase(":memory:");
+  const project = db.insertProject(conn, { name: "P", repo: "acme/p" }, 1);
+  const card = db.insertCard(conn, { project_id: project, source_key: "1", title: "One", url: "u" }, 1, "test");
+  const other = db.insertCard(conn, { project_id: project, source_key: "2", title: "Two", url: "u" }, 1, "test");
+  const first = db.reserveRun(conn, { card_id: card, kind: "work", deadline_at: 100 }, 2);
+  db.transitionRun(conn, first.id, "starting", 3, "test");
+  db.transitionRun(conn, first.id, "running", 4, "test", { last_observation_id: "obs-a" });
+  db.updateRun(conn, first.id, { last_observation_id: "obs-b" }, 5);
+  db.recordNudge(conn, first.id, "obs-c", 6);
+  db.updateRun(conn, first.id, { last_observation_id: "obs-a" });
+  assert.deepEqual(db.listRunObservations(conn, first.id), ["obs-a", "obs-b", "obs-c"], "each once, oldest first");
+  db.addDependency(conn, card, other, 7);
+  assert.equal(db.waiveDependency(conn, card, other, 8), true);
+  assert.equal(db.waiveDependency(conn, card, other, 9), false, "already waived");
+  assert.equal(db.listDependencies(conn, card)[0]!.waived_at, 8);
+  const cause = db.recordEvent(conn, { at: 10, kind: "test", card_id: card, actor: "test" });
+  const need = db.openNeedsOwner(conn, { card_id: card, kind: "run_failed", reason: "r", cause_event_id: cause, run_id: first.id }, 10);
+  assert.deepEqual(db.listNeedsOwnerFor(conn, { card_id: card }).map((n) => [n.id, n.run_id]), [[need, first.id]]);
+  conn.close();
 });

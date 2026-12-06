@@ -450,3 +450,40 @@ test("comment writes share a pending marker and abort if reconciliation cannot r
   await assert.rejects(unreadable.source.postComment(repo, 1, "Ready", "ready-action"), /Invalid GitHub comments/);
   assert.deepEqual(unreadable.requests.map(({ request }) => request.method), ["GET"]);
 });
+
+test("finds the replacement pull request of a card that has a head but no pull request, by its head commit", async (t) => {
+  const { db, project } = setup(t);
+  const lookups: string[] = [];
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === issuesPath) return Response.json([]);
+    if (url.pathname === `${issuesPath}/1`) return Response.json(issue(1));
+    assert.equal(url.pathname, `/repos/${repo}/commits/${headSha}/pulls`);
+    lookups.push(url.pathname);
+    return Response.json([
+      { number: 6, state: "closed", merged_at: null, head: { sha: headSha } },
+      { number: 9, state: "open", head: { sha: headSha } },
+    ]);
+  });
+  const card = insertCard(db, { project_id: project, source_key: "1", title: "Manual", url: "issue" }, start, "test");
+  setCardStage(db, card, { stage: "working", waiting_on: "agent", at: start, actor: "test" });
+  setCardStage(db, card, { stage: "review", waiting_on: "slot", at: start, actor: "test" });
+  setCardStage(db, card, { stage: "merge", waiting_on: "owner", at: start, actor: "test" });
+  // After "continue with a new pull request" the engine keeps the head and clears the number.
+  setCardPullRequest(db, card, { pr_number: null, head_sha: headSha });
+  const sync = () => syncProjectTasks(db, project, source, { at: start });
+  const facts = (await sync()).map(({ fact }) => fact);
+  assert.deepEqual(facts.filter((f) => f.kind === "PullRequestObserved"), [
+    { kind: "PullRequestObserved", cardId: card, number: 9, state: "open", headSha },
+  ]);
+  assert.deepEqual(await sync(), [], "the same observation is reported once");
+  // Once the engine stored the number, the pull request is followed through its own endpoint, not the commit.
+  setCardPullRequest(db, card, { pr_number: 9, head_sha: headSha });
+  const before = lookups.length;
+  await syncProjectTasks(db, project, fakeGitHub((url) => {
+    if (url.pathname === `/repos/${repo}/pulls/9`) return Response.json({ number: 9, state: "open", merged: false, head: { sha: headSha } });
+    if (url.pathname === `${issuesPath}/1`) return Response.json(issue(1));
+    assert.equal(url.pathname, issuesPath);
+    return Response.json([]);
+  }).source, { at: start });
+  assert.equal(lookups.length, before);
+});

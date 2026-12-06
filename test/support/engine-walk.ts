@@ -21,7 +21,7 @@
 
 import assert from "node:assert/strict";
 import { apply, defaultPolicy, type Fact, type Id, type Policy, type View } from "../../src/engine/index.ts";
-import { allowedTries, triesInRound, waivedDependencies } from "../../src/engine/want.ts";
+import { allowedTries, triesInRound } from "../../src/engine/want.ts";
 import { checkDelivery, checkPass, checkState } from "./engine-rules.ts";
 import { isOpenState, random, sha, World } from "./engine-world.ts";
 
@@ -123,7 +123,7 @@ function key(w: World, dependency: boolean): string {
     const lastWorker = late ? mh(runs.filter((r) => (r.kind === "work" || r.kind === "fix") && r.host_id !== null).at(-1)?.host_id ?? 0) : 0;
     const parent = late ? runs.filter((r) => r.kind === "work" && r.state === "succeeded").at(-1) : undefined;
     const agent = late && (c.stage !== "fix" || tries === 0) ? `${mh(parent?.host_id)}${parent?.external_ref ? "r" : ""}` : "";
-    const waived = c.stage === "up_next" && dependency && waivedDependencies(needs).size > 0 ? 1 : 0;
+    const waived = (c.stage === "up_next" || c.stage === "working") && dependency && w.deps.some((d) => d.card_id === cid && d.waived === true) ? 1 : 0;
     return `${c.stage}.${c.hold}.${head}.${openNeeds}.${grants}${fixGrants}${held}${waived}.${member}.${triesLeft}.${fixLeft}.${lastWorker}.${agent}.${openKey}`;
   };
 

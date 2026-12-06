@@ -38,6 +38,7 @@ function twoRowsEach(db: Db = rawFixture()): Db {
     INSERT INTO secret (id, name, ciphertext, nonce, key_version, updated_at, created_at)
       VALUES (1, 'a', x'01', x'01', 1, 0, 0), (2, 'b', x'02', x'02', 1, 0, 0);
     INSERT INTO audit (id, at, action, target) VALUES (1, 0, 'x', 'y'), (2, 0, 'x', 'z');
+    INSERT INTO run_observation (id, run_id, observation_id, created_at) VALUES (1, 1, 'obs-1', 0), (2, 2, 'obs-2', 0);
   `);
   return db;
 }
