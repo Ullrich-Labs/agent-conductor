@@ -1,9 +1,18 @@
 import { json, run, type Db } from "./connection.ts";
 
+export interface StoredTaskIssueAccess {
+  firstSeenAt: number;
+  lastSeenAt: number;
+  observations: number;
+  reported: boolean;
+}
+
 export interface StoredTaskIssue {
   id: number | null;
   updatedAt: number | null;
-  state: "open" | "closed" | "unavailable";
+  state: "open" | "closed" | "unavailable" | null;
+  removed?: "gone" | "transferred";
+  missing?: StoredTaskIssueAccess;
   bodyDigest: string | null;
 }
 

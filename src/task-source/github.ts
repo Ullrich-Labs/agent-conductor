@@ -1,9 +1,13 @@
-import type { TaskCursor, TaskIssue, TaskPullRequest, TaskSource, TaskSourceBatch, TaskState, TaskTargets } from "./source.ts";
+import { createHash } from "node:crypto";
+import type {
+  TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullRequest, TaskSource, TaskSourceBatch, TaskState, TaskTargets,
+} from "./source.ts";
 
 const API = "https://api.github.com";
 const PAGE_SIZE = 100;
 const CURSOR_OVERLAP_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_CREDENTIAL_LENGTH = 1024;
 
 export class GitHubRequestError extends Error {
   readonly status: number;
@@ -30,10 +34,14 @@ export class GitHubTaskSource implements TaskSource {
   readonly #authorization: string;
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
+  readonly #commentWrites = new Map<string, Promise<void>>();
   #rateLimit: GitHubRateLimitError | null = null;
 
   constructor(bearer: string, options: { fetch?: typeof fetch; now?: () => number } = {}) {
-    if (!bearer.trim()) throw new TypeError("GitHub authorization is required");
+    if (typeof bearer !== "string" || bearer.length === 0 || bearer.length > MAX_CREDENTIAL_LENGTH ||
+      /[^A-Za-z0-9._~+/=-]/.test(bearer)) {
+      throw new TypeError("Invalid GitHub credential");
+    }
     this.#authorization = `Bearer ${bearer}`;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now ?? Date.now;
@@ -67,9 +75,9 @@ export class GitHubTaskSource implements TaskSource {
         break;
       }
       requireSuccess(response);
-      const rows: unknown = await response.json();
+      const rows = await readJson(response);
       if (!Array.isArray(rows)) throw new Error("GitHub issues response must be an array");
-      const next = nextPage(response, listUrl);
+      const next = nextPage(response, listUrl, /^\/repositories\/\d+\/issues$/);
       for (const raw of rows) {
         if (isRecord(raw) && Object.hasOwn(raw, "pull_request")) continue;
         const issue = parseIssue(raw, repo);
@@ -89,7 +97,7 @@ export class GitHubTaskSource implements TaskSource {
       page = next;
     }
 
-    const unavailable: number[] = [];
+    const unavailable: TaskIssueUnavailable[] = [];
     for (const number of new Set(targets.issues)) {
       if (issues.has(number)) continue;
       const url = new URL(issuePath(repo, number), API);
@@ -99,13 +107,14 @@ export class GitHubTaskSource implements TaskSource {
         validators[url.href] = etag;
         continue;
       }
-      if ([301, 404, 410].includes(response.status)) {
-        await response.body?.cancel();
-        unavailable.push(number);
+      const reason = ISSUE_ACCESS_STATUS.get(response.status);
+      if (reason !== undefined) {
+        await discardBody(response);
+        unavailable.push({ number, reason });
         continue;
       }
       requireSuccess(response);
-      const issue = parseIssue(await response.json(), repo);
+      const issue = parseIssue(await readJson(response), repo);
       if (issue?.number === number) {
         issues.set(number, issue);
         saveValidator(validators, url, response);
@@ -122,11 +131,11 @@ export class GitHubTaskSource implements TaskSource {
         continue;
       }
       if (response.status === 404 || response.status === 410) {
-        await response.body?.cancel();
+        await discardBody(response);
         continue;
       }
       requireSuccess(response);
-      const pull = parsePullRequest(await response.json(), number);
+      const pull = parsePullRequest(await readJson(response), number);
       if (pull !== null) {
         pullRequests.push(pull);
         saveValidator(validators, url, response);
@@ -136,8 +145,53 @@ export class GitHubTaskSource implements TaskSource {
     return { cursor: { since: malformed ? previousSince : latest, validators }, issues: [...issues.values()], unavailable, pullRequests };
   }
 
-  async postComment(repo: string, issue: number, body: string): Promise<void> {
-    await this.#write(`${issuePath(repo, issue)}/comments`, "POST", { body });
+  async findComment(repo: string, issue: number, marker: string): Promise<number | null> {
+    return this.#findComment(`${issuePath(repo, issue)}/comments`, issue, commentTag(marker));
+  }
+
+  async postComment(repo: string, issue: number, body: string, marker: string): Promise<void> {
+    const path = `${issuePath(repo, issue)}/comments`;
+    const tag = commentTag(marker);
+    const action = `${path.toLowerCase()} ${tag}`;
+    const pending = this.#commentWrites.get(action);
+    if (pending !== undefined) return pending;
+
+    const delivery = this.#deliverComment(path, issue, body, tag);
+    this.#commentWrites.set(action, delivery);
+    try {
+      await delivery;
+    } finally {
+      this.#commentWrites.delete(action);
+    }
+  }
+
+  async #deliverComment(path: string, issue: number, body: string, tag: string): Promise<void> {
+    if (await this.#findComment(path, issue, tag) !== null) return;
+    await this.#write(path, "POST", { body: `${body}\n\n${tag}` });
+  }
+
+  async #findComment(path: string, issue: number, tag: string): Promise<number | null> {
+    const first = new URL(path, API);
+    first.searchParams.set("per_page", String(PAGE_SIZE));
+    const numericRepoPath = new RegExp(`^/repositories/\\d+/issues/${issue}/comments$`);
+    const visited = new Set<string>();
+    for (let page: URL | null = first; page !== null;) {
+      if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
+      visited.add(page.href);
+      const response = await this.#request(page, {});
+      requireSuccess(response);
+      const rows = await readJson(response);
+      if (!Array.isArray(rows)) throw new Error("Invalid GitHub comments response");
+      for (const row of rows as unknown[]) {
+        // An unreadable comment could be the one being reconciled. Abort delivery until lookup is complete.
+        if (!isRecord(row) || !isId(row.id) || typeof row.body !== "string") {
+          throw new Error("Invalid GitHub comments response");
+        }
+        if (row.body.trimEnd().endsWith(`\n\n${tag}`) || row.body.trimEnd() === tag) return row.id;
+      }
+      page = nextPage(response, first, numericRepoPath);
+    }
+    return null;
   }
 
   async setLabel(repo: string, issue: number, label: string, present: boolean): Promise<void> {
@@ -154,29 +208,35 @@ export class GitHubTaskSource implements TaskSource {
   async #write(path: string, method: string, body?: unknown): Promise<void> {
     const response = await this.#request(new URL(path, API), { method, body });
     requireSuccess(response);
-    await response.body?.cancel();
+    await discardBody(response);
   }
 
   async #request(url: URL, options: { etag?: string; method?: string; body?: unknown }): Promise<Response> {
     if (this.#rateLimit !== null && this.#rateLimit.retryAt > this.#now()) throw this.#rateLimit;
-    const headers = new Headers({
-      accept: "application/vnd.github+json",
-      authorization: this.#authorization,
-      "x-github-api-version": "2022-11-28",
-    });
-    if (options.etag !== undefined) headers.set("if-none-match", options.etag);
-    if (options.body !== undefined) headers.set("content-type", "application/json");
-    const response = await this.#fetch(url, {
-      method: options.method ?? "GET",
-      headers,
-      body: JSON.stringify(options.body),
-      redirect: "manual",
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    let response: Response;
+    try {
+      const headers = new Headers({
+        accept: "application/vnd.github+json",
+        authorization: this.#authorization,
+        "x-github-api-version": "2022-11-28",
+      });
+      if (options.etag !== undefined) headers.set("if-none-match", options.etag);
+      if (options.body !== undefined) headers.set("content-type", "application/json");
+      response = await this.#fetch(url, {
+        method: options.method ?? "GET",
+        headers,
+        body: JSON.stringify(options.body),
+        redirect: "manual",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch {
+      // Transport errors can echo headers. Never attach the original cause.
+      throw new Error("GitHub transport failed");
+    }
     if (response.status === 403 || response.status === 429) {
       const retryAfter = response.headers.get("retry-after");
       const exhausted = response.headers.get("x-ratelimit-remaining") === "0";
-      const message = await response.text();
+      const message = await readErrorText(response);
       if (response.status === 429 || retryAfter !== null || exhausted || /rate limit/i.test(message)) {
         const now = this.#now();
         const reset = epochSeconds(response.headers.get("x-ratelimit-reset"));
@@ -190,9 +250,46 @@ export class GitHubTaskSource implements TaskSource {
         this.#rateLimit = new GitHubRateLimitError(response.status, retryAt);
         throw this.#rateLimit;
       }
-      throw new GitHubRequestError(response.status);
     }
     return response;
+  }
+}
+
+const ISSUE_ACCESS_STATUS = new Map<number, TaskIssueUnavailable["reason"]>([
+  [301, "transferred"],
+  [403, "forbidden"],
+  [404, "not_found"],
+  [410, "gone"],
+]);
+
+function commentTag(marker: string): string {
+  if (!marker.trim()) throw new TypeError("GitHub comment marker is required");
+  const digest = createHash("sha256").update(marker).digest("hex");
+  return `<!-- task-status:${digest} -->`;
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    // A JSON parser may include an excerpt of the response in its exception.
+    throw new Error("Invalid GitHub JSON response");
+  }
+}
+
+async function readErrorText(response: Response): Promise<string> {
+  try {
+    return await response.text();
+  } catch {
+    return "";
+  }
+}
+
+async function discardBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The status is known. A stream cleanup error must not change delivery or leak response data.
   }
 }
 
@@ -204,7 +301,7 @@ function epochSeconds(value: string | null): number | null {
 
 function requireSuccess(response: Response): void {
   if (!response.ok) {
-    void response.body?.cancel().catch(() => undefined);
+    void discardBody(response);
     throw new GitHubRequestError(response.status);
   }
 }
@@ -230,14 +327,14 @@ function saveValidator(validators: Record<string, string>, url: URL, response: R
   if (etag !== null) validators[url.href] = etag;
 }
 
-function nextPage(response: Response, listUrl: URL): URL | null {
+function nextPage(response: Response, listUrl: URL, repositoryPath: RegExp): URL | null {
   const links = response.headers.get("link");
   const target = links?.match(/<([^>]+)>\s*;\s*rel="next"/i)?.[1];
   if (target === undefined) return null;
   const next = URL.parse(target, listUrl);
   if (next === null || next.origin !== listUrl.origin || next.username || next.password || next.hash ||
-    (next.pathname.toLowerCase() !== listUrl.pathname.toLowerCase() && !/^\/repositories\/\d+\/issues$/.test(next.pathname))) {
-    throw new Error("GitHub returned an invalid issues pagination link");
+    (next.pathname.toLowerCase() !== listUrl.pathname.toLowerCase() && !repositoryPath.test(next.pathname))) {
+    throw new Error("GitHub returned an invalid pagination link");
   }
   return next;
 }

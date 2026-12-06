@@ -104,7 +104,7 @@ test("secondary and primary rate limits defer requests, and plain permission err
   const retryAt = (deadline: number) => (error: unknown) =>
     error instanceof GitHubRateLimitError && error.retryAt === deadline;
   await assert.rejects(source.readChanges(repo, null, noTargets), retryAt(start + 5_000));
-  await assert.rejects(source.postComment(repo, 1, "status"), retryAt(start + 5_000));
+  await assert.rejects(source.postComment(repo, 1, "status", "outbox-1"), retryAt(start + 5_000));
   assert.equal(requests.length, 1);
   now += 5_000;
   await assert.rejects(source.readChanges(repo, null, noTargets), retryAt(start + 10_000));
@@ -131,18 +131,21 @@ test("rejects malformed list envelopes, failed later pages, and pagination off t
   const offOrigin = fakeGitHub(() => Response.json([], {
     headers: { link: '<https://github.com/example/widgets>; rel="next"' },
   }));
-  await assert.rejects(offOrigin.source.readChanges(repo, null, noTargets), /invalid issues pagination link/);
+  await assert.rejects(offOrigin.source.readChanges(repo, null, noTargets), /invalid pagination link/);
   assert.equal(offOrigin.requests.length, 1);
 });
 
 test("posts comments, changes one label at a time, and writes issue state", async () => {
-  const { source, requests } = fakeGitHub(() => new Response(null, { status: 204 }));
-  await source.postComment(repo, 1, "Review has started.");
+  const { source, requests } = fakeGitHub((_url, request) =>
+    request.method === "GET" ? Response.json([]) : new Response(null, { status: 204 }));
+  await source.postComment(repo, 1, "Review has started.", "review-start");
   await source.setLabel(repo, 1, "status: review", true);
   await source.setLabel(repo, 1, "status: review", false);
   await source.setState(repo, 1, "closed");
-  assert.deepEqual(requests.map(({ url, request }) => [url.pathname, request.method, request.body]), [
-    [`${issuesPath}/1/comments`, "POST", JSON.stringify({ body: "Review has started." })],
+  assert.equal(requests[0]?.request.method, "GET");
+  const posted = JSON.parse(String(requests[1]?.request.body)) as { body: string };
+  assert.match(posted.body, /^Review has started\.\n\n<!-- [a-z-]+:[a-f0-9]{64} -->$/);
+  assert.deepEqual(requests.slice(2).map(({ url, request }) => [url.pathname, request.method, request.body]), [
     [`${issuesPath}/1/labels`, "POST", JSON.stringify({ labels: ["status: review"] })],
     [`${issuesPath}/1/labels/status%3A%20review`, "DELETE", undefined],
     [`${issuesPath}/1`, "PATCH", JSON.stringify({ state: "closed" })],
@@ -229,9 +232,9 @@ test("observes transfers and deletions only after a successful repo read and kee
   initial = false;
   const missing = await syncProjectTasks(db, project, source, { at: start });
   assert.deepEqual(missing.map(({ fact }) => fact.kind === "TaskChanged" && fact.sourceState), [
-    "unavailable", "unavailable", "unavailable",
+    "unavailable", "unavailable",
   ]);
-  assert.deepEqual(missing.map(({ fact }) => fact.kind === "TaskChanged" && fact.closed), [true, true, true]);
+  assert.deepEqual(missing.map(({ fact }) => fact.kind === "TaskChanged" && fact.closed), [true, true]);
   assert.equal(getCard(db, cards[0].id)?.external_url, "Ticket 14");
   assert.deepEqual(listProjectCards(db, project).map((card) => card.id), cards.map((card) => card.id));
   assert.deepEqual(await syncProjectTasks(db, project, source, { at: start }), []);
@@ -316,4 +319,128 @@ test("card links validate the protocol and length and can be changed or cleared"
   assert.equal(setCardExternalLink(db, card, "http://github.com/example"), true);
   assert.equal(setCardExternalLink(db, card, "  "), true);
   assert.equal(getCard(db, card)?.external_url, null);
+});
+
+test("invalid authorization is refused before Headers and transport and response errors redact credentials", async () => {
+  const dummy = "synthetic-bearer-value";
+  const invalid = `${dummy}\nsecond-line`;
+  const redacted = (error: unknown): boolean => {
+    assert.ok(error instanceof Error);
+    assert.ok(!error.message.includes(dummy));
+    assert.ok(!error.stack?.includes(dummy));
+    assert.ok(!error.stack?.includes("second-line"));
+    assert.equal(error.cause, undefined);
+    return true;
+  };
+  for (const value of [invalid, `${dummy}\n`, "a b", "a\u007f", "aé", "x".repeat(1025), ""]) {
+    assert.throws(() => new GitHubTaskSource(value), (error) =>
+      redacted(error) && (error as Error).message === "Invalid GitHub credential");
+  }
+  for (const fetchResponse of [
+    () => { throw new Error(`Transport failed with Bearer ${dummy}`); },
+    () => new Response(`Invalid JSON with Bearer ${dummy}`),
+    () => new Response(`Forbidden Bearer ${dummy}`, { status: 403 }),
+    () => new Response(`Bad gateway Bearer ${dummy}`, { status: 502 }),
+    () => new Response(new ReadableStream({ pull: () => { throw Error(dummy); } }), { status: 429 }),
+  ]) {
+    const source = new GitHubTaskSource(dummy, { fetch: async () => fetchResponse() });
+    await assert.rejects(source.readChanges(repo, null, noTargets), redacted);
+  }
+});
+
+test("ambiguous issue access is retried, recovers, and escalates once without closing the task", async (t) => {
+  const { db, project } = setup(t);
+  let listed = true;
+  let issueStatus = 404;
+  let directChecks = 0;
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === issuesPath) return Response.json(listed ? [issue(1)] : []);
+    assert.equal(url.pathname, `${issuesPath}/1`);
+    directChecks += 1;
+    return issueStatus === 200 ? Response.json(issue(1)) : Response.json({}, { status: issueStatus });
+  });
+  const sync = (minutes: number) => syncProjectTasks(db, project, source, {
+    at: start + minutes * 60_000,
+    applyFact: (fact) => {
+      if (fact.kind === "TaskChanged" && fact.closed) {
+        setCardStage(db, fact.cardId, { stage: "dropped", at: start, actor: "engine", waiting_on: "nothing" });
+      }
+    },
+  });
+
+  await sync(0);
+  const card = findCardBySource(db, project, "1")!;
+  listed = false;
+  assert.deepEqual(await sync(1), []);
+  assert.equal(getCard(db, card.id)?.stage, "up_next");
+  assert.deepEqual(await sync(1), [], "the same observation time does not inflate the count");
+  issueStatus = 200;
+  assert.deepEqual(await sync(2), []);
+  assert.equal(directChecks, 3, "the issue was checked again after an ambiguous 404");
+  const stored = () => JSON.parse(getCard(db, card.id)?.task_issue ?? "null");
+  assert.equal(stored()?.missing, undefined, "recovery clears the earlier uncertainty");
+
+  issueStatus = 404;
+  assert.deepEqual(await sync(3), []);
+  assert.deepEqual(await sync(3), []);
+  issueStatus = 403;
+  assert.deepEqual(await sync(8), [], "the elapsed threshold alone is insufficient");
+  issueStatus = 404;
+  const [escalation] = await sync(9);
+  assert.deepEqual(escalation.fact, {
+    kind: "TaskIssueAccessChanged", cardId: card.id, status: "needs_owner", reason: "not_found",
+    observations: 3, firstSeenAt: start + 3 * 60_000,
+  });
+  assert.deepEqual(await sync(10), [], "an unresolved episode raises one owner fact");
+  assert.equal(getCard(db, card.id)?.stage, "up_next");
+
+  issueStatus = 200;
+  assert.deepEqual((await sync(11)).map(({ fact }) => fact), [
+    { kind: "TaskIssueAccessChanged", cardId: card.id, status: "restored" },
+  ]);
+  issueStatus = 410;
+  assert.equal((await sync(12))[0]?.fact.kind, "TaskChanged");
+  assert.equal(getCard(db, card.id)?.stage, "dropped", "definite removal is a closed task");
+});
+
+test("finds a hidden comment marker on a later page after an uncertain write", async () => {
+  const stored: { id: number; body: string }[] = [];
+  const { source, requests } = fakeGitHub((url, request) => {
+    assert.equal(url.pathname, `${issuesPath}/1/comments`);
+    if (request.method === "POST") {
+      const { body } = JSON.parse(String(request.body)) as { body: string };
+      stored.push({ id: 400, body });
+      throw new Error("Lost response after the comment was accepted");
+    }
+    if (url.searchParams.get("page") === "2") return Response.json(stored);
+    return Response.json([{ id: 399, body: "Prior comment" }], {
+      headers: { link: "<?page=2>; rel=\"next\"" },
+    });
+  });
+
+  assert.equal(await source.findComment(repo, 1, "comment-action"), null);
+  await assert.rejects(source.postComment(repo, 1, "Ready for review", "comment-action"));
+  assert.equal(await source.findComment(repo, 1, "comment-action"), 400);
+  await source.postComment(repo, 1, "Ready for review", "comment-action");
+  assert.equal(stored.length, 1);
+  assert.equal(requests.filter(({ request }) => request.method === "POST").length, 1);
+});
+
+test("comment writes share a pending marker and abort if reconciliation cannot read a page", async () => {
+  let finishPost!: () => void;
+  const postAccepted = new Promise<void>((resolve) => { finishPost = resolve; });
+  const { source, requests } = fakeGitHub(async (_url, request) => {
+    if (request.method === "GET") return Response.json([]);
+    await postAccepted;
+    return new Response(null, { status: 201 });
+  });
+  const first = source.postComment(repo, 1, "Ready", "ready-action");
+  const duplicate = source.postComment(repo.toUpperCase(), 1, "Ready", "ready-action");
+  finishPost();
+  await Promise.all([first, duplicate]);
+  assert.deepEqual(requests.map(({ request }) => request.method), ["GET", "POST"]);
+
+  const unreadable = fakeGitHub(() => Response.json([{ id: 10, body: null }]));
+  await assert.rejects(unreadable.source.postComment(repo, 1, "Ready", "ready-action"), /Invalid GitHub comments/);
+  assert.deepEqual(unreadable.requests.map(({ request }) => request.method), ["GET"]);
 });

@@ -4,11 +4,20 @@ import {
   listDependencies, listProjectCards, recordEvent, transaction, updateCardDetails, type CardRow, type Db,
 } from "../db/index.ts";
 import { updateCardTaskIssue, updateCardTaskPullRequest, updateProjectTaskCursor, type StoredTaskIssue } from "../db/task-source.ts";
-import type { TaskCursor, TaskIssue, TaskPullRequest, TaskSource } from "./source.ts";
+import type { TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullRequest, TaskSource, TaskState } from "./source.ts";
+
+const MISSING_OBSERVATIONS = 3;
+const MISSING_MINIMUM_MS = 5 * 60_000;
+
+type IssueFactState = TaskState | "unavailable";
+type AccessFailure = Extract<TaskIssueUnavailable["reason"], "not_found" | "forbidden">;
 
 export type TaskFact =
   | { kind: "TaskChanged"; cardId: number; closed: boolean; dependencies: number[];
-      sourceState: StoredTaskIssue["state"]; bodyChanged: boolean }
+      sourceState: IssueFactState; bodyChanged: boolean }
+  | { kind: "TaskIssueAccessChanged"; cardId: number; status: "needs_owner"; reason: AccessFailure;
+      observations: number; firstSeenAt: number }
+  | { kind: "TaskIssueAccessChanged"; cardId: number; status: "restored" | "removed" }
   | ({ kind: "PullRequestObserved"; cardId: number } & TaskPullRequest);
 
 export interface RecordedTaskFact {
@@ -47,9 +56,9 @@ export async function syncProjectTasks(
   const batch = await source.readChanges(project.repo, cursor, {
     issues: cards.flatMap((card) => {
       const number = Number(card.source_key);
-      const state = storedIssue(card)?.state;
+      const observation = storedIssue(card);
       return String(number) === card.source_key && Number.isSafeInteger(number) && number > 0 &&
-        (state === undefined || state === "open") ? [number] : [];
+        (observation?.removed === undefined && observation?.state !== "closed") ? [number] : [];
     }),
     pullRequests: cards.flatMap((card) => card.pr_number === null || card.stage === "done" ? [] : [card.pr_number]),
   });
@@ -72,17 +81,10 @@ export async function syncProjectTasks(
       if (syncIssue(db, projectId, issue, at, report)) issueWritten = true;
     }
     const seen = new Set(batch.issues.map((issue) => issue.number));
-    for (const number of batch.unavailable) {
-      if (seen.has(number)) continue;
-      const card = findCardBySource(db, projectId, String(number));
-      if (card === undefined) continue;
-      const before = storedIssue(card);
-      if (before?.state === "unavailable") continue;
-      updateCardTaskIssue(db, card.id, {
-        id: before?.id ?? null, updatedAt: before?.updatedAt ?? null, bodyDigest: before?.bodyDigest ?? null,
-        state: "unavailable",
-      });
-      report(issueFact(db, card.id, "unavailable", false));
+    for (const access of batch.unavailable) {
+      if (seen.has(access.number)) continue;
+      const card = findCardBySource(db, projectId, String(access.number));
+      if (card !== undefined && syncIssueAccess(db, card, access.reason, at, report)) issueWritten = true;
     }
     for (const pull of batch.pullRequests) {
       const card = findCardByPullRequest(db, projectId, pull.number);
@@ -128,15 +130,45 @@ function syncIssue(
   if (changedDetails && card !== undefined) updateCardDetails(db, cardId, details);
   const bodyChanged = bodyDigest !== (before?.bodyDigest ?? null);
   const changedIssue = before?.id !== issue.id || before.state !== issue.state || bodyChanged;
-  const changedRevision = changedIssue || before.updatedAt !== issue.updatedAt;
+  const changedRevision = changedIssue || before.updatedAt !== issue.updatedAt || before.missing !== undefined;
   if (changedRevision) {
     updateCardTaskIssue(db, cardId, { id: issue.id, updatedAt: issue.updatedAt, state: issue.state, bodyDigest });
   }
+  if (before?.missing?.reported) report({ kind: "TaskIssueAccessChanged", cardId, status: "restored" });
   if (changedDetails || changedIssue) report(issueFact(db, cardId, issue.state, bodyChanged));
   return changedDetails || changedRevision;
 }
 
-function issueFact(db: Db, cardId: number, sourceState: StoredTaskIssue["state"], bodyChanged: boolean): TaskFact {
+function syncIssueAccess(
+  db: Db, card: CardRow, reason: TaskIssueUnavailable["reason"], at: number, report: (fact: TaskFact) => void,
+): boolean {
+  const before = storedIssue(card);
+  if (before?.removed !== undefined) return false;
+  const observation = before ?? { id: null, updatedAt: null, state: null, bodyDigest: null };
+
+  if (reason === "gone" || reason === "transferred") {
+    const { missing, ...previous } = observation;
+    updateCardTaskIssue(db, card.id, { ...previous, state: "unavailable", removed: reason });
+    if (missing?.reported) report({ kind: "TaskIssueAccessChanged", cardId: card.id, status: "removed" });
+    if (previous.state !== "unavailable") report(issueFact(db, card.id, "unavailable", false));
+    return true;
+  }
+
+  const pending = observation.missing;
+  if (pending !== undefined && (pending.reported || at <= pending.lastSeenAt)) return false;
+  const firstSeenAt = pending?.firstSeenAt ?? at;
+  const observations = (pending?.observations ?? 0) + 1;
+  const reported = observations >= MISSING_OBSERVATIONS && at - firstSeenAt >= MISSING_MINIMUM_MS;
+  updateCardTaskIssue(db, card.id, {
+    ...observation, missing: { firstSeenAt, lastSeenAt: at, observations, reported },
+  });
+  if (reported) {
+    report({ kind: "TaskIssueAccessChanged", cardId: card.id, status: "needs_owner", reason, observations, firstSeenAt });
+  }
+  return true;
+}
+
+function issueFact(db: Db, cardId: number, sourceState: IssueFactState, bodyChanged: boolean): TaskFact {
   return { kind: "TaskChanged", cardId, closed: sourceState !== "open", sourceState, bodyChanged,
     dependencies: listDependencies(db, cardId).map((dependency) => dependency.depends_on_card_id) };
 }
