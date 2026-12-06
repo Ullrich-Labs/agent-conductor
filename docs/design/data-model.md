@@ -50,7 +50,7 @@ Columns are listed without the obvious `id` (integer primary key) and `created_a
 
 | Table | Columns | Notes |
 |---|---|---|
-| `run` | `card_id`, `kind`, `attempt`, `parent_run_id`, `host_id`, `runtime`, `model`, `effort`, `launch_key`, `external_ref`, `state`, `base_sha`, `head_sha`, `started_at`, `ended_at`, `deadline_at`, `result`, `error_class`, `tokens_in`, `tokens_out`, `cost` | One row per agent run. `result` holds what the agent reported: pull request, verdict, summary. |
+| `run` | `card_id`, `kind`, `attempt`, `parent_run_id`, `host_id`, `runtime`, `model`, `effort`, `launch_key`, `external_ref`, `state`, `base_sha`, `head_sha`, `started_at`, `ended_at`, `deadline_at`, `cancel_requested_at`, `nudges`, `result`, `error_class`, `tokens_in`, `tokens_out`, `cost` | One row per agent run. `result` holds what the agent reported: pull request, verdict, summary. |
 | `run_transition` | `run_id`, `from_state`, `to_state`, `at`, `cause` | Append-only. One row per state change. |
 | `review_finding` | `run_id`, `severity`, `title`, `location`, `fixed_by_run_id` | What a reviewer found. |
 | `stage_interval` | `card_id`, `stage`, `waiting_on`, `entered_at`, `left_at` | How long a card spent where, and what it waited for. |
@@ -61,7 +61,11 @@ The first four are **open** states; the last three are **closed**.
 `stage_interval.waiting_on` is one of `agent`, `slot`, `dependency`, `owner`, `gate`, `merge`, `nothing`.
 
 `launch_key` is created when the run is reserved, before anything is sent. It is the key the agent runtime uses to
-recognise a repeated request. A retry after a definite failure is a **new run row** with a new key.
+recognise a repeated request. It is built from the installation's own id (a `setting`), the card, the kind and the
+attempt number. A retry after a definite failure is a **new run row** with the next attempt number and a new key.
+
+`nudges` counts the reminders sent to an agent that stopped without a report. `cancel_requested_at` is set when a
+cancel was asked for and not yet confirmed. Both are explained in [engine.md](engine.md).
 
 `unknown` means: a start was sent and the answer was unclear. The run keeps its slot until a look-up at the runtime
 settles it.
@@ -82,7 +86,7 @@ lease on it is open. This is how "never more runs than slots" becomes a database
 | Table | Columns | Notes |
 |---|---|---|
 | `outbox` | `kind`, `dedupe_key`, `payload`, `state`, `attempts`, `next_attempt_at`, `run_id`, `card_id`, `sent_at`, `last_error` | Every outside action, written in the same transaction as the change that causes it. |
-| `needs_owner` | `card_id`, `kind`, `reason`, `recommended_action`, `options`, `cause_event_id`, `opened_at`, `resolved_at`, `resolution`, `resolved_by` | One row per decision asked of a person. |
+| `needs_owner` | `card_id`, `batch_id`, `kind`, `reason`, `recommended_action`, `options`, `cause_event_id`, `opened_at`, `resolved_at`, `resolution`, `resolved_by` | One row per decision asked of a person. It belongs to a card or to a batch, never to both. |
 | `owner_action` | `user_id`, `kind`, `card_id`, `needs_owner_id`, `at`, `detail` | Every manual step, for the "your time per card" figure. |
 | `event` | `at`, `kind`, `card_id`, `run_id`, `actor`, `data` | Append-only audit record. |
 
@@ -126,7 +130,7 @@ functions of task 4, which are the only writers of that field.
 | 13 | A card has exactly one open stage interval. | Database: unique index on `stage_interval(card_id)` where `left_at` is null |
 | 14 | Log tables are never changed or deleted. | Database: triggers on `event` and `run_transition` |
 | 15 | An outside action is recorded once. | Database: unique index on `outbox(dedupe_key)` |
-| 16 | One open "needs you" entry per cause. | Database: unique index on `needs_owner(cause_event_id)` |
+| 16 | One "needs you" entry per cause, and one open entry per kind for a card or a batch. An entry names a card or a batch, not both. | Database: unique index on `needs_owner(cause_event_id)`; unique indexes on `needs_owner(card_id, kind)` and on `needs_owner(batch_id, kind)` where `resolved_at` is null; a `CHECK` |
 | 17 | Amounts are never negative. | Database: `CHECK` on tokens, cost, attempts, limits and positions |
 | 18 | A stage or state value is always a known one. | Database: `CHECK` on every enumeration |
 | 19 | Every change of `card.stage` or `run.state` writes its log row. | Function: one writer per field, in one transaction; verified by a test that compares the tables after random sequences |
