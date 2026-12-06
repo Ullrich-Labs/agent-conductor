@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --max-warnings 0",
     "test": "node --test",
-    "check": "npm run typecheck && npm run lint && npm test && node scripts/dev/brand.mjs --check && node scripts/dev/privacy.mjs && node scripts/dev/check-logs.mjs"
+    "check": "npm run typecheck && npm run lint && npm test && node scripts/dev/brand.mjs --check && node scripts/dev/privacy.mjs && node scripts/dev/check-logs.mjs",
+    "dev:sample": "tsc && node dist/now/sample/serve.js"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
