@@ -6,7 +6,8 @@ import { bridgeReportDigest } from "./reports.ts";
 import type { RuntimeHandle, RuntimeStart } from "./runtime.ts";
 import { cleanStaleReportRelays, openReportRelay } from "./t3-code-report.ts";
 import {
-  T3CodeTransport, T3CodeTransportError, type ReportRelayRecovery, type T3CodeFailure, type T3CodeRun, type T3CodeStop,
+  REPORT_RELAY_RECOVERY_MS, T3CodeTransport, T3CodeTransportError,
+  type ReportRelayRecovery, type T3CodeFailure, type T3CodeRun, type T3CodeStop,
 } from "./t3-code.ts";
 
 const PHASE = {
@@ -14,6 +15,8 @@ const PHASE = {
   completed: "waiting", failed: "failed", interrupted: "absent", cancelled: "absent", rolled_back: "absent",
 } as const satisfies Record<string, T3CodeRun["phase"]>;
 const REQUEST_MS = 10_000;
+const RELAY_VERIFY_CONCURRENCY = 4;
+const RELAY_VERIFY_REQUEST_MS = 3_000;
 const FINAL_REFUSALS = ["not-accepted", "unsupported", "resume-unavailable"] as const;
 type Refusal = typeof FINAL_REFUSALS[number];
 type DeliveryState = "pending" | "dispatching" | "accepted" | Refusal;
@@ -103,6 +106,7 @@ export class T3CodeBridge extends T3CodeTransport {
   readonly #options: BridgeOptions;
   readonly #reportRelays = new Map<string, () => void>();
   readonly #openingRelays = new Map<string, Promise<string>>();
+  readonly #relayShutdown = new AbortController();
   #relaySweep?: NodeJS.Timeout;
 
   constructor(options: BridgeOptions) {
@@ -137,9 +141,9 @@ export class T3CodeBridge extends T3CodeTransport {
     return createHash("sha256").update(JSON.stringify([this.#options.installationId, launchKey])).digest("hex");
   }
 
-  #http(path: string, method = "GET") {
+  #http(path: string, method = "GET", signal = AbortSignal.timeout(REQUEST_MS)) {
     return fetch(new URL(path, this.#options.endpoint), {
-      method, redirect: "error", signal: AbortSignal.timeout(REQUEST_MS),
+      method, redirect: "error", signal,
       headers: { authorization: `Bearer ${this.#options.bearer}`, "x-t3-orchestration-protocol": "2" },
     });
   }
@@ -300,9 +304,9 @@ export class T3CodeBridge extends T3CodeTransport {
     else this.#observe(parent, this.#matchingRun(parent, projection));
   }
 
-  async #projection(intent: Intent, forResume = false): Promise<ThreadProjection | undefined> {
+  async #projection(intent: Intent, forResume = false, signal?: AbortSignal): Promise<ThreadProjection | undefined> {
     const threadId = intent.thread_id;
-    const response = await this.#http(`/api/orchestration/threads/${encodeURIComponent(threadId)}`);
+    const response = await this.#http(`/api/orchestration/threads/${encodeURIComponent(threadId)}`, "GET", signal);
     if (response.status === 404) return;
     if (forResume && [400, 401, 403, 409, 422].includes(response.status)) throw new T3CodeTransportError("unsupported");
     if (!response.ok) return unknownOutcome();
@@ -325,14 +329,14 @@ export class T3CodeBridge extends T3CodeTransport {
     return run;
   }
 
-  #reportInstruction(intent: Intent, reporting: Reporting): Promise<string> {
+  #reportInstruction(intent: Intent, reporting: Reporting, signal = this.#relayShutdown.signal): Promise<string> {
     const { reference } = intent;
     const opening = this.#openingRelays.get(reference);
     if (opening) return opening;
     const relay = openReportRelay(this.#options.store, this.#options.reportDirectory, reference, reporting, () => {
       const current = this.#intent("reference", reference);
       return current !== undefined && current.terminal_run === null && !isRefusal(current.delivery);
-    }).then(({ instruction, close }) => {
+    }, signal).then(({ instruction, close }) => {
       if (close) {
         this.#reportRelays.set(reference, close);
         this.#relaySweep ??= setInterval(() => {
@@ -348,23 +352,55 @@ export class T3CodeBridge extends T3CodeTransport {
     return relay;
   }
 
-  async restoreReportRelays(recover: ReportRelayRecovery): Promise<void> {
-    const rows = this.#options.store.prepare(`SELECT launch_key FROM t3_bridge_launch
-      WHERE terminal_run IS NULL AND report_digest IS NOT NULL AND delivery IN ('dispatching', 'accepted')`).all();
-    for (const { launch_key } of rows) {
-      const intent = this.#intent("launch_key", String(launch_key));
-      if (!intent || intent.reference !== this.#reference(intent.launch_key)) continue;
-      const reporting = recover(intent.launch_key);
-      if (!reporting || bridgeReportDigest(reporting.token) !== intent.report_digest) continue;
-      let turn: T3CodeRun;
-      try {
-        turn = await this.#read(intent);
-      } catch {
-        this.#closeReportRelay(intent.reference);
-        console.error("T3 Code report relay recovery could not verify an active turn. The relay remains closed.");
-        continue;
-      }
-      if (isActive(turn.phase)) await this.#reportInstruction(intent, reporting);
+  async restoreReportRelays(recover: ReportRelayRecovery, signal?: AbortSignal): Promise<readonly string[]> {
+    const shutdown = this.#relayShutdown.signal;
+    const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(REPORT_RELAY_RECOVERY_MS), ...(signal ? [signal] : [])]);
+    const rows = this.#options.store.prepare(`SELECT launch_key, reference FROM t3_bridge_launch
+      WHERE terminal_run IS NULL AND report_digest IS NOT NULL AND delivery IN ('dispatching', 'accepted')
+      ORDER BY launch_key`).all();
+    const pending = new Set(rows.filter(({ launch_key, reference }) => reference === this.#reference(String(launch_key)))
+      .map(({ launch_key }) => String(launch_key)));
+    let backoff = 100;
+    let foundTerminal = false;
+    while (pending.size > 0 && !deadline.aborted) {
+      const remaining = pending.values();
+      const workers = Math.min(RELAY_VERIFY_CONCURRENCY, pending.size);
+      // Process every eligible turn before retrying so a slow turn cannot monopolize a verification slot.
+      await Promise.all(Array.from({ length: workers }, async () => {
+        for (let item = remaining.next(); !item.done && !deadline.aborted; item = remaining.next()) {
+          const result = await this.#verifyReportRelay(item.value, recover, deadline);
+          if (result === "terminal") foundTerminal = true;
+          if (result !== "pending") pending.delete(item.value);
+        }
+      }));
+      if (pending.size === 0 || deadline.aborted) break;
+      await delay(backoff, undefined, { signal: deadline }).catch((error: unknown) => {
+        if (!deadline.aborted) throw error;
+      });
+      backoff = Math.min(backoff * 2, 2_000);
+    }
+    if (shutdown.aborted) return [];
+    if (foundTerminal) console.info("T3 Code report relay recovery found terminal turns. Their relays remain closed.");
+    const blocked = [...pending].filter((key) => recover(key) !== undefined);
+    if (blocked.length) console.error("T3 Code report relay recovery timed out. Unverified relays remain closed.");
+    return blocked;
+  }
+
+  async #verifyReportRelay(key: string, recover: ReportRelayRecovery, deadline: AbortSignal) {
+    const intent = this.#intent("launch_key", key);
+    const reporting = recover(key);
+    if (!intent || !reporting || bridgeReportDigest(reporting.token) !== intent.report_digest) return "done";
+    try {
+      const probe = AbortSignal.any([deadline, AbortSignal.timeout(RELAY_VERIFY_REQUEST_MS)]);
+      const turn = await this.#read(intent, probe);
+      if (!isActive(turn.phase)) return "terminal";
+      if (!recover(key)) return "done";
+      deadline.throwIfAborted();
+      await this.#reportInstruction(intent, reporting, deadline);
+      return "done";
+    } catch {
+      if (!this.#relayShutdown.signal.aborted) this.#closeReportRelay(intent.reference);
+      return "pending";
     }
   }
 
@@ -390,21 +426,32 @@ export class T3CodeBridge extends T3CodeTransport {
   }
 
   #observe(intent: Intent, run: NativeRun): T3CodeRun {
+    intent = this.#byReference(intent.reference);
+    if (intent.native_run && intent.native_run !== run.id) return unknownOutcome();
+    if (intent.terminal_run) return this.#cachedTerminal(intent);
     const phase = PHASE[run.status];
     if (!isActive(phase)) {
       if (typeof run.completedAt !== "string" || !run.completedAt) return unknownOutcome();
       return this.#terminal(intent, run.id, phase);
     }
-    if (!intent.native_run) this.#options.store.prepare("UPDATE t3_bridge_launch SET native_run = ? WHERE reference = ?")
-      .run(run.id, intent.reference);
+    if (!intent.native_run) {
+      const { changes } = this.#options.store.prepare(`UPDATE t3_bridge_launch SET native_run = ?
+        WHERE reference = ? AND native_run IS NULL AND terminal_run IS NULL`).run(run.id, intent.reference);
+      if (!changes) {
+        const current = this.#byReference(intent.reference);
+        if (current.terminal_run) return this.#cachedTerminal(current);
+        if (current.native_run !== run.id) return unknownOutcome();
+      }
+    }
     return { reference: intent.reference, phase, revision: run.id };
   }
 
-  async #read(intent: Intent): Promise<T3CodeRun> {
+  async #read(intent: Intent, signal?: AbortSignal): Promise<T3CodeRun> {
     if (isRefusal(intent.delivery)) throw new T3CodeTransportError(intent.delivery, true);
     if (intent.delivery === "pending") return unknownOutcome();
     if (intent.terminal_run) return this.#cachedTerminal(intent);
-    const projection = await this.#projection(intent);
+    const projection = await this.#projection(intent, false, signal);
+    signal?.throwIfAborted();
     if (!projection || unavailable(projection)) {
       if (!projection && intent.delivery !== "accepted" && !intent.native_run &&
         intent.thread_id === `bridge:${intent.reference}`) return unknownOutcome();
@@ -481,6 +528,7 @@ export class T3CodeBridge extends T3CodeTransport {
   }
 
   close(): void {
+    this.#relayShutdown.abort();
     for (const reference of this.#reportRelays.keys()) this.#closeReportRelay(reference);
   }
 }

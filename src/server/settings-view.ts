@@ -1,4 +1,4 @@
-import { all, listAudit, type AuditRow, type Db } from "../db/index.ts";
+import { all, listAudit, listOpenRuns, type AuditRow, type Db } from "../db/index.ts";
 import { compareBatches } from "../now/apply.ts";
 import { AUDIT_LIMIT, PROJECT_TEST_PASSED, type AuditEntry, type Choices, type SettingsSnapshot, type SlotCounts } from "../settings/contract.ts";
 import { assembleNeutral } from "../settings/projection.ts";
@@ -34,7 +34,10 @@ function auditEntry(row: AuditRow, user: string, names: Map<string, string>): Au
 
 export function readSettings(
   db: Db, rows: ReturnType<typeof readBoardRows>, timezone: string, choices: Choices,
+  blockedReportRelays?: ReadonlySet<number>,
 ): SettingsSnapshot {
+  const relayWarningHosts = new Set(blockedReportRelays?.size
+    ? listOpenRuns(db).filter((run) => blockedReportRelays.has(run.id)).map((run) => run.host_id) : []);
   const userNames = new Map(all<{ id: number; name: string }>(db, "SELECT id, name FROM user").map((u) => [u.id, u.name]));
   // Select replacement metadata only. This query cannot read encrypted material or its length.
   const secrets = new Map(all<{ name: string; updated_at: number; updated_by: number | null; replacement_revision: number }>(db,
@@ -83,6 +86,7 @@ export function readSettings(
       const history = tests("server", h.id);
       return {
         id: h.id, name: h.name, enabled: Boolean(h.enabled), reachable: h.state === "online", cancelConfirmation: h.cancel_confirmation,
+        reportRelayWarning: relayWarningHosts.has(h.id),
         checkedAt: lastReachability(db, "server", h.id)?.checkedAt ?? null, test: testView(history?.latest), slots: counts.get(h.id) ?? emptyCounts(),
       };
     }),

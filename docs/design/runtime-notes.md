@@ -72,10 +72,13 @@ credential is scoped to one run and one stored report. It becomes unusable once 
 the run. Each newly reserved launch records a one-way credential digest to reject reuse across
 launches. A fix opens its own relay for its own credential. The owning bridge retires the relay
 when a terminal runtime observation is recorded, including when a different bridge recorded it.
-The app re-derives credentials for open runs at startup. The bridge checks the native turn and
-reopens its original socket after observing an active phase. It records terminal observations
-and logs a fixed error when it cannot verify the turn. Recovery requires the same report directory
-and signing key.
+The app re-derives credentials for open runs at startup and waits up to 250 ms for recovery
+before continuing startup. Each bridge verifies up to four native turns at a time. A socket
+stays closed while its turn is unverified. The bridge retries with exponential backoff for
+up to 30 seconds and reopens the socket after observing an active turn whose ID matches any
+recorded native ID. It records terminal observations and logs once for those turns. Once the
+verification deadline passes, it logs once and Settings shows a server health warning while
+an affected run remains open in the app. Recovery requires the same report directory and signing key.
 Earlier bridge versions issued temporary socket paths. Running the reporter as a separate OS user
 is a later hardening option.
 
@@ -208,7 +211,8 @@ in the private reporting field of the start request. The same signing key also e
 when the server runs without a transport. The Settings health check keeps its own configured
 bridge health URL.
 
-A factory wrapping the bridge forwards `restoreReportRelays(recover)` and
+A factory wrapping the bridge forwards `restoreReportRelays(recover, signal)` and
 `recoverPendingStart(request, signal)` along with the other transport methods. The app validates
 both hooks for each registered server before starting the engine. Relay recovery uses the
-local app's scoped credential resolver and an authenticated T3 Code lookup.
+local app's scoped credential resolver and an authenticated T3 Code lookup. The wrapper
+returns the blocked launch keys reported by the bridge so the app can publish the health warning.

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { openDatabase } from "../src/db/index.ts";
 import { reportInstructions, RuntimeError, T3CodeBridge, T3CodeRuntime } from "../src/runtime/index.ts";
 
@@ -74,6 +75,7 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   let deletedAt: string | null = null;
   let projectedProject = "project";
   let projectionStatus = 200;
+  let projectionUnavailableOnce: (() => void) | undefined;
   let visibleRuns = 1;
   let projectedThread: string | undefined;
   let rejectDispatch: string | undefined;
@@ -91,6 +93,12 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
       await gate.wait;
     }
     if (projectionStatus !== 200) return new Response(null, { status: projectionStatus });
+    if (projectionUnavailableOnce) {
+      const notify = projectionUnavailableOnce;
+      projectionUnavailableOnce = undefined;
+      notify();
+      return new Response(null, { status: 503 });
+    }
     return Response.json({ projection: {
       thread: { id: projectedThread ?? threadId, projectId: projectedProject, archivedAt, deletedAt },
       runs: runs.slice(0, visibleRuns),
@@ -246,7 +254,11 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
     mkdirSync(dirname(fixPath!), { mode: 0o700 });
     const deadPid = execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }).trim();
     symlinkSync(deadPid, join(dirname(fixPath!), "owner"));
-    await restarted.restoreReportRelays((key) => key === fix.launchKey ? fix.reporting : undefined);
+    const unavailable = new Promise<void>((resolve) => { projectionUnavailableOnce = resolve; });
+    const recovery = restarted.restoreReportRelays((key) => key === fix.launchKey ? fix.reporting : undefined);
+    await unavailable;
+    await assert.rejects(submit(fixPath!), { code: "ENOENT" });
+    await recovery;
     assert.equal(await submit(fixPath!), 204);
     assert.deepEqual(received, Array(2).fill(`Bearer ${fixToken}`));
   });
@@ -305,7 +317,7 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   assert.equal(launches, 1);
   assert.equal(sends, 3);
 
-  for (const outcome of ["completed", "unknown"]) {
+  for (const outcome of ["completed", "unknown", "a different native turn"]) {
     await t.test(`restart keeps the relay closed when the fix is ${outcome}`, async (t) => {
       const previous = new T3CodeBridge({ ...options, store });
       const restored = new T3CodeBridge({ ...options, store: otherStore });
@@ -320,28 +332,80 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
       assert.ok(existsSync(path));
       previous.close();
       const run = runs.at(-1)!;
+      const originalNativeRun = run.id;
       if (outcome === "completed") Object.assign(run, { status: "completed", completedAt: "while-offline" });
-      else projectionStatus = 503;
+      else if (outcome === "unknown") projectionStatus = 503;
+      else run.id = "unexpected-native-run";
 
       const log = t.mock.method(console, "error", () => {});
+      const terminalLog = t.mock.method(console, "info", () => {});
       // The app still has the run open and can still derive its scoped credential.
-      await restored.restoreReportRelays((key) => key === request.launchKey ? reporting : undefined);
+      const blocked = await restored.restoreReportRelays(
+        (key) => key === request.launchKey ? reporting : undefined, AbortSignal.timeout(350));
       const beforeSubmit = received.length;
       await assert.rejects(submit(path), { code: "ENOENT" });
       assert.equal(received.length, beforeSubmit);
-      const saved = otherStore.prepare("SELECT terminal_run, terminal_phase FROM t3_bridge_launch WHERE reference = ?")
+      const saved = otherStore.prepare("SELECT native_run, terminal_run, terminal_phase FROM t3_bridge_launch WHERE reference = ?")
         .get(handle.reference)!;
+      assert.equal(saved.native_run, originalNativeRun);
       if (outcome === "completed") {
         assert.equal(saved.terminal_run, run.id);
         assert.equal(saved.terminal_phase, "waiting");
+        assert.deepEqual(blocked, []);
         assert.equal(log.mock.callCount(), 0);
+        assert.deepEqual(terminalLog.mock.calls.map((call) => call.arguments),
+          [["T3 Code report relay recovery found terminal turns. Their relays remain closed."]]);
       } else {
         assert.equal(saved.terminal_run, null);
+        assert.deepEqual(blocked, [request.launchKey]);
         assert.deepEqual(log.mock.calls.map((call) => call.arguments),
-          [["T3 Code report relay recovery could not verify an active turn. The relay remains closed."]]);
+          [["T3 Code report relay recovery timed out. Unverified relays remain closed."]]);
       }
     });
   }
+});
+
+test("relay verification uses a bounded parallel pool and abandons unverified relays at its deadline", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "t3-bridge-"));
+  const store = new DatabaseSync(":memory:");
+  const installationId = "installation-one";
+  const bridge = new T3CodeBridge({ endpoint: new URL("https://api.github.com"), bearer: "test-session",
+    store, reportDirectory: directory, installationId });
+  t.after(() => { bridge.close(); store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const pending = new Map<string, { url: string; token: string }>();
+  const insert = store.prepare(`INSERT INTO t3_bridge_launch
+    (launch_key, reference, project, report_digest, delivery) VALUES (?, ?, 'project', ?, 'accepted')`);
+  for (let index = 1; index <= 12; index++) {
+    const key = `work-${index}`;
+    const bearer = `bridge.${index}.${randomBytes(32).toString("base64url")}`;
+    const reference = createHash("sha256").update(JSON.stringify([installationId, key])).digest("hex");
+    insert.run(key, reference, createHash("sha256").update(bearer).digest("hex"));
+    pending.set(key, { url: "https://api.github.com", token: bearer });
+  }
+  let inFlight = 0;
+  let peak = 0;
+  t.mock.method(globalThis, "fetch", async (_url: URL, options: RequestInit) => {
+    const signal = options.signal!;
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    inFlight--;
+    throw signal.reason;
+  });
+  const log = t.mock.method(console, "error", () => {});
+  const safety = new AbortController();
+  const timer = setTimeout(() => safety.abort(), 100);
+  const watchdog = new AbortController();
+  t.after(() => { clearTimeout(timer); watchdog.abort(); });
+  const blocked = await Promise.race([
+    bridge.restoreReportRelays((key) => pending.get(key), safety.signal),
+    delay(1_000, undefined, { signal: watchdog.signal }).then(() => assert.fail("Relay verification did not finish")),
+  ]);
+  watchdog.abort();
+  assert.equal(peak, 4);
+  assert.equal(inFlight, 0);
+  assert.deepEqual(new Set(blocked), new Set(pending.keys()));
+  assert.equal(log.mock.callCount(), 1);
 });
 
 test("bridge recovery, report isolation, and cancellation across connections", async (t) => {

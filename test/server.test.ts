@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, get } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
 import {
@@ -738,6 +739,7 @@ test("configured startup re-derives report capabilities only for the transport's
       assert.ok(reporting?.token === reports.bridgeCredential(this.run.id));
       assert.equal(recover(closed.launch_key), undefined);
       assert.equal(recover((this.run.id === open.id ? other : open).launch_key), undefined);
+      return [];
     }
   }
   const app = createConfiguredApp(db, {
@@ -747,6 +749,45 @@ test("configured startup re-derives report capabilities only for the transport's
   t.after(async () => { await app.close(); db.close(); });
   await app.start();
   assert.deepEqual(transports, [host, otherHost]);
+});
+
+test("startup serves while report relays are pending and Settings warns about an open unverified turn", async (t) => {
+  const db = openDatabase(":memory:");
+  const at = FIXED_CLOCK;
+  const admin = session(db, "engine-admin", "admin", at);
+  insertProject(db, { name: "work", repo: "example/work" }, at);
+  const host = insertHost(db, { name: "worker" }, at, null);
+  const card = newCard(db, at, 1);
+  const run = reserveRun(db, { card_id: card, kind: "work", host_id: host, deadline_at: at + 60_000 }, at);
+  transitionRun(db, run.id, "starting", at, "test");
+  const material = randomBytes(32).toString("base64");
+  let finish!: (blocked: readonly string[]) => void;
+  const pending = new Promise<readonly string[]>((resolve) => { finish = resolve; });
+  class SlowTransport extends FakeT3CodeTransport {
+    async restoreReportRelays() { return pending; }
+  }
+  const app = createConfiguredApp(db, { origins: [ORIGIN], now: () => at, createTransport: () => new SlowTransport() },
+    { APP_REPORT_SIGNING_KEY: material });
+  const watchdog = new AbortController();
+  t.after(async () => {
+    finish([]);
+    watchdog.abort();
+    await app.close();
+    db.close();
+  });
+  await Promise.race([
+    app.start(),
+    delay(1_000, undefined, { signal: watchdog.signal }).then(() => assert.fail("Startup waited for relay verification")),
+  ]);
+  watchdog.abort();
+  const settings = async () => (await dispatch(app.handler, "/api/settings", admin))
+    .json<SettingsSnapshot>().servers[0]!.line;
+  assert.doesNotMatch(await settings(), /Report relay recovery could not verify/);
+  finish([run.launch_key]);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(await settings(), /Report relay recovery could not verify an open run/);
+  app.write(() => transitionRun(db, run.id, "failed", at, "test"));
+  assert.doesNotMatch(await settings(), /Report relay recovery could not verify/);
 });
 
 for (const hook of ["restoreReportRelays", "recoverPendingStart"] as const) {

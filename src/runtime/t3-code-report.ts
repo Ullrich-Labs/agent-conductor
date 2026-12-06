@@ -70,7 +70,8 @@ function runReportCommand({ url, token }: NonNullable<RuntimeStart["reporting"]>
 
 /** Stable across restarts so a previously delivered report command still reaches its own relay. */
 export async function openReportRelay(store: Db, root: string, reference: string,
-  reporting: NonNullable<RuntimeStart["reporting"]>, canSubmit: () => boolean) {
+  reporting: NonNullable<RuntimeStart["reporting"]>, canSubmit: () => boolean, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const directory = join(root, `${RELAY_PREFIX}${reference.slice(0, 24)}`);
   const socket = join(directory, "submit");
   const owner = join(directory, "owner");
@@ -107,23 +108,35 @@ export async function openReportRelay(store: Db, root: string, reference: string
       res.writeHead(error instanceof RequestError ? error.status : 502).end();
     }
   });
+  let closed = false;
   function close() {
+    if (closed) return;
+    closed = true;
     transaction(store, () => {
       server.close();
       server.closeAllConnections();
       rmSync(directory, { force: true, recursive: true });
     });
   }
+  let abort: (() => void) | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
+      abort = () => {
+        close();
+        reject(signal?.reason);
+      };
+      signal?.addEventListener("abort", abort, { once: true });
       server.once("error", reject);
       server.listen(socket, resolve);
     });
+    signal?.throwIfAborted();
     chmodSync(socket, 0o600);
     server.unref();
     return { instruction, close };
   } catch (error) {
     close();
     throw error;
+  } finally {
+    if (abort) signal?.removeEventListener("abort", abort);
   }
 }

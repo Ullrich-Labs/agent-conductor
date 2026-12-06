@@ -28,6 +28,7 @@ export interface T3CodeStop {
 export type T3CodeFailure = "not-accepted" | "outcome-unknown" | "unsupported" | "resume-unavailable";
 
 export type ReportRelayRecovery = (launchKey: string) => RuntimeStart["reporting"];
+export const REPORT_RELAY_RECOVERY_MS = 30_000;
 
 const RECOVERY_HOOKS = ["restoreReportRelays", "recoverPendingStart"] as const;
 
@@ -54,7 +55,8 @@ export class T3CodeTransportError extends Error {
 export abstract class T3CodeTransport {
   abstract ensureRun(request: RuntimeStart, signal?: AbortSignal): Promise<string>;
   abstract recoverPendingStart(request: RuntimeStart, signal?: AbortSignal): Promise<string | undefined>;
-  abstract restoreReportRelays(recover: ReportRelayRecovery): Promise<void>;
+  /** Return the launch keys whose report relays remain blocked after verification. */
+  abstract restoreReportRelays(recover: ReportRelayRecovery, signal?: AbortSignal): Promise<readonly string[]>;
   abstract sendToRun(reference: string, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void>;
   abstract wasSentToRun(reference: string, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
   abstract readRun(reference: string, signal?: AbortSignal): Promise<T3CodeRun>;

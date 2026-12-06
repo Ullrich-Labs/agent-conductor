@@ -196,9 +196,10 @@ export class FakeT3CodeTransport extends T3CodeTransport {
     return undefined;
   }
 
-  restoreReportRelays(recover: ReportRelayRecovery): Promise<void>;
-  async restoreReportRelays(): Promise<void> {
+  restoreReportRelays(recover: ReportRelayRecovery): Promise<readonly string[]>;
+  async restoreReportRelays(): Promise<readonly string[]> {
     // The in-memory fake has no report sockets.
+    return [];
   }
 
   #handle(reference: string): RuntimeHandle {
