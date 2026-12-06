@@ -2,6 +2,7 @@
 // This module is the only writer of card.stage. Each stage change replaces the open stage interval and writes
 // its event row in the same transaction (rules 13 and 19).
 
+import { validateCardLink } from "../card-link.ts";
 import { all, insert, one, run, transaction, type Db } from "./connection.ts";
 import {
   CLOSED_CARD_STAGES,
@@ -22,6 +23,8 @@ export interface ProjectRow {
   name: string;
   repo: string;
   default_branch: string;
+  task_cursor: string | null;
+  task_sync_revision: number;
   enabled: 0 | 1;
   created_at: number;
 }
@@ -34,6 +37,8 @@ export interface CardRow {
   title: string;
   url: string;
   external_url: string | null;
+  task_issue: string | null;
+  task_pull_request: string | null;
   size: CardSize | null;
   risk: CardRisk | null;
   order_key: number;
@@ -149,7 +154,7 @@ export function insertCard(db: Db, card: NewCard, at: number, actor: string): nu
         source_key,
         title: card.title,
         url: card.url,
-        external_url: card.external_url ?? null,
+        external_url: validateCardLink(card.external_url ?? null),
         size: card.size ?? null,
         risk: card.risk ?? null,
         order_key,
@@ -282,26 +287,26 @@ export function setCardPullRequest(
   });
 }
 
-/** Updates the fields copied from the task source. */
+/** Updates the fields copied from the task source. The local link has its own writer. */
 export function updateCardDetails(
   db: Db,
   cardId: number,
-  fields: {
-    title: string;
-    url: string;
-    external_url: string | null;
-    size: CardSize | null;
-    risk: CardRisk | null;
-    order_key: number;
-  },
+  fields: Pick<CardRow, "title" | "url" | "size" | "risk">,
 ): void {
   run(
     db,
-    `UPDATE card SET title = :title, url = :url, external_url = :external_url, size = :size, risk = :risk,
-                     order_key = :order_key
-     WHERE id = :id`,
-    { id: cardId, ...fields },
+    `UPDATE card SET title = :title, url = :url, size = :size, risk = :risk WHERE id = :id`,
+    { id: cardId, title: fields.title, url: fields.url, size: fields.size, risk: fields.risk },
   );
+}
+
+/** Edits or clears a local reference. Plain text is stored as text. */
+export function setCardExternalLink(db: Db, cardId: number, value: string | null): boolean {
+  const link = validateCardLink(value);
+  return run(db, "UPDATE card SET external_url = :link WHERE id = :id AND external_url IS NOT :link", {
+    id: cardId,
+    link,
+  }) !== 0;
 }
 
 export function getOpenStageInterval(db: Db, cardId: number): StageIntervalRow | undefined {

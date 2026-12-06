@@ -195,3 +195,13 @@ test("cards are named by their content; small wording", () => {
   assert.match(css, /\.card \.m, \.card \.s \{ display: block;[^}]*text-overflow: ellipsis/, "status lines truncate with an ellipsis");
   assert.match(css, /@media \(prefers-color-scheme: light\)/, "a light theme follows the system");
 });
+
+test("the drawer displays the local card link as escaped text or a web link", () => {
+  const s = structuredClone(snapshots.edges);
+  const card = s.cards[0];
+  const view = model(s, { openCardId: card.id });
+  card.externalUrl = "REF-14 <draft>";
+  assert.match(renderPage(view), /<dt>Linked item<\/dt><dd>REF-14 &lt;draft&gt;<\/dd>/);
+  card.externalUrl = "https://github.com/example/reference/issues/14";
+  assert.match(renderPage(view), /href="https:\/\/github\.com\/example\/reference\/issues\/14"[^>]*>Linked item<\/a>/);
+});

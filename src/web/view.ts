@@ -2,6 +2,7 @@
 // Section 5 of docs/design/now-screen-data.md: group by lane, order by sortKey, count lists, format
 // times, pick colours from tone/state/kind/role, hide what is null. No rule logic here.
 
+import { cardLinkHref } from "../card-link.ts";
 import type {
   Batch, Card, CardAction, Id, LaneMeta, Need, NeedKind, NeedOption, NowSnapshot, RunState, RunView, Server,
   SlotRole, Stage, WaitingOn,
@@ -358,6 +359,8 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
   if (findings) facts.push(["Open findings", findings]);
   const sizeRisk = [c.size ? `size ${c.size}` : null, c.risk ? `${c.risk} risk` : null].filter((x): x is string => !!x);
   if (sizeRisk.length) facts.push(["Card", sizeRisk.join(" · ")]);
+  const externalHref = cardLinkHref(c.externalUrl);
+  if (c.externalUrl && externalHref === null) facts.push(["Linked item", c.externalUrl]);
   if (c.pr) facts.push(["Head", c.pr.headSha]);
   if (c.doneAt !== null) facts.push(["Closed", clock(c.doneAt, tz) + (c.startToEndMs !== null ? ` · ${span(c.startToEndMs)} start to end` : "")]);
 
@@ -393,7 +396,7 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
     </div>
     <button class="btn sm close" data-act="close" aria-label="Close the card">Close</button>
   </div>
-  <div class="acts">${c.detail.actions.map((a) => renderAction(m, c, a)).join("")}${safeHref(c.externalUrl) ? `<a class="btn sm" href="${attr(safeHref(c.externalUrl)!)}" target="_blank" rel="noopener">Linked item</a>` : ""}</div>
+  <div class="acts">${c.detail.actions.map((a) => renderAction(m, c, a)).join("")}${externalHref ? `<a class="btn sm" href="${attr(externalHref)}" target="_blank" rel="noopener">Linked item</a>` : ""}</div>
   ${needs.map((n) => renderNeed(m, s, n, "drawer")).join("")}
   <div class="dgrid">
     <section class="say"><h3>What is happening</h3><p>${h(c.detail.happening)}</p>${happeningExtra.length ? `<p class="dim">${happeningExtra.join(" ")}</p>` : ""}</section>

@@ -144,6 +144,7 @@ const server = createServer(guardHandler(async (req, res) => {
   if (req.method === "GET" && path === "/favicon.ico") { res.writeHead(204); return res.end(); }
   if (req.method === "GET" && path === "/") return reply(res, 200, page("Now"), TYPES[".html"]);
   if (req.method === "GET" && path.startsWith("/static/")) return serveFile(res, staticDir, path.slice(8), [".css"]);
+  if (req.method === "GET" && path === "/app/card-link.js") return serveFile(res, distDir, "card-link.js", [".js"]);
   if (req.method === "GET" && /^\/app\/(web|now|settings)\//.test(path)) return serveFile(res, distDir, path.slice(5), [".js"]);
   if (req.method === "GET" && path === "/api/now") {
     return reply(res, 200, JSON.stringify(session(name).server.snapshot()), "application/json");

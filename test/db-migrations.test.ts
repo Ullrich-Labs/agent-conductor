@@ -10,7 +10,9 @@ import { Worker } from "node:worker_threads";
 import {
   MIGRATIONS,
   exportDatabase,
+  getCard,
   getInstallationId,
+  getProject,
   insertCard,
   insertProject,
   openDatabase,
@@ -54,20 +56,41 @@ test("a fresh database is created by the migrations alone", (t) => {
   assert.deepEqual(tables, TABLES);
   assert.deepEqual(rows(db, "SELECT version, name, applied_at FROM schema_migration"), [
     { version: 1, name: "initial-schema", applied_at: 1000 },
+    { version: 2, name: "task-source", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
   healthy(db);
 });
 
+test("the task source migration preserves existing cards and local links", (t) => {
+  const file = join(tempDir(t), "app.db");
+  const original = openDatabase(file, { migrations: MIGRATIONS.slice(0, 1) });
+  const project = insertProject(original, { name: "one", repo: "acme/one" }, 1);
+  const source_key = "1";
+  const card = insertCard(original, {
+    project_id: project, source_key, title: "First", url: "issue", external_url: "Ticket 9",
+  }, 2, "test");
+  original.close();
+
+  const upgraded = openDatabase(file);
+  t.after(() => upgraded.close());
+  assert.equal(getProject(upgraded, project)?.task_cursor, null);
+  assert.equal(getProject(upgraded, project)?.task_sync_revision, 0);
+  assert.equal(getCard(upgraded, card)?.task_issue, null);
+  assert.equal(getCard(upgraded, card)?.task_pull_request, null);
+  assert.equal(getCard(upgraded, card)?.external_url, "Ticket 9");
+  healthy(upgraded);
+});
+
 test("reopening applies nothing new, and a database from a newer or different app is refused", (t) => {
   const file = join(tempDir(t), "app.db");
   openDatabase(file, { now: () => 1 }).close();
   const again = openDatabase(file, { now: () => 2 });
-  assert.deepEqual(rows(again, "SELECT version, applied_at FROM schema_migration"), [{ version: 1, applied_at: 1 }]);
+  assert.deepEqual(rows(again, "SELECT version, applied_at FROM schema_migration"), [{ version: 1, applied_at: 1 }, { version: 2, applied_at: 1 }]);
   again.close();
 
-  const newer = [...MIGRATIONS, { version: 2, name: "later", sql: "CREATE TABLE later (id INTEGER PRIMARY KEY) STRICT;" }];
+  const newer = [...MIGRATIONS, { version: 3, name: "later", sql: "CREATE TABLE later (id INTEGER PRIMARY KEY) STRICT;" }];
   openDatabase(file, { migrations: newer }).close();
   assert.throws(() => openDatabase(file), /does not know; use a newer app/);
   assert.throws(() => openDatabase(file, { migrations: [{ ...MIGRATIONS[0]!, name: "other" }] }), /does not match/);
@@ -76,12 +99,12 @@ test("reopening applies nothing new, and a database from a newer or different ap
 
 test("a failing migration leaves no trace", (t) => {
   const file = join(tempDir(t), "app.db");
-  const broken = [...MIGRATIONS, { version: 2, name: "broken", sql: "CREATE TABLE half (id INTEGER PRIMARY KEY); SELECT * FROM missing;" }];
-  assert.throws(() => openDatabase(file, { migrations: broken }), /migration 2 \(broken\) failed/);
+  const broken = [...MIGRATIONS, { version: 3, name: "broken", sql: "CREATE TABLE half (id INTEGER PRIMARY KEY); SELECT * FROM missing;" }];
+  assert.throws(() => openDatabase(file, { migrations: broken }), /migration 3 \(broken\) failed/);
   const db = openDatabase(file);
   t.after(() => db.close());
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'half'").get()?.n, 0);
-  assert.deepEqual(rows(db, "SELECT version FROM schema_migration"), [{ version: 1 }]);
+  assert.deepEqual(rows(db, "SELECT version FROM schema_migration"), [{ version: 1 }, { version: 2 }]);
   assert.throws(() => openDatabase(":memory:", { migrations: [{ ...MIGRATIONS[0]!, version: 2 }] }), /count up from 1/);
 });
 
@@ -110,7 +133,7 @@ test("concurrent opens of a new database apply each migration once", async (t) =
     await Promise.all(workers.map((worker) => worker.terminate()));
     assert.deepEqual(outcomes.filter((o) => !o.ok), [], `round ${round}`);
     const db = openDatabase(file);
-    assert.deepEqual(rows(db, "SELECT version FROM schema_migration"), [{ version: 1 }]);
+    assert.deepEqual(rows(db, "SELECT version FROM schema_migration"), [{ version: 1 }, { version: 2 }]);
     db.close();
   }
 });
@@ -123,12 +146,14 @@ test("a migration may rebuild a referenced table, and broken references roll it 
   db.close();
   // The SQLite table-rebuild procedure: new table, copy, drop, rename, then the guards again.
   const rebuild = (name: string, copy: string) => ({
-    version: 2,
+    version: 3,
     name,
     sql: `
       CREATE TABLE project_new (
         id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, repo TEXT NOT NULL UNIQUE,
         default_branch TEXT NOT NULL DEFAULT 'main', enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        task_cursor TEXT CHECK (task_cursor IS NULL OR json_valid(task_cursor)),
+        task_sync_revision INTEGER NOT NULL DEFAULT 0 CHECK (task_sync_revision >= 0),
         archived_at INTEGER, created_at INTEGER NOT NULL
       ) STRICT;
       ${copy}
@@ -142,19 +167,19 @@ test("a migration may rebuild a referenced table, and broken references roll it 
 
   // Without the copy the cards point at nothing: the check before commit refuses and nothing changes.
   assert.throws(() => openDatabase(file, { migrations: [...MIGRATIONS, rebuild("lose-projects", "")] }), (error: Error) => {
-    assert.match(error.message, /migration 2 \(lose-projects\) failed/);
+    assert.match(error.message, /migration 3 \(lose-projects\) failed/);
     assert.match(String((error.cause as Error).message), /broken foreign key/);
     return true;
   });
   const unchanged = openDatabase(file);
-  assert.deepEqual(rows(unchanged, "SELECT version FROM schema_migration"), [{ version: 1 }]);
+  assert.deepEqual(rows(unchanged, "SELECT version FROM schema_migration"), [{ version: 1 }, { version: 2 }]);
   assert.equal(rows(unchanged, "SELECT id FROM project").length, 1);
   assert.equal((unchanged.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys, 1);
   unchanged.close();
 
   const migrated = openDatabase(file, { migrations: [...MIGRATIONS, rebuild("add-archived-at", copyRows)] });
   t.after(() => migrated.close());
-  assert.deepEqual(rows(migrated, "SELECT version FROM schema_migration"), [{ version: 1 }, { version: 2 }]);
+  assert.deepEqual(rows(migrated, "SELECT version FROM schema_migration"), [{ version: 1 }, { version: 2 }, { version: 3 }]);
   assert.deepEqual(rows(migrated, "SELECT p.name, p.archived_at FROM card c JOIN project p ON p.id = c.project_id"), [
     { name: "one", archived_at: null },
   ]);

@@ -1,5 +1,7 @@
 import { sql as initialSchema } from "./0001-initial-schema.ts";
 
+import { sql as taskSource } from "./0002-task-source.ts";
+
 export interface Migration {
   readonly version: number;
   readonly name: string;
@@ -9,4 +11,5 @@ export interface Migration {
 /** All migrations in order. Versions start at 1 and have no gaps. Append; never edit a merged entry. */
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "initial-schema", sql: initialSchema },
+  { version: 2, name: "task-source", sql: taskSource },
 ];

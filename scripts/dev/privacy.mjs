@@ -6,6 +6,7 @@ import { readRepositoryText, repositoryFiles } from "./repository-files.mjs";
 
 // Public references used by the project and its package lock.
 const publicHosts = new Set([
+  "api.github.com",
   "eslint.org",
   "github.com",
   "opencollective.com",

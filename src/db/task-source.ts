@@ -1,0 +1,23 @@
+import { json, run, type Db } from "./connection.ts";
+
+export interface StoredTaskIssue {
+  id: number | null;
+  updatedAt: number | null;
+  state: "open" | "closed" | "unavailable";
+  bodyDigest: string | null;
+}
+
+export function updateProjectTaskCursor(db: Db, projectId: number, cursor: unknown): void {
+  run(db, `UPDATE project SET task_cursor = :cursor, task_sync_revision = task_sync_revision + 1 WHERE id = :id`, {
+    id: projectId,
+    cursor: json(cursor),
+  });
+}
+
+export function updateCardTaskIssue(db: Db, cardId: number, issue: StoredTaskIssue): void {
+  run(db, "UPDATE card SET task_issue = :issue WHERE id = :id", { id: cardId, issue: json(issue) });
+}
+
+export function updateCardTaskPullRequest(db: Db, cardId: number, observation: string): void {
+  run(db, "UPDATE card SET task_pull_request = :observation WHERE id = :id", { id: cardId, observation });
+}
