@@ -105,13 +105,23 @@ test("unauthenticated screen redirects honor the client's HTML preference", asyn
     asset: (path) => path === "/sign-in" ? { type: "text/html", body: "Sign in" } : undefined,
   });
   for (const [path, location] of [["/", "/sign-in"], ["/settings", "/sign-in?next=/settings"]]) {
-    for (const accept of ["text/html;q=0", "application/json, text/html;q=0.000, */*;q=1"]) {
+    for (const accept of [
+      "text/html;q=0",
+      "application/json, text/html;q=0.000, */*;q=1",
+      'text/html;profile="a,b";q=0',
+      String.raw`text/html;profile="a\",b";q=0`,
+    ]) {
       const response = await f.request(path, { headers: { accept } });
       assert.equal(response.statusCode, 401, `${path} with ${accept}`);
       assert.equal(response.headers.has("location"), false);
       assert.deepEqual(response.chunks, []);
     }
-    for (const accept of ["text/html", "application/json, text/html;q=0.5"]) {
+    for (const accept of [
+      "text/html",
+      "application/json, text/html;q=0.5",
+      'text/html;profile="a;q=0;b";q=0.5',
+      String.raw`application/json;profile="a\\", text/html;q=0.5`,
+    ]) {
       const response = await f.request(path, { headers: { accept } });
       assert.equal(response.statusCode, 302, `${path} with ${accept}`);
       assert.equal(response.headers.get("location"), location);
