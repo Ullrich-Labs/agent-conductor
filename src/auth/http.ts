@@ -26,6 +26,7 @@ export interface HttpOptions {
   /** Public origins with explicit non-default ports. The TLS proxy must preserve Host. */
   origins: readonly string[];
   now?: () => number;
+  waitForSignInDelay?: (ms: number) => Promise<void>;
 }
 
 class RequestError extends Error {
@@ -115,7 +116,7 @@ function accountResponse(res: ServerResponse, result: keyof typeof ACCOUNT_STATU
 /** Install as the single request listener, before all static, API, and stream routes. */
 export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: AppHandler) {
   const origins = configuredOrigins(options.origins);
-  const sessions = createSessions(db, options.now ?? Date.now);
+  const sessions = createSessions(db, options.now ?? Date.now, options.waitForSignInDelay);
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     securityHeaders(res);
@@ -152,8 +153,12 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
 
     if (signIn) {
       const { name: username, password } = await readJson(req);
-      if (!validName(username) || !validPasswordInput(password)) return noBody(res, 401);
-      const result = await sessions.signIn(username, password, req.socket.remoteAddress ?? "", sessionToken);
+      const result = await sessions.signIn(
+        validName(username) ? username : undefined,
+        validPasswordInput(password) ? password : undefined,
+        req.socket.remoteAddress ?? "",
+        sessionToken,
+      );
       if (result.status === 429) res.setHeader("Retry-After", result.retry);
       if (result.status === 204) setCookie(result.sessionToken, SESSION_MS / 1000);
       return noBody(res, result.status);

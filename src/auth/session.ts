@@ -1,27 +1,15 @@
 import { createHash, randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { type Db, transaction } from "../db/connection.ts";
 import * as data from "../db/auth.ts";
 import { hashPassword, validName, validPassword, verifyPassword } from "./password.ts";
 
 export { ROLES, type Role } from "../db/auth.ts";
 export const SESSION_MS = 12 * 60 * 60 * 1000;
-const WINDOW_MS = 5 * 60 * 1000;
-const CLIENT_LOGIN_FAILURES = 5;
-const UNKNOWN_LOGIN_FAILURES = 30;
+const FAILURE_WINDOW_MS = 5 * 60 * 1000;
+const FIRST_FAILURE_DELAY_MS = 125;
+const MAX_FAILURE_DELAY_MS = 4_000;
 const MAX_HASHES = 2;
-
-interface FailureBudget {
-  failures: number;
-  pending: number;
-}
-
-function signInWindow(started: number) {
-  return {
-    started,
-    pairs: new Map<string, FailureBudget>(),
-    unknown: { failures: 0, pending: 0 },
-  };
-}
 
 export interface Identity {
   userId: number;
@@ -49,9 +37,11 @@ export async function bootstrapAdmin(db: Db, name: string, password: string, at 
   return id;
 }
 
-export function createSessions(db: Db, now: () => number) {
+export function createSessions(db: Db, now: () => number, wait: (ms: number) => Promise<void> = delay) {
   const listeners = new Set<{ userId: number; check: () => void }>();
-  let window = signInWindow(now());
+  const addressDelays = new Map<string, number>();
+  const loginDelays = new Map<string, number>();
+  let windowStarted = now();
   let activeHashes = 0;
 
   function authenticate(token: string | undefined): Session | undefined {
@@ -80,37 +70,36 @@ export function createSessions(db: Db, now: () => number) {
     }
   }
 
-  async function signIn(name: string, password: string, address: string, previousToken: string | undefined) {
+  async function delayFailure(address: string, name: string | undefined): Promise<void> {
     const at = now();
-    if (at - window.started >= WINDOW_MS) window = signInWindow(at);
-    const currentWindow = window;
-    const account = data.findAccount(db, name);
-    const pair = `${address}|${name}`;
-    const budget = currentWindow.pairs.get(pair) ?? { failures: 0, pending: 0 };
-    const unknown = account ? undefined : currentWindow.unknown;
-    if (budget.failures + budget.pending >= CLIENT_LOGIN_FAILURES ||
-      (unknown && unknown.failures + unknown.pending >= UNKNOWN_LOGIN_FAILURES)) {
-      return { status: 429, retry: Math.ceil((currentWindow.started + WINDOW_MS - at) / 1000) } as const;
+    if (at - windowStarted >= FAILURE_WINDOW_MS) {
+      addressDelays.clear();
+      loginDelays.clear();
+      windowStarted = at;
     }
-    const valid = await usingHashSlot(async () => {
-      currentWindow.pairs.set(pair, budget);
-      budget.pending++;
-      if (unknown) unknown.pending++;
-      try {
-        const verified = await verifyPassword(password, account?.enabled === 1 ? account.password_hash : undefined);
-        if (!verified) {
-          budget.failures++;
-          if (unknown) unknown.failures++;
-        }
-        return verified;
-      } finally {
-        budget.pending--;
-        if (unknown) unknown.pending--;
-        if (!budget.failures && !budget.pending) currentWindow.pairs.delete(pair);
-      }
+    const addressDelay = increaseDelay(addressDelays, address);
+    const loginDelay = name === undefined ? 0 : increaseDelay(loginDelays, name);
+    await wait(Math.max(addressDelay, loginDelay));
+  }
+
+  function increaseDelay(delays: Map<string, number>, key: string): number {
+    const ms = Math.min((delays.get(key) ?? FIRST_FAILURE_DELAY_MS / 2) * 2, MAX_FAILURE_DELAY_MS);
+    delays.set(key, ms);
+    return ms;
+  }
+
+  async function signIn(name: string | undefined, password: string | undefined, address: string, previousToken: string | undefined) {
+    const account = await usingHashSlot(async () => {
+      const candidate = name === undefined ? undefined : data.findAccount(db, name);
+      const stored = password !== undefined && candidate?.enabled === 1 ? candidate.password_hash : undefined;
+      const verified = await verifyPassword(password ?? "", stored);
+      return verified && candidate ? candidate : null;
     });
-    if (valid === undefined) return { status: 429, retry: 1 } as const;
-    if (!valid || !account) return { status: 401 } as const;
+    if (account === undefined) return { status: 429, retry: 1 } as const;
+    if (account === null) {
+      await delayFailure(address, name);
+      return { status: 401 } as const;
+    }
     const previous = authenticate(previousToken);
     const sessionToken = randomBytes(32).toString("base64url");
     const created = now();
@@ -121,7 +110,10 @@ export function createSessions(db: Db, now: () => number) {
       data.createSession(db, digest(sessionToken), account.id, created, created + SESSION_MS);
       return true;
     });
-    if (!signedIn) return { status: 401 } as const;
+    if (!signedIn) {
+      await delayFailure(address, name);
+      return { status: 401 } as const;
+    }
     if (previous) notify(previous.userId);
     return { status: 204, sessionToken } as const;
   }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHook } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { createServer, request, type IncomingMessage } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -52,6 +52,7 @@ function duringNextHash(t: TestContext, act: () => void): void {
 async function fixture(t: TestContext, origin = ORIGIN) {
   const db = openDatabase(":memory:");
   let clock = 10_000;
+  const signInDelays: number[] = [];
   let dispatches = 0;
   const expected = randomValue();
   const replacement = randomValue();
@@ -67,7 +68,11 @@ async function fixture(t: TestContext, origin = ORIGIN) {
   ]);
   const keyStore = createKeyStore(db, { current: 1, versions: new Map([[1, salt]]) }, probes, () => clock);
   const writers = new Set<(message: object) => boolean>();
-  const server = createServer(createAuthenticatedHandler(db, { origins: [origin], now: () => clock }, async (req, res, ctx) => {
+  const server = createServer(createAuthenticatedHandler(db, {
+    origins: [origin],
+    now: () => clock,
+    waitForSignInDelay: async (ms) => { signInDelays.push(ms); clock += ms; },
+  }, async (req, res, ctx) => {
     dispatches++;
     const path = ctx.url.pathname;
     if (path === STREAM && ctx.method === "GET") {
@@ -181,7 +186,7 @@ async function fixture(t: TestContext, origin = ORIGIN) {
   }
 
   return {
-    admin, user, signIn, signInResponse, response, stream, db, expected, replacement,
+    admin, user, signIn, signInResponse, response, stream, db, expected, replacement, signInDelays,
     dispatches: () => dispatches, checks: () => checks, advance: (ms: number) => { clock += ms; },
     beat: () => { for (const send of writers) send({ type: "beat" }); },
     rotatedStore: () => createKeyStore(db, { current: 2, versions: new Map([[1, salt], [2, randomBytes(32)]]) }, probes),
@@ -621,50 +626,79 @@ test("key rotation is atomic, preserves replacement metadata, and audits each ke
   assert.throws(() => loadMasterKeys({ APP_SECRET_KEY_VERSION: "1", APP_SECRET_KEYS: "{}" }), /configuration/);
 });
 
-test("sign-in attempts are limited before scrypt, including concurrent guesses and unknown names", async (t) => {
+test("failed sign-ins slow down and a shared proxy address can still sign in correctly", async (t) => {
   const f = await fixture(t);
-  const id = await bootstrapAdmin(f.db, "primary", f.expected);
-  const guess = (name: string, password: string) => f.response({
-    method: "POST", data: { name, password }, headers: { "X-Forwarded-For": randomValue() },
+  await bootstrapAdmin(f.db, "primary", f.expected);
+  const guess = (name: string, password: string, client: string) => f.response({
+    method: "POST", data: { name, password }, headers: { "X-Forwarded-For": client },
   });
-  for (let i = 0; i < 5; i++) assert.equal((await guess("primary", randomValue())).status, 401);
-  const limited = await guess("primary", f.expected);
-  assert.equal(limited.status, 429);
-  assert.equal(limited.headers["retry-after"], "300");
-  assert.equal(f.db.prepare("SELECT count(*) AS n FROM session WHERE user_id = ?").get(id)?.n, 0);
-  const burst = await Promise.all(Array.from({ length: 6 }, (_, i) => guess(`unknown-${i}`, randomValue())));
-  assert.ok(burst.filter((response) => response.status === 429).length >= 4);
-  assert.ok(burst.every(({ status, text }) => (status === 401 || status === 429) && text === ""));
-  f.advance(300_000);
-  assert.equal((await guess("primary", f.expected)).status, 204);
-});
-
-test("exhausting the unknown-login budget still allows the correct admin password", async (t) => {
-  const f = await fixture(t);
-  await bootstrapAdmin(f.db, "primary", f.expected);
-  for (let i = 0; i < 30; i += 2) {
-    const pair = await Promise.all([i, i + 1].map((n) => {
-      const guess = randomValue();
-      return f.response({ method: "POST", data: { name: `absent-${n}`, password: guess } });
-    }));
-    assert.ok(pair.every(({ status }) => status === 401));
+  for (let i = 1; i <= 10; i++) {
+    const result = await guess(i < 6 ? "primary" : `missing-${i}`, randomValue(), `192.0.2.${i}`);
+    assert.equal(result.status, 401);
+    assert.equal(result.text, "");
   }
-  const guess = randomValue();
-  const limited = await f.response({ method: "POST", data: { name: "another", password: guess } });
-  assert.equal(limited.status, 429);
-  await f.signIn("primary", f.expected);
+  assert.deepEqual(f.signInDelays, [125, 250, 500, 1000, 2000, 4000, 4000, 4000, 4000, 4000]);
+  assert.equal((await guess("primary", f.expected, "192.0.2.20")).status, 204);
+  assert.equal(f.signInDelays.length, 10);
+  f.advance(300_000);
+  assert.equal((await guess("primary", randomValue(), "192.0.2.20")).status, 401);
+  assert.equal(f.signInDelays.at(-1), 125);
 });
 
-test("a login's failure budget follows the client address and successful sign-ins do not consume it", async (t) => {
+test("known and unknown logins get the same failed response, delay and scrypt work after a name spray", async (t) => {
   const f = await fixture(t);
   await bootstrapAdmin(f.db, "primary", f.expected);
-  const sessions = createSessions(f.db, () => 10_000);
-  const signIn = (value: string, address: string) => sessions.signIn("primary", value, address, undefined);
+  let hashes = 0;
+  const hook = createHook({ init(_id, type) { if (type === "SCRYPTREQUEST") hashes++; } });
+  t.after(() => { hook.disable(); });
+  hook.enable();
+  for (let i = 0; i < 31; i++) {
+    assert.equal((await f.signInResponse(`absent-${i}`, randomValue())).status, 401);
+  }
+  const failedKnown = await f.signInResponse("primary", randomValue());
+  const failedUnknown = await f.signInResponse("unused", randomValue());
+  assert.equal(hashes, 33);
+  for (const { status, text, headers } of [failedKnown, failedUnknown]) {
+    assert.equal(status, 401);
+    assert.equal(text, "");
+    assert.equal(headers["retry-after"], undefined);
+    assert.equal(headers["set-cookie"], undefined);
+  }
+  assert.deepEqual(f.signInDelays.slice(-2), [4000, 4000]);
+  await f.signIn("primary", f.expected);
+  assert.equal(f.signInDelays.length, 33);
+});
+
+test("failure delay follows the login across addresses and leaves hash slots available", { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t);
+  await bootstrapAdmin(f.db, "primary", f.expected);
+  const gate = new EventEmitter();
+  const failuresWaiting = once(gate, "waiting");
+  const releaseFailure = once(gate, "release");
+  const delays: number[] = [];
+  const sessions = createSessions(f.db, () => 10_000, async (ms) => {
+    delays.push(ms);
+    if (delays.length === 2) gate.emit("waiting");
+    await releaseFailure;
+  });
+  const attempt = (name: string, password: string, address: string) => sessions.signIn(name, password, address, undefined);
   const first = "192.0.2.1";
   const second = "192.0.2.2";
-  for (let i = 0; i < 5; i++) assert.equal((await signIn(randomValue(), first)).status, 401);
-  assert.equal((await signIn(randomValue(), first)).status, 429);
-  for (let i = 0; i < 6; i++) assert.equal((await signIn(f.expected, second)).status, 204);
+  const wrong = randomValue();
+  const failing = attempt("primary", wrong, first);
+  const secondHash = attempt("absent", wrong, first);
+  assert.deepEqual(await attempt("primary", f.expected, second), { status: 429, retry: 1 });
+  assert.deepEqual(await attempt("absent", wrong, second), { status: 429, retry: 1 });
+  await failuresWaiting;
+  let completed = false;
+  void failing.then(() => { completed = true; });
+  assert.equal((await attempt("primary", f.expected, second)).status, 204);
+  assert.equal(completed, false);
+  gate.emit("release");
+  assert.equal((await failing).status, 401);
+  assert.equal((await secondHash).status, 401);
+  assert.equal((await attempt("primary", wrong, second)).status, 401);
+  assert.deepEqual(delays, [125, 250, 250]);
 });
 
 test("new passwords require twelve Unicode code points, including emoji and combining marks", () => {
@@ -722,16 +756,35 @@ test("settings, projects, and servers record the actor for each change and roll 
   assert.equal(db.prepare("SELECT enabled FROM project WHERE id = ?").get(project)?.enabled, 0);
 });
 
-test("settings audit keeps ordinary values and redacts values marked secret by name or kind", (t) => {
+test("settings audit stores safe scalars and field names without any nested values", (t) => {
   const db = openDatabase(":memory:");
   t.after(() => db.close());
   const actor = insertUser(db, "actor", 1);
-  setSetting(db, "provider.apiKey", randomValue(), 2, actor);
-  setSetting(db, "provider.connection", { kind: "write-only", value: randomValue() }, 3, actor);
-  setSetting(db, "preferences", { kind: "number", parallel: 2 }, 4, actor);
-  assert.deepEqual(listAudit(db).reverse().map(({ target, detail }) => [target, detail]), [
-    ["setting:provider.apiKey", '{"changed":true}'],
-    ["setting:provider.connection", '{"changed":true}'],
-    ["setting:preferences", '{"value":{"kind":"number","parallel":2}}'],
-  ]);
+  const sensitive = randomValue();
+  const names = ["PaSSword", "privateKey", "authorization", "TOKEN", "credentials", "Secret"];
+  const markedFields = Object.fromEntries(names.map((name) => [name, sensitive]));
+  setSetting(db, "provider.connection", { endpoint: sensitive, nested: { ...markedFields }, ...markedFields }, 2, actor);
+  setSetting(db, "provider.alternates", [{ label: sensitive }, [sensitive]], 3, actor);
+  setSetting(db, "provider.signature", { kind: "write-only", value: sensitive }, 4, actor);
+  setSetting(db, "provider.apiKey", sensitive, 5, actor);
+  setSetting(db, "provider.authorization", sensitive, 6, actor);
+  setSetting(db, "ui.theme", "light", 7, actor);
+  setSetting(db, "ui.scale", 2, 8, actor);
+  setSetting(db, "ui.compact", true, 9, actor);
+  setSetting(db, "ui.selection", null, 10, actor);
+  const entries = listAudit(db).reverse();
+  assert.ok(entries.every(({ detail }) => !detail?.includes(sensitive)), "audit detail must exclude the sensitive value");
+  const expected: [string, { keys?: string[]; value?: string | number | boolean }][] = [
+    ["provider.connection", { keys: ["endpoint", "nested"] }],
+    ["provider.alternates", { keys: ["0", "1"] }],
+    ["provider.signature", {}],
+    ["provider.apiKey", {}],
+    ["provider.authorization", {}],
+    ["ui.theme", { value: "light" }],
+    ["ui.scale", { value: 2 }],
+    ["ui.compact", { value: true }],
+    ["ui.selection", {}],
+  ];
+  assert.deepEqual(entries.map(({ detail }) => JSON.parse(detail!)),
+    expected.map(([key, fields]) => ({ key, changed: true, ...fields })));
 });

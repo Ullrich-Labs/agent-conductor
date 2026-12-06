@@ -4,7 +4,7 @@
 
 - **Accounts.** Use a lowercase login name as the display name. Derive password verifiers with
   asynchronous `node:crypto` scrypt (N=131072, r=8, p=1), a random 16-byte salt and a 32-byte hash.
-  Compare in constant time and use the same scrypt work for an unknown login within its budget.
+  Compare in constant time and perform the same scrypt work with a dummy verifier for an unknown login.
   New passwords require at least 12 Unicode code points and at most 1024 UTF-8 bytes. Existing
   verifiers remain usable. Legacy user rows remain historical actors.
 - **Bootstrap.** With the HTTP process stopped, build and run
@@ -42,12 +42,13 @@
   the account's other sessions. Admin password resets, disabling an account and signing it out
   everywhere end all of its sessions and immediately close their streams. Re-enabling permits
   a fresh sign-in. Account changes and session revocations commit together with their audit record.
-- **Sign-in limits.** Each five-minute window allows five failures per socket address and login
-  pair. A process-wide budget of 30 failures applies only to unknown logins, so attempts against
-  invented names cannot exhaust the budget for an existing login. Pending attempts reserve failure
-  slots until verification finishes. The two concurrent scrypt slots still bound memory and return
-  a short retry when busy. Clients behind one proxy share its socket address. Forwarded headers
-  are ignored. Counters reset on process restart.
+- **Sign-in limits.** At most two scrypt jobs run at once. When both slots are busy, sign-in
+  returns the same short retry for every login without looking up the account. An admitted failure
+  responds with an empty 401 after a delay. Delays start at 125 ms and double up to four seconds
+  independently for each socket address and each login. A failure waits for the longer delay.
+  Known and unknown names use the same rules. Success skips the delay, so failures from other
+  clients behind the same TLS proxy cannot lock out a correct login. Forwarded headers are ignored.
+  Delay history resets every five minutes and on process restart.
 - **Keys.** Inject a versioned ring through `APP_SECRET_KEYS` (JSON from integer version to
   base64-encoded 32-byte key) and `APP_SECRET_KEY_VERSION` (current version). Keep it outside
   the repository and separate from database backups. AES-256-GCM uses a new 96-bit nonce per write
@@ -60,5 +61,8 @@
   Re-encryption and its audit rows commit together and preserve replacement metadata. Keep old
   master keys separately for backups that still require them. Account, role, settings, project,
   server and key mutations write audit rows in the same transaction. Session creation and explicit
-  revocation are also audited. Secret-bearing settings record only the key name and a changed
-  marker. Expiry cleanup and key tests are transient operations.
+  revocation are also audited. Every setting audit records its name and a changed marker. Ordinary
+  strings, numbers and booleans also record their value. Objects and arrays contribute only their
+  top-level field names, omitting names that match credential markers. Secret-bearing settings
+  contribute only the name and marker. Audit rows are append-only. No release shipped the earlier
+  format, so a historical scrub is unnecessary. Expiry cleanup and key tests are transient operations.

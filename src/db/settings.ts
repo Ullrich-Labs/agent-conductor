@@ -71,15 +71,27 @@ export function listSettings(db: Db): SettingRow[] {
 }
 
 function marksSecret(label: string): boolean {
-  const words = label.replace(/([A-Z])([A-Z][a-z])/g, "$1_$2").replace(/([a-z0-9])([A-Z])/g, "$1_$2");
-  return /(?:^|[^a-z0-9])(?:secrets?|tokens?|passwords?|passphrases?|credentials?|(?:api|private|access)[^a-z0-9]*keys?|write[^a-z0-9]*only)(?:$|[^a-z0-9])/i.test(words);
+  return /password|secret|token|key|credential|authorization|passphrase|write[^a-z0-9]*only/i.test(label);
+}
+
+function settingAuditDetail(key: string, value: unknown) {
+  const detail = { key, changed: true };
+  if (marksSecret(key)) return detail;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return { ...detail, value };
+  }
+  if (value !== null && typeof value === "object") {
+    const kind = "kind" in value ? value.kind : undefined;
+    if (typeof kind === "string" && marksSecret(kind)) return detail;
+    return { ...detail, keys: Object.keys(value).filter((field) => !marksSecret(field)) };
+  }
+  return detail;
 }
 
 /** Creates or replaces a setting and writes an audit row, in one transaction. */
 export function setSetting(db: Db, key: string, value: unknown, at: number, by: number | null): void {
   if (key === INSTALLATION_ID_SETTING) throw new Error("the installation id is fixed");
-  const kind = value !== null && typeof value === "object" && "kind" in value ? value.kind : undefined;
-  const detail = marksSecret(key) || (typeof kind === "string" && marksSecret(kind)) ? { changed: true } : { value };
+  const detail = settingAuditDetail(key, value);
   transaction(db, () => {
     insert(
       db,
