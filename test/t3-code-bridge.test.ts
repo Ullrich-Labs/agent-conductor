@@ -75,6 +75,7 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   let deletedAt: string | null = null;
   let projectedProject = "project";
   let projectionStatus = 200;
+  let recoveryProbes: number[] | undefined;
   let projectionUnavailableOnce: (() => void) | undefined;
   let visibleRuns = 1;
   let projectedThread: string | undefined;
@@ -93,12 +94,14 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
       await gate.wait;
     }
     if (projectionStatus !== 200) return new Response(null, { status: projectionStatus });
+    recoveryProbes?.push(performance.now());
     if (projectionUnavailableOnce) {
       const notify = projectionUnavailableOnce;
       projectionUnavailableOnce = undefined;
       notify();
       return new Response(null, { status: 503 });
     }
+    if (recoveryProbes && recoveryProbes.length < 4) return new Response(null, { status: 503 });
     return Response.json({ projection: {
       thread: { id: projectedThread ?? threadId, projectId: projectedProject, archivedAt, deletedAt },
       runs: runs.slice(0, visibleRuns),
@@ -255,10 +258,17 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
     const deadPid = execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }).trim();
     symlinkSync(deadPid, join(dirname(fixPath!), "owner"));
     const unavailable = new Promise<void>((resolve) => { projectionUnavailableOnce = resolve; });
+    const probes: number[] = [];
+    recoveryProbes = probes;
     const recovery = restarted.restoreReportRelays((key) => key === fix.launchKey ? fix.reporting : undefined);
     await unavailable;
     await assert.rejects(submit(fixPath!), { code: "ENOENT" });
     await recovery;
+    recoveryProbes = undefined;
+    assert.equal(probes.length, 4);
+    assert.ok(probes[1] - probes[0] >= 80, "first retry respects the initial backoff");
+    assert.ok(probes[2] - probes[1] >= 160, "second retry respects the increased backoff");
+    assert.ok(probes[3] - probes[2] >= 320, "third retry respects the increased backoff");
     assert.equal(await submit(fixPath!), 204);
     assert.deepEqual(received, Array(2).fill(`Bearer ${fixToken}`));
   });
@@ -353,6 +363,9 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
         assert.equal(saved.terminal_phase, "waiting");
         assert.deepEqual(blocked, []);
         assert.equal(log.mock.callCount(), 0);
+        const again = new T3CodeBridge({ ...options, store: otherStore });
+        t.after(() => again.close());
+        assert.deepEqual(await again.restoreReportRelays((key) => key === request.launchKey ? reporting : undefined), []);
         assert.deepEqual(terminalLog.mock.calls.map((call) => call.arguments),
           [["T3 Code report relay recovery found terminal turns. Their relays remain closed."]]);
       } else {

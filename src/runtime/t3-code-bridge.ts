@@ -80,6 +80,14 @@ function unavailable(projection: ThreadProjection): boolean {
   return projection.thread.archivedAt != null || projection.thread.deletedAt != null;
 }
 
+function recoveryCredential(recover: ReportRelayRecovery, key: string): Reporting | undefined | null {
+  try {
+    return recover(key);
+  } catch {
+    return null;
+  }
+}
+
 /** The v2 dispatch RPC wraps several errors in one tag. Only definite rejection evidence is safe to settle. */
 function rpcRefusal(exit: { _tag?: string; cause?: unknown }, payload: { commandId: string; threadId: string }): Refusal | undefined {
   if (exit._tag !== "Failure" || !Array.isArray(exit.cause) || exit.cause.length !== 1) return;
@@ -360,6 +368,7 @@ export class T3CodeBridge extends T3CodeTransport {
       ORDER BY launch_key`).all();
     const pending = new Set(rows.filter(({ launch_key, reference }) => reference === this.#reference(String(launch_key)))
       .map(({ launch_key }) => String(launch_key)));
+    const credentialBlocked = new Set<string>();
     let backoff = 100;
     let foundTerminal = false;
     while (pending.size > 0 && !deadline.aborted) {
@@ -370,6 +379,7 @@ export class T3CodeBridge extends T3CodeTransport {
         for (let item = remaining.next(); !item.done && !deadline.aborted; item = remaining.next()) {
           const result = await this.#verifyReportRelay(item.value, recover, deadline);
           if (result === "terminal") foundTerminal = true;
+          if (result === "credential-blocked") credentialBlocked.add(item.value);
           if (result !== "pending") pending.delete(item.value);
         }
       }));
@@ -381,20 +391,33 @@ export class T3CodeBridge extends T3CodeTransport {
     }
     if (shutdown.aborted) return [];
     if (foundTerminal) console.info("T3 Code report relay recovery found terminal turns. Their relays remain closed.");
-    const blocked = [...pending].filter((key) => recover(key) !== undefined);
-    if (blocked.length) console.error("T3 Code report relay recovery timed out. Unverified relays remain closed.");
-    return blocked;
+    if (credentialBlocked.size) {
+      console.error("T3 Code report relay recovery could not verify stored credentials. Affected relays remain closed.");
+    }
+    const timedOut = [...pending].filter((key) => recoveryCredential(recover, key) !== undefined);
+    if (timedOut.length) console.error("T3 Code report relay recovery timed out. Unverified relays remain closed.");
+    return [...credentialBlocked, ...timedOut];
   }
 
   async #verifyReportRelay(key: string, recover: ReportRelayRecovery, deadline: AbortSignal) {
     const intent = this.#intent("launch_key", key);
-    const reporting = recover(key);
-    if (!intent || !reporting || bridgeReportDigest(reporting.token) !== intent.report_digest) return "done";
+    if (!intent) return "done";
+    const reporting = recoveryCredential(recover, key);
+    if (reporting === undefined) return "done";
+    if (reporting === null || bridgeReportDigest(reporting.token) !== intent.report_digest) {
+      this.#closeReportRelay(intent.reference);
+      return "credential-blocked";
+    }
     try {
       const probe = AbortSignal.any([deadline, AbortSignal.timeout(RELAY_VERIFY_REQUEST_MS)]);
       const turn = await this.#read(intent, probe);
       if (!isActive(turn.phase)) return "terminal";
-      if (!recover(key)) return "done";
+      const current = recoveryCredential(recover, key);
+      if (current === undefined) return "done";
+      if (current === null || current.token !== reporting.token) {
+        this.#closeReportRelay(intent.reference);
+        return "credential-blocked";
+      }
       deadline.throwIfAborted();
       await this.#reportInstruction(intent, reporting, deadline);
       return "done";

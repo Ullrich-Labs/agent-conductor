@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, get } from "node:http";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
 import {
-  acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getNeedsOwner, getOpenRun, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOpenNeedsOwner, listOutboxInState,
+  acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getInstallationId, getNeedsOwner, getOpenRun, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOpenNeedsOwner, listOutboxInState,
   listOwnerActions, moveOutbox, openDatabase, putSecret, readTransaction, reserveRun, setCardWaitingOn, transitionRun, writeSettingValue, type Db,
 } from "../src/db/index.ts";
 import { acquireLoopOwner } from "../src/db/loop-owner.ts";
 import { createConfiguredApp } from "../src/index.ts";
 import {
-  createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, type ReportRelayRecovery, type RuntimeStart,
+  createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, T3CodeBridge, type ReportRelayRecovery, type RuntimeStart,
 } from "../src/runtime/index.ts";
 import { applyOps } from "../src/now/apply.ts";
 import type { NowSnapshot, StreamMessage } from "../src/now/contract.ts";
@@ -788,6 +792,46 @@ test("startup serves while report relays are pending and Settings warns about an
   assert.match(await settings(), /Report relay recovery could not verify an open run/);
   app.write(() => transitionRun(db, run.id, "failed", at, "test"));
   assert.doesNotMatch(await settings(), /Report relay recovery could not verify/);
+});
+
+test("restarting with a new signing key warns in Settings and leaves the open relay closed", async (t) => {
+  const db = openDatabase(":memory:");
+  const store = new DatabaseSync(":memory:");
+  const reportDirectory = mkdtempSync(join(tmpdir(), "report-key-rotation-"));
+  const at = FIXED_CLOCK;
+  const admin = session(db, "engine-admin", "admin", at);
+  insertProject(db, { name: "work", repo: "example/work" }, at);
+  const host = insertHost(db, { name: "worker" }, at, null);
+  const card = newCard(db, at, 1);
+  const run = reserveRun(db, { card_id: card, kind: "work", host_id: host, deadline_at: at + 60_000 }, at);
+  transitionRun(db, run.id, "starting", at, "test");
+  const originalKey = randomBytes(32);
+  const originalBearer = createAgentReports(db, originalKey).bridgeCredential(run.id);
+  const replacement = randomBytes(32).toString("base64");
+  const installationId = getInstallationId(db);
+  const options = { endpoint: new URL("https://api.github.com"), bearer: "test-session", reportDirectory, store, installationId };
+  const bridge = new T3CodeBridge(options);
+  const reference = createHash("sha256").update(JSON.stringify([installationId, run.launch_key])).digest("hex");
+  store.prepare(`INSERT INTO t3_bridge_launch
+    (launch_key, reference, project, report_digest, delivery) VALUES (?, ?, 'project', ?, 'accepted')`)
+    .run(run.launch_key, reference, createHash("sha256").update(originalBearer).digest("hex"));
+  let projectionFetches = 0;
+  t.mock.method(globalThis, "fetch", async (input: URL) => {
+    if (input.pathname !== "/api/orchestration/shell") projectionFetches++;
+    return Response.json({});
+  });
+  const log = t.mock.method(console, "error", () => {});
+  const app = createConfiguredApp(db, { origins: [ORIGIN], now: () => at, createTransport: () => bridge },
+    { APP_REPORT_SIGNING_KEY: replacement });
+  t.after(async () => { await app.close(); db.close(); store.close(); rmSync(reportDirectory, { recursive: true, force: true }); });
+  await app.start();
+
+  const snapshot = (await dispatch(app.handler, "/api/settings", admin)).json<SettingsSnapshot>();
+  assert.match(snapshot.servers[0]!.line, /Report relay recovery could not verify an open run/);
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments),
+    [["T3 Code report relay recovery could not verify stored credentials. Affected relays remain closed."]]);
+  assert.equal(projectionFetches, 0);
+  assert.deepEqual(readdirSync(reportDirectory), []);
 });
 
 for (const hook of ["restoreReportRelays", "recoverPendingStart"] as const) {

@@ -78,7 +78,9 @@ stays closed while its turn is unverified. The bridge retries with exponential b
 up to 30 seconds and reopens the socket after observing an active turn whose ID matches any
 recorded native ID. It records terminal observations and logs once for those turns. Once the
 verification deadline passes, it logs once and Settings shows a server health warning while
-an affected run remains open in the app. Recovery requires the same report directory and signing key.
+an affected run remains open in the app. A credential that cannot be verified against the stored
+digest also leaves the socket closed, logs a fixed error, and raises the same warning. Recovery
+requires the same report directory and signing key.
 Earlier bridge versions issued temporary socket paths. Running the reporter as a separate OS user
 is a later hardening option.
 
@@ -134,7 +136,8 @@ The trial covers the orchestration, worktree, relay, and process behavior of thi
 | Report credentials and relay isolation | PASS | The worker and two fixes submitted scoped reports with HTTP 204. The queued fix socket returned HTTP 403 for the worker's report. For all three synthetic report bearers, the live reporter arguments, prompts, projected history, saved history, state, logs, and temporary files contained zero matches. The fix scans covered 18 history files, 358 state files, and over 5,900 temporary files. The harness saved the counts before evaluating them. |
 | Relay restart | PASS | The active fix socket returned `ENOENT` during an injected 503. Recovery retried and the original socket returned HTTP 204. When the fix finished while the bridge was down, restart recorded it as idle and the retired socket still returned `ENOENT`. |
 | Acknowledged but invisible fix | PASS | T3 Code acknowledged one dispatch. Hiding its run from the bridge through the start deadline produced a start-unclear entry. Revealing it recovered the same queued run, cleared the start issue, and let the run deadline produce the overdue entry. |
-| Thread deletion and Retry | PASS | Deleting the active target returned success and reads returned 404. The bridge reported gone and refused a subsequent resume as unavailable. The engine stub test verified that owner Retry launched from the current pull request head with the original findings. |
+| Thread deletion | PASS, live | Deleting the active target returned success and reads returned 404. The bridge reported gone and refused a subsequent resume as unavailable. |
+| Retry from the pull request head | PASS, engine stub | Owner Retry launched from the current pull request head with the original findings. |
 
 ### Second disposable run
 
