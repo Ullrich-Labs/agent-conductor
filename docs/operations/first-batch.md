@@ -28,14 +28,30 @@ Settings load before adding any connections.
 | Section | Input | Requires a secret |
 | --- | --- | --- |
 | Connections → GitHub | A fine-grained token restricted to this repository, with **Issues: Read and write** and **Pull requests: Read-only**. GitHub includes Metadata read access. Test the connection. | Yes |
-| Connections → Agent runtime: T3 Code | A dedicated expiring T3 Code bearer accepted by the configured endpoints, with orchestration read and operate scopes for the v2 bridge. The bridge and Settings health checks use the same stored key. | Yes |
+| Connections → Agent runtime: T3 Code | The scoped bearer created below. The bridge and Settings health checks share this stored key. | Yes |
 | Projects | Add this repository as `owner/name` with default branch `main`. Set one agent in parallel and choose the fix-round limit. The standalone model picker offers `default` for work and review. Test repository issue access after adding the GitHub token. | No |
-| Servers | Add named worker and separate reviewer servers, with one `worker` slot and one `reviewer` slot respectively. Enter the `gate` capacity you intend to reserve, or zero for this trial. Test each server after its health endpoint is configured. | No |
+| Servers | Add two Settings entries using the configured worker and reviewer names. Set worker/reviewer/gate slots to 1/0/0 and 0/1/0 respectively. | No |
 
 GitHub's project test checks issue reads. The write permission covers issue
 comments and labels, and PR read access covers observing linked pull requests.
 The Settings token needs no repository contents permissions. Agent Git and PR
 access comes through the configured T3 Code workers.
+
+### Issue the T3 Code bearer
+
+Run this on the T3 Code host as the account running the server. Set
+`T3_BASE_DIR` to that server's T3 Code data directory. Issue the bearer just
+before setup so its 24-hour lifetime covers the first batch.
+
+```sh
+t3 auth session issue --base-dir "$T3_BASE_DIR" --ttl 24h \
+  --scope orchestration:read --scope orchestration:operate --token-only
+```
+
+Paste the output into **Settings → Connections → Agent runtime: T3 Code →
+Add access token**. Both server entries use this one bearer against the shared
+loopback origin. T3 Code lists active sessions under **Settings → Sharing &
+access** and `t3 auth session list`.
 
 ## Configure the server mapping
 
@@ -48,8 +64,11 @@ supplies `endpoint` (HTTPS or loopback HTTP origin), `projectId` for this
 repository, and `model` with `provider` (T3 Code provider instance ID),
 `name`, and optional provider `options`. Apply the server mapping before
 testing and scheduling. The Settings bearer must work on each mapped endpoint.
-Keep the bearer in Settings. The factory reads that write-only key for each
-operation, including after replacement.
+For this batch the two names reserve separate roles on one machine. Map both
+to the same loopback origin and dedicated T3 Code project. Use a separate
+checkout for that project and configure the model and options per role. The
+factory reads the write-only Settings key for each operation, including after
+replacement.
 
 Point `APP_T3CODE_HEALTH_URL` and `APP_T3CODE_SERVER_HEALTH_URL` at the local
 health listener's `/connection` and `/server` routes. The latter receives the
@@ -66,15 +85,17 @@ before relying on a fix in the same thread.
 
 ## Run the batch
 
-1. While waiting for credentials, both entries in **Settings → Connections**
-   say **Not set up** and their **Test** buttons are disabled. Enter both keys
-   there. Press **Test** beside **GitHub**, then **Test** beside **Agent runtime:
-   T3 Code**. Wait for **Passed** on both.
-2. In **Settings → Projects**, add this repository with branch `main` and one
-   agent in parallel. Press the project's **Test**. In **Settings → Servers**,
-   add the two mapped names with one worker slot on one server and one reviewer
-   slot on the other. Press **Test** on each server. Wait for all three tests
-   to pass before proceeding.
+1. In **Settings → Connections**, use **Add token** for GitHub and
+   **Add access token** for T3 Code. In **Servers → Add server**, add both
+   configured names with the slot counts above. In **Projects → Add project**,
+   enter this repository, branch `main`, one agent in parallel, and the default
+   work and review models.
+2. Press **Test** in this order, waiting for **Passed** after each click:
+   **GitHub**, **Agent runtime: T3 Code**, the repository in **Projects**, then
+   the worker and reviewer in **Servers**. A healthy setup shows both
+   connections **Connected**, the repository test **Passed**, and both entries
+   **Reachable** with one free slot each. The two server tests check their
+   shared endpoint.
 3. In this repository's GitHub **Issues** tab, choose **New issue** once for
    each [starter issue](first-batch-issues.md). Copy its title and body, apply
    exactly the specified size and risk labels in the label picker, and submit.
