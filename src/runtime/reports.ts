@@ -9,6 +9,11 @@ import type { RunReported } from "../engine/types.ts";
 import { isReportRole, parseAgentReport, REPORT_VERSION, type AgentReport } from "./report-schema.ts";
 
 export const REPORT_PATH = "/api/agent/reports";
+const REPORT_CREDENTIAL = /^(?:(bridge)\.)?([1-9][0-9]{0,15})\.([\w-]{43})$/;
+
+export function isBridgeReportCredential(value: string): boolean {
+  return REPORT_CREDENTIAL.exec(value)?.[1] === "bridge";
+}
 
 function storedResult(report: AgentReport): object {
   return report.status === "blocked" ? { status: "blocked", reason: report.result.reason } : report.result;
@@ -30,18 +35,19 @@ function identity(run: RunRow): readonly (number | string)[] {
   return [run.id, run.card_id, run.launch_key, run.kind];
 }
 
-function store(db: Db, report: AgentReport, at: number): number {
+function store(db: Db, report: AgentReport, at: number, openOnly: boolean): number {
   return transaction(db, () => {
     const run = getRun(db, report.run_id);
     if (!run || run.card_id !== report.card_id || run.launch_key !== report.launch_key || run.kind !== report.role) {
       return 403;
     }
+    const late = CLOSED_RUN_STATES.includes(run.state);
+    if (openOnly && late) return 401;
     const hash = createHash("sha256").update(JSON.stringify(report)).digest();
     const receipt = getReportReceipt(db, report.report_id);
     if (receipt) return receipt.id === run.id && hash.equals(receipt.report_hash) ? 204 : 409;
     if (run.report_id !== null || run.state === "reserved") return 409;
 
-    const late = CLOSED_RUN_STATES.includes(run.state);
     writeRunReport(db, run.id, report.report_id, hash, storedResult(report), late);
     if (!late && report.status === "done" && report.role === "review") {
       for (const finding of report.result.findings) addFinding(db, { ...finding, run_id: run.id }, at);
@@ -79,6 +85,7 @@ export function readStoredAgentReport(run: RunRow): AgentReport {
 /** Mount route as the bearerPost of createAuthenticatedHandler. Keep the signing key outside SQLite. */
 export function createAgentReports(db: Db, key: Uint8Array, now: () => number = Date.now) {
   const tokens = createScopedTokenSigner(key, "agent-report-v1");
+  const bridgeTokens = createScopedTokenSigner(key, "agent-report-bridge-v1");
 
   function credential(runId: number): string {
     const run = getRun(db, runId);
@@ -86,23 +93,35 @@ export function createAgentReports(db: Db, key: Uint8Array, now: () => number = 
     return `${run.id}.${tokens.sign(identity(run))}`;
   }
 
-  function authenticate(token: string): number | undefined {
-    const match = /^([1-9][0-9]{0,15})\.([\w-]{43})$/.exec(token);
+  function bridgeCredential(runId: number): string {
+    const run = getRun(db, runId);
+    if (!run || !isReportRole(run.kind) || CLOSED_RUN_STATES.includes(run.state)) {
+      throw new Error("Report credential unavailable.");
+    }
+    return `bridge.${run.id}.${bridgeTokens.sign(identity(run))}`;
+  }
+
+  function authenticate(token: string) {
+    const match = REPORT_CREDENTIAL.exec(token);
     if (!match) return;
-    const id = Number(match[1]);
+    const [, prefix, rawId, signature] = match;
+    const id = Number(rawId);
     if (!Number.isSafeInteger(id)) return;
     const run = getRun(db, id);
-    if (run && isReportRole(run.kind) && tokens.verifies(identity(run), match[2])) return run.id;
+    if (!run || !isReportRole(run.kind)) return;
+    if (prefix && CLOSED_RUN_STATES.includes(run.state)) return;
+    const signer = prefix ? bridgeTokens : tokens;
+    if (signer.verifies(identity(run), signature)) return { id, scope: prefix ? "bridge" : "report" };
   }
 
   const route: BearerPost = {
     path: REPORT_PATH,
     authenticate,
-    async handle(req, res, runId) {
+    async handle(req, res, principal) {
       const report = parseAgentReport(await readJson(req));
       if (!report) return void res.writeHead(400).end();
-      if (report.run_id !== runId) return void res.writeHead(403).end();
-      res.writeHead(store(db, report, now())).end();
+      if (report.run_id !== principal.id) return void res.writeHead(403).end();
+      res.writeHead(store(db, report, now(), principal.scope === "bridge")).end();
     },
   };
 
@@ -119,5 +138,5 @@ export function createAgentReports(db: Db, key: Uint8Array, now: () => number = 
     return markRunReportApplied(db, reportId, at);
   }
 
-  return { credential, route, result, pending, markApplied };
+  return { credential, bridgeCredential, route, result, pending, markApplied };
 }

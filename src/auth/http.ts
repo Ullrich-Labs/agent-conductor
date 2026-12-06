@@ -22,6 +22,11 @@ export interface RequestContext {
 
 type AppHandler = (req: IncomingMessage, res: ServerResponse, context: RequestContext) => void | Promise<void>;
 
+export interface BearerPrincipal {
+  readonly id: number;
+  readonly scope: string;
+}
+
 interface BrowserAsset {
   type: string;
   body: string | Buffer;
@@ -32,8 +37,8 @@ const SIGN_IN_ASSETS = new Set(["/app/web/sign-in.js", "/static/styles.css"]);
 export interface BearerPost {
   readonly path: string;
   /** Resolves the authenticated principal for this operation. */
-  authenticate(bearer: string): number | undefined;
-  handle(req: IncomingMessage, res: ServerResponse, principal: number): void | Promise<void>;
+  authenticate(bearer: string): BearerPrincipal | undefined;
+  handle(req: IncomingMessage, res: ServerResponse, principal: BearerPrincipal): void | Promise<void>;
 }
 
 export interface HttpOptions {

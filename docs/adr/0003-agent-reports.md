@@ -9,10 +9,17 @@ the app's configured origin. Only this POST accepts the report credential.
 
 Each run gets a bearer capability bound to its run ID, card ID, launch key, and role. The auth
 module derives it with HMAC-SHA-256 from a dedicated, externally supplied 32-byte key. The same
-key and run produce the same capability after process restart or launch retry. The sender gives
-the agent the endpoint and credential privately as `APP_REPORT_URL` and `APP_REPORT_TOKEN`.
-Operator sessions remain separate. Replacing the signing key invalidates credentials issued
-under the previous key, including those of open runs.
+key, run, and credential scope produce the same capability after process restart or launch retry.
+The T3 bridge gives `APP_REPORT_URL` and `APP_REPORT_TOKEN` to the reporter subprocess in its
+environment. The agent submits JSON through a local socket. The reporter runs as the agent's OS
+user, so a hostile agent could read the environment while the reporter is sending. A separate
+OS user for the reporter is a later hardening option.
+
+The bridge credential authorizes one stored report for its run and identical retries while the
+app run is open. It becomes unusable when the app's run closes. The relay also refuses new
+submissions once the bridge records the runtime run as terminal. Operator sessions remain
+separate. Replacing the signing key invalidates both report credential scopes issued under the
+previous key, including those of open runs.
 
 The body is a versioned JSON object, limited to 24 KiB of UTF-8. Version 1 requires `version`,
 `report_id` (lowercase UUID v4), `run_id`, `card_id`, `launch_key`, `role`, `status`, and
@@ -32,13 +39,14 @@ bidirectional formatting characters. Arrays allow up to 100 entries. Commit hash
 
 A run may submit one terminal report after it leaves the reserved state. The result, report ID
 and normalized report hash go on the run row. For open runs, individual findings go in
-`review_finding`. A report received after the run closes is stored as a late result and
-leaves the run's prior result and findings intact. An audit event records acceptance or late
-receipt and contains run and card identifiers. These writes share one transaction.
+`review_finding`. The original report credential also authorizes late receipt. The app stores
+such a report as a late result and keeps the run's prior result and findings intact. An audit
+event records acceptance or late receipt and contains run and card identifiers. These writes
+share one transaction.
 
 The run row keeps the report pending until the engine consumes it, including when
-cancellation closes the run in the meantime. Identical replays return 204 for the stored
-receipt without any new writes. A conflicting reuse of the report ID, a second terminal
+cancellation closes the run in the meantime. Identical replays with a valid credential return
+204 for the stored receipt without any new writes. A conflicting reuse of the report ID, a second terminal
 report, or a report for a reserved run returns 409. The request cannot cross the run
 identity or role on the credential. Agents reuse the same report ID and payload when a
 response is lost.

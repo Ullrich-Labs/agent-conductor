@@ -1,8 +1,8 @@
 import {
-  RuntimeError, type AgentRuntime, type ReportReader, type RuntimeFailure, type RuntimeHandle,
+  RuntimeError, type AgentRuntime, type ReportReader, type RuntimeCancellation, type RuntimeFailure, type RuntimeHandle,
   type RuntimeObservation, type RuntimeRun, type RuntimeStart, type RuntimeStatus,
 } from "./runtime.ts";
-import { T3CodeTransport, T3CodeTransportError, type T3CodeFailure, type T3CodeRun } from "./t3-code.ts";
+import { T3CodeTransport, T3CodeTransportError, type T3CodeFailure, type T3CodeRun, type T3CodeStop } from "./t3-code.ts";
 
 interface FakeRun {
   readonly handle: RuntimeHandle;
@@ -92,8 +92,9 @@ export class FakeAgentRuntime implements AgentRuntime {
     }
   }
 
-  async cancel(handle: RuntimeHandle): Promise<void> {
+  async cancel(handle: RuntimeHandle): Promise<RuntimeCancellation> {
     this.setStatus(handle, "gone");
+    return { workerProcess: "unchecked", backgroundProcesses: "unchecked" };
   }
 
   async list(launchKey: string): Promise<readonly RuntimeRun[]> {
@@ -188,8 +189,11 @@ export class FakeT3CodeTransport extends T3CodeTransport {
     });
   }
 
-  stopRun(reference: string): Promise<void> {
-    return transportCall(() => this.#backend.cancel(this.#handle(reference)));
+  stopRun(reference: string): Promise<T3CodeStop> {
+    return transportCall(async () => {
+      const { workerProcess } = await this.#backend.cancel(this.#handle(reference));
+      return { run: await this.readRun(reference), workerProcess };
+    });
   }
 
   checkHealth(): Promise<boolean> {
