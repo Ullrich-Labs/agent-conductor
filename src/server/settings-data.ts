@@ -41,8 +41,10 @@ export interface TestRequest {
   id: string | number;
   keyRevision: number | null;
   commandId?: string;
-  pairing?: { by: number; reason: "initial_pairing" | "replace_identity" };
+  pairing?: { by: number; reason: "initial_pairing" | "replace_identity"; issuer: string; expectedIdentity?: string };
 }
+
+export const TEST_TIMEOUT_MS = 60_000;
 
 const TEST_MESSAGES = {
   passed: "The check passed.",

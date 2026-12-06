@@ -7,7 +7,11 @@ export interface SettingsChecks {
   project: (repo: string) => KeyProbe;
   runtime?: KeyProbe;
   server?: (name: string) => KeyProbe;
-  pairEnvironment?: (id: number) => Promise<boolean>;
+  pairing?: {
+    scope(id: number): string | undefined;
+    identify(id: number): Promise<string | undefined>;
+    verify(id: number, expected: string): Promise<boolean>;
+  };
 }
 
 function configuredEndpoint(value: string | undefined): URL | undefined {

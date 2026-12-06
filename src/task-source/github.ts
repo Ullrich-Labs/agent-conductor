@@ -287,10 +287,10 @@ export class GitHubTaskSource implements TaskSource {
     let boundaryTime = resumeBoundary?.createdAt;
     let boundaryNumbers = new Set(resumedNumbers);
     let anchor = checkpoint?.anchor ?? listUrl.href;
-    let resolvingBoundary = checkpoint !== undefined;
-    let page: URL | null = checkpoint ? paginationUrl(anchor, listUrl, issuePathPattern) : listUrl;
-    let processedPages = 0;
-    for (let readPages = 0; page !== null && (!bounded || processedPages < ISSUE_PAGES_PER_POLL); readPages++) {
+    let replaying = checkpoint?.forward !== undefined;
+    let resolvingBoundary = checkpoint !== undefined && !replaying;
+    let page: URL | null = checkpoint ? paginationUrl(checkpoint.forward ?? anchor, listUrl, issuePathPattern) : listUrl;
+    for (let readPages = 0; page !== null && (!bounded || readPages < ISSUE_PAGES_PER_POLL); readPages++) {
       if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
       const etag = page === listUrl ? cursor?.validators[page.href] : undefined;
       const url = page;
@@ -331,10 +331,10 @@ export class GitHubTaskSource implements TaskSource {
           continue;
         }
         resolvingBoundary = false;
+        replaying = true;
         visited.clear();
         visited.add(page.href);
       }
-      let progressed = false;
       for (const raw of rows) {
         const position = bounded ? issueBoundary(raw) : undefined;
         if (position && resumeBoundary && (position.createdAt < resumeBoundary.createdAt ||
@@ -345,7 +345,6 @@ export class GitHubTaskSource implements TaskSource {
           malformed = true;
           continue;
         }
-        progressed = true;
         if (position && (boundaryTime === undefined || position.createdAt > boundaryTime)) {
           boundaryTime = position.createdAt;
           boundaryNumbers = new Set();
@@ -357,7 +356,6 @@ export class GitHubTaskSource implements TaskSource {
         const observedAt = Math.min(issue.updatedAt, startedAt);
         latest = Math.max(latest ?? observedAt, observedAt);
       }
-      if (progressed) processedPages++;
       // A 304 can omit Link. Only cache a list confirmed to fit comfortably on one page.
       if (page === listUrl && next === null && rows.length < PAGE_SIZE && !malformed) {
         saveValidator(validators, page, response);
@@ -368,7 +366,6 @@ export class GitHubTaskSource implements TaskSource {
 
     const unavailable: TaskIssueUnavailable[] = [];
     let nextIssue: number | undefined;
-    let checkedIssue = false;
     for (const number of ordered) {
       if (number < (cursor?.nextIssue ?? 0)) continue;
       if (issues.has(number)) continue;
@@ -382,7 +379,7 @@ export class GitHubTaskSource implements TaskSource {
         const issue = response.ok ? parseIssue(await readJson(response), repo) : null;
         return { response, reason, issue };
       }).catch((error: unknown) => {
-        if (!bounded || (!checkedIssue && issues.size === 0) || signal?.aborted) throw error;
+        if (!bounded || signal?.aborted) throw error;
         return undefined;
       });
       if (!fetched) {
@@ -390,7 +387,6 @@ export class GitHubTaskSource implements TaskSource {
         break;
       }
       const { response, reason, issue } = fetched;
-      checkedIssue = true;
       if (response.status === 304 && etag !== undefined) {
         validators[url.href] = etag;
         continue;
@@ -409,6 +405,8 @@ export class GitHubTaskSource implements TaskSource {
     signal?.throwIfAborted();
     const issuePage = page !== null && boundaryTime !== undefined ? {
       first: listUrl.href, anchor, boundary: { createdAt: boundaryTime, numbers: [...boundaryNumbers] }, latest, malformed, startedAt,
+      // The overlap may itself span several polls. Keep its next page until the scan moves beyond this tie.
+      ...(replaying && boundaryTime === resumeBoundary?.createdAt && { forward: page.href }),
     } : undefined;
     const nextCursor = { ...cursor, since: page !== null || malformed ? previousSince : latest, validators, issuePage, nextIssue };
     return { cursor: nextCursor, issues: [...issues.values()], unavailable };

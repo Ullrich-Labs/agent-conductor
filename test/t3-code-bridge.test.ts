@@ -178,7 +178,9 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   t.after(() => Object.defineProperty(globalThis, "WebSocket", webSocket));
 
   const runtime = new T3CodeRuntime(bridge, () => undefined);
-  assert.equal(await bridge.pairEnvironment(), true);
+  const pairedIdentity = createHash("sha256").update("test-environment").digest("hex");
+  bridge.setPairingIdentitySource(() => pairedIdentity);
+  restarted.setPairingIdentitySource(() => pairedIdentity);
   const next = new T3CodeRuntime(restarted, () => undefined);
   const parent = await runtime.start({ launchKey: "work", project: "project", prompt: "Implement the task.",
     model: { provider: "codex", name: "example-model" }, reporting: { url: reportUrl, token: workerToken } });
@@ -537,7 +539,8 @@ test("thread absence requires fresh status evidence, intervening health, and an 
       return Response.json({ projection: { thread: { id: threadId, projectId: "project", archivedAt: mode === "archived" ? "earlier" : null }, runs } });
     });
     t.after(() => { bridge.close(); store.close(); rmSync(directory, { recursive: true, force: true }); });
-    assert.equal(await bridge.pairEnvironment(), true);
+    const pairedIdentity = createHash("sha256").update(environmentId).digest("hex");
+    bridge.setPairingIdentitySource(() => pairedIdentity);
     assert.equal((await next.status(first!)).status, "running");
     return { bridge, next, store, interval, modes, first: first!, same: same!, other: other!, health,
       changeIdentity() { environmentId = "other-environment"; },
@@ -546,6 +549,7 @@ test("thread absence requires fresh status evidence, intervening health, and an 
       restart() {
         const reopened = new DatabaseSync(database);
         const restarted = new T3CodeBridge({ ...options, store: reopened });
+        restarted.setPairingIdentitySource(() => pairedIdentity);
         t.after(() => { restarted.close(); reopened.close(); });
         return new T3CodeRuntime(restarted, () => undefined);
       },

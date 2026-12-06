@@ -119,6 +119,7 @@ export class T3CodeBridge extends T3CodeTransport {
   readonly #openingRelays = new Map<string, Promise<string>>();
   readonly #relayShutdown = new AbortController();
   #relaySweep?: NodeJS.Timeout;
+  #readCommittedIdentity?: () => string | null;
 
   constructor(options: BridgeOptions) {
     super();
@@ -514,6 +515,8 @@ export class T3CodeBridge extends T3CodeTransport {
   }
 
   async #read(intent: Intent, signal?: AbortSignal, check?: number | "cancel"): Promise<T3CodeRun> {
+    this.#syncCommittedIdentity();
+    intent = this.#byReference(intent.reference);
     if (isRefusal(intent.delivery)) throw new T3CodeTransportError(intent.delivery, true);
     if (intent.delivery === "pending") return unknownOutcome();
     if (intent.terminal_run) return this.#cachedTerminal(intent);
@@ -537,6 +540,7 @@ export class T3CodeBridge extends T3CodeTransport {
     if (typeof check !== "number" || (intent.delivery !== "accepted" && !intent.native_run)) return unknownOutcome();
     const identity = await this.#environmentFingerprint(signal);
     return transaction(this.#options.store, () => {
+      this.#syncCommittedIdentity();
       const verified = identity !== undefined && this.#evidence.verifyIdentity(identity);
       const current = this.#byReference(intent.reference);
       if (current.terminal_run) return this.#cachedTerminal(current);
@@ -654,6 +658,7 @@ export class T3CodeBridge extends T3CodeTransport {
     const identity = available ? await this.#environmentFingerprint(signal) : undefined;
     signal?.throwIfAborted();
     return transaction(this.#options.store, () => {
+      this.#syncCommittedIdentity();
       const verified = identity !== undefined && this.#evidence.verifyIdentity(identity);
       return this.#evidence.hostHealth(available, Date.now(), verified);
     });
@@ -664,12 +669,26 @@ export class T3CodeBridge extends T3CodeTransport {
     return this.healthWarning === "identity_changed" ? "mismatch" as const : this.#evidence.identity ? "paired" as const : "unpaired" as const;
   }
 
-  async pairEnvironment(signal?: AbortSignal): Promise<boolean> {
-    const identity = await this.#environmentFingerprint(signal);
-    if (identity === undefined || !await this.#shellHealthy(signal) || await this.#environmentFingerprint(signal) !== identity) return false;
-    signal?.throwIfAborted();
-    this.#evidence.pairIdentity(identity);
-    return true;
+  override get pairingScope(): string {
+    return createHash("sha256").update(this.#options.endpoint.origin).digest("hex");
+  }
+
+  setPairingIdentitySource(read: () => string | null): void {
+    this.#readCommittedIdentity = read;
+  }
+
+  #syncCommittedIdentity(): void {
+    const identity = this.#readCommittedIdentity?.();
+    if (identity && identity !== this.#evidence.identity) this.#evidence.useCommittedIdentity(identity);
+  }
+
+  readPairingIdentity(signal?: AbortSignal): Promise<string | undefined> {
+    return this.#environmentFingerprint(signal);
+  }
+
+  async verifyPairingIdentity(expected: string, signal?: AbortSignal): Promise<boolean> {
+    return await this.#environmentFingerprint(signal) === expected && await this.#shellHealthy(signal) &&
+      await this.#environmentFingerprint(signal) === expected;
   }
 
   async #shellHealthy(signal?: AbortSignal): Promise<boolean> {

@@ -81,8 +81,10 @@ verifies the pair, and the next status check can consume it for three intervals 
 second observation. Provisional evidence survives restart. An available turn clears its
 thread's absence evidence.
 
-Operators use **Pair environment** or **Pair again** in Settings. The bridge records T3 Code's
-environment identity after the authenticated check passes. Existing pins are retained as confirmed.
+Operators use **Pair environment** or **Pair again** in Settings. The app records the environment
+identity in the same transaction as the successful test. The request retains the first observed
+identity so recovery cannot pair a different one. The bridge uses the committed pin and retains
+existing pins as confirmed until an operator replaces them.
 Matching identity is required to verify and consume absence.
 An identity change or concurrent 404s across threads makes the host unavailable and opens
 one informational Needs you entry when there is an affected run. A healthy check closes the

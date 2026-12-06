@@ -11,7 +11,7 @@ import test, { type TestContext } from "node:test";
 import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
 import {
   acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getInstallationId, getNeedsOwner, getOpenRun, getRun,
-  getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listCardRuns,
+  getSecretRevision, getSettingValue, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listCardRuns,
   listOpenNeedsOwner, listOutboxInState, listOwnerActions, moveOutbox, openDatabase, openNeedsOwner, putSecret, readTransaction,
   recordEvent, reserveRun, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, setPublication, transitionRun, writeSettingValue, type Db,
 } from "../src/db/index.ts";
@@ -852,6 +852,7 @@ test("Settings pairing ignores a misrouted first probe and audits a passing re-p
   const signing = Buffer.alloc(32, 2).toString("base64");
   let environmentId = "misrouted";
   let shellAvailable = true;
+  let at = FIXED_CLOCK;
   t.mock.method(globalThis, "fetch", (url: URL) => {
     if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId });
     assert.equal(url.pathname, "/api/orchestration/shell");
@@ -872,7 +873,7 @@ test("Settings pairing ignores a misrouted first probe and audits a passing re-p
     store = new DatabaseSync(file);
     const bridge = new T3CodeBridge({ store, installationId: "pairing-fixture", reportDirectory: directory,
       endpoint: new URL("https://api.github.com"), bearer: "test-session" });
-    app = createConfiguredApp(db, { origins: [ORIGIN], now: () => FIXED_CLOCK, createTransport: () => bridge },
+    app = createConfiguredApp(db, { origins: [ORIGIN], now: () => at, createTransport: () => bridge },
       { APP_REPORT_SIGNING_KEY: signing });
     await app.start();
     await settle();
@@ -880,7 +881,7 @@ test("Settings pairing ignores a misrouted first probe and audits a passing re-p
   const post = (actor = operator, headers?: Record<string, string>) => dispatch(app!.handler, "/api/settings/command",
     { ...actor, method: "POST", headers, body: { command: "server.pair", id: host } });
   const snapshot = async () => (await dispatch(app!.handler, "/api/settings", operator)).json<SettingsSnapshot>();
-  const fingerprint = () => store!.prepare("SELECT identity FROM t3_bridge_host_evidence WHERE id = 1").get()?.identity;
+  const fingerprint = () => db.prepare("SELECT runtime_identity_fingerprint AS identity FROM host").get()?.identity;
 
   await start();
   assert.equal(fingerprint(), null, "background startup checks may never establish trust");
@@ -900,11 +901,13 @@ test("Settings pairing ignores a misrouted first probe and audits a passing re-p
   // Simulate a store from the prior bridge release, with a pin and no confirmation column.
   await close();
   const previous = new DatabaseSync(file);
+  previous.prepare("UPDATE t3_bridge_host_evidence SET identity = ? WHERE id = 1").run(first);
   previous.exec("ALTER TABLE t3_bridge_host_evidence DROP COLUMN identity_confirmed");
   previous.close();
+  db.exec("UPDATE host SET runtime_identity_fingerprint = NULL");
   environmentId = "correct-replacement";
   await start();
-  assert.equal(fingerprint(), first);
+  assert.equal(store!.prepare("SELECT identity FROM t3_bridge_host_evidence").get()?.identity, first);
   assert.equal(store!.prepare("SELECT identity_confirmed FROM t3_bridge_host_evidence").get()?.identity_confirmed, 1);
   const mismatched = await snapshot();
   assert.equal(mismatched.servers[0]?.identityState, "mismatch");
@@ -912,10 +915,13 @@ test("Settings pairing ignores a misrouted first probe and audits a passing re-p
   assert.match(renderSettingsPage({ view: "board", state: mismatched, connection: { kind: "live" },
     now: FIXED_CLOCK, clockOffset: 0, section: "servers", form: null, pending: new Map(), brand: "" }), /Pair again/);
   shellAvailable = false;
+  at += 30_000;
   assert.equal((await post()).statusCode, 202);
   await settle();
-  assert.equal(fingerprint(), first);
+  assert.equal(store!.prepare("SELECT identity FROM t3_bridge_host_evidence").get()?.identity, first);
+  assert.equal(fingerprint(), null);
   shellAvailable = true;
+  at += 30_000;
   assert.equal((await post()).statusCode, 202);
   await settle();
   assert.equal(fingerprint(), createHash("sha256").update(environmentId).digest("hex"));
@@ -923,6 +929,162 @@ test("Settings pairing ignores a misrouted first probe and audits a passing re-p
   const entry = listAudit(db, 30).find((row) => row.action === "host.paired")!;
   assert.equal(entry.user_id, operator.id);
   assert.deepEqual(JSON.parse(entry.detail!), { reason: "replace_identity" });
+});
+
+test("late success after the pairing request times out cannot replace the trusted pin", async (t) => {
+  const expected = "b".repeat(64);
+  let release!: (passed: boolean) => void;
+  let began!: () => void;
+  const probing = new Promise<void>((resolve) => { began = resolve; });
+  const pending = new Promise<boolean>((resolve) => { release = resolve; });
+  const f = fixture(t, FIXED_CLOCK, undefined, {
+    settingsChecks: { github: () => "passed", project: () => () => "passed", pairing: {
+      scope: () => "test-environment",
+      async identify() { return expected; },
+      async verify(_host, identity) { assert.equal(identity, expected); began(); return pending; },
+    } },
+  });
+  const host = insertHost(f.db, { name: "pair-worker" }, FIXED_CLOCK, null);
+  const original = "a".repeat(64);
+  f.db.prepare("UPDATE host SET runtime_identity_fingerprint = ? WHERE id = ?").run(original, host);
+  const post = await f.request("/api/settings/command", { ...f.admin, method: "POST", body: { command: "server.pair", id: host } });
+  assert.equal(post.statusCode, 202);
+  await probing;
+  f.setTime(FIXED_CLOCK + 60_000);
+  f.app.tick();
+  release(true);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(f.db.prepare("SELECT runtime_identity_fingerprint AS fingerprint FROM host").get()?.fingerprint, original);
+  const job = f.db.prepare("SELECT state, last_error FROM outbox WHERE kind = 'settings_test'").get();
+  assert.equal(job?.state, "failed");
+  assert.equal(job?.last_error, "test_timeout");
+  assert.equal(listAudit(f.db, 20).filter((row) => row.action === "host.pair_failed").length, 1);
+  assert.equal(listAudit(f.db, 20).filter((row) => row.action === "host.paired").length, 0);
+});
+
+test("startup cannot bind an untouched pairing request issued by the previous process", async (t) => {
+  let probes = 0;
+  const f = fixture(t, FIXED_CLOCK, (db) => {
+    const host = insertHost(db, { name: "pair-worker" }, FIXED_CLOCK, null);
+    const operator = session(db, "pair-operator", "operator", FIXED_CLOCK);
+    enqueueOutbox(db, { kind: "settings_test", dedupe_key: "old-pairing", payload: {
+      target: "server", id: host, keyRevision: null,
+      pairing: { by: operator.id, reason: "initial_pairing", issuer: "previous-process" },
+    } }, FIXED_CLOCK);
+  }, { settingsChecks: { github: () => "passed", project: () => () => "passed", pairing: {
+    scope: () => "test-environment",
+    async identify() { probes++; return "b".repeat(64); },
+    async verify() { return true; },
+  } } });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(probes, 0);
+  assert.equal(f.db.prepare("SELECT state FROM outbox WHERE kind = 'settings_test'").get()?.state, "failed");
+  assert.equal(f.db.prepare("SELECT runtime_identity_fingerprint AS fingerprint FROM host").get()?.fingerprint, null);
+});
+
+for (const changed of [false, true]) test(`a crash between pairing settlement writes rolls back the pin and replays ${changed ? "against a changed environment" : "the same identity once"}`, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "runtime-pair-crash-"));
+  const file = join(directory, "bridge.db");
+  const appFile = join(directory, "app.db");
+  let db = openDatabase(appFile);
+  const host = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+  const operator = session(db, "engine-operator", "operator", FIXED_CLOCK);
+  const signing = Buffer.alloc(32, 2).toString("base64");
+  const original = "a".repeat(64);
+  db.prepare("UPDATE host SET runtime_identity_fingerprint = ? WHERE id = ?").run(original, host);
+  db.exec(`CREATE TRIGGER interrupt_pairing BEFORE INSERT ON audit
+    WHEN NEW.action = 'host.paired' BEGIN SELECT RAISE(ABORT, 'pair settlement interrupted'); END`);
+  let environmentId = "first-probed";
+  t.mock.method(globalThis, "fetch", (url: URL) => url.pathname === "/.well-known/t3/environment"
+    ? Response.json({ environmentId }) : Response.json({}));
+  const errorLog = t.mock.method(console, "error", () => {});
+  let store: DatabaseSync | undefined;
+  let app: ReturnType<typeof createConfiguredApp> | undefined;
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  async function close() {
+    await app?.close();
+    store?.close();
+    app = undefined;
+    store = undefined;
+  }
+  t.after(async () => { await close(); db.close(); rmSync(directory, { recursive: true, force: true }); });
+  async function start() {
+    store = new DatabaseSync(file);
+    const bridge = new T3CodeBridge({ store, installationId: "pair-crash", reportDirectory: directory,
+      endpoint: new URL("https://api.github.com"), bearer: "test-session" });
+    app = createConfiguredApp(db, { origins: [ORIGIN], now: () => FIXED_CLOCK, createTransport: () => bridge },
+      { APP_REPORT_SIGNING_KEY: signing });
+    await app.start();
+    await settle();
+  }
+  const fingerprint = () => db.prepare("SELECT runtime_identity_fingerprint AS fingerprint FROM host").get()?.fingerprint;
+  const job = () => db.prepare(`SELECT state, last_error, json_extract(payload, '$.pairing.expectedIdentity') AS expected
+    FROM outbox WHERE kind = 'settings_test'`).get();
+  await start();
+  assert.equal((await dispatch(app!.handler, "/api/settings/command",
+    { ...operator, method: "POST", body: { command: "server.pair", id: host } })).statusCode, 202);
+  await settle();
+  assert.equal(fingerprint(), original);
+  assert.equal(store!.prepare("SELECT identity FROM t3_bridge_host_evidence").get()?.identity, original);
+  assert.equal(job()?.state, "sending");
+  const expected = createHash("sha256").update(environmentId).digest("hex");
+  assert.equal(job()?.expected, expected);
+  assert.equal(listAudit(db, 20).filter((row) => row.action === "host.paired").length, 0);
+  assert.ok(errorLog.mock.calls.some(({ arguments: args }) => String(args[0]).includes("Settings test queue")));
+  await close();
+  db.close();
+  db = openDatabase(appFile);
+  db.exec("DROP TRIGGER interrupt_pairing");
+  if (changed) environmentId = "different-after-restart";
+  await start();
+  assert.equal(job()?.state, changed ? "failed" : "sent");
+  assert.equal(job()?.last_error, changed ? "pairing_failed" : null);
+  assert.equal(fingerprint(), changed ? original : expected);
+  await close();
+  await start();
+  assert.equal(listAudit(db, 20).filter((row) => row.action.startsWith("host.pair")).length, 1);
+});
+
+test("pairing cooldown and UTC daily cap share one refusal counter for the configured environment", async (t) => {
+  const expected = "a".repeat(64);
+  const f = fixture(t, FIXED_CLOCK, undefined, {
+    settingsChecks: { github: () => "passed", project: () => () => "passed", pairing: {
+      scope: (host) => host === 3 ? "separate" : "shared",
+      async identify() { return expected; },
+      async verify() { return true; },
+    } },
+  });
+  const hosts = ["test-worker", "test-alias", "other-worker"].map((name) => insertHost(f.db, { name }, FIXED_CLOCK, null));
+  const post = (id: number) => f.request("/api/settings/command", { ...f.admin, method: "POST", body: { command: "server.pair", id } });
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  let at = FIXED_CLOCK;
+  assert.equal((await post(hosts[0]!)).statusCode, 202);
+  const cooling = await post(hosts[1]!);
+  assert.equal(cooling.statusCode, 429);
+  assert.match(cooling.json<{ error: string }>().error, /Wait 30 seconds/);
+  await settle();
+  assert.equal((await post(hosts[2]!)).statusCode, 202);
+  await settle();
+  for (let attempt = 1; attempt < 5; attempt++) {
+    at += 30_000;
+    f.setTime(at);
+    assert.equal((await post(hosts[1]!)).statusCode, 202);
+    await settle();
+  }
+  f.setTime(at + 30_000);
+  for (let refused = 0; refused < 3; refused++) {
+    const response = await post(hosts[0]!);
+    assert.equal(response.statusCode, 429);
+    assert.match(response.json<{ error: string }>().error, /daily pairing limit/);
+  }
+  const usage = getSettingValue<{ accepted: number; refused: number }>(f.db, "runtime.pairing_limit:shared");
+  assert.equal(usage?.accepted, 5);
+  assert.equal(usage?.refused, 4);
+  assert.equal(listAudit(f.db, 30).filter((row) => row.action.startsWith("host.pair")).length, 6);
+  f.setTime((Math.floor(at / 86_400_000) + 1) * 86_400_000);
+  assert.equal((await post(hosts[0]!)).statusCode, 202);
+  await settle();
+  assert.equal(getSettingValue<{ accepted: number }>(f.db, "runtime.pairing_limit:shared")?.accepted, 1);
 });
 
 for (const hook of ["restoreReportRelays", "recoverPendingStart"] as const) {

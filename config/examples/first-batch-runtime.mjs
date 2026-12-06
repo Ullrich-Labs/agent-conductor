@@ -1,5 +1,6 @@
 // Instance configuration for the built app's trusted T3 Code transport hook.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -42,6 +43,7 @@ export function createTransport(host) {
   let db;
   let keys;
   let closed = false;
+  let readCommittedIdentity;
 
   function connect() {
     if (bridge) return;
@@ -57,6 +59,7 @@ export function createTransport(host) {
         reportDirectory: config.reportDirectory,
         store,
       });
+      if (readCommittedIdentity) bridge.setPairingIdentitySource(readCommittedIdentity);
     } catch (error) {
       closeConnections();
       throw error;
@@ -98,7 +101,13 @@ export function createTransport(host) {
     sendToRun: (...args) => withKey(() => bridge.sendToRun(...args)),
     wasSentToRun: (...args) => withKey(() => bridge.wasSentToRun(...args)),
     checkHealth: (...args) => withKey(() => bridge.checkHealth(...args)),
-    pairEnvironment: (...args) => withKey(() => bridge.pairEnvironment(...args)),
+    readPairingIdentity: (...args) => withKey(() => bridge.readPairingIdentity(...args)),
+    verifyPairingIdentity: (...args) => withKey(() => bridge.verifyPairingIdentity(...args)),
+    setPairingIdentitySource(read) {
+      readCommittedIdentity = read;
+      bridge?.setPairingIdentitySource(read);
+    },
+    get pairingScope() { return target && createHash("sha256").update(target.endpoint.origin).digest("hex"); },
     get healthWarning() { return bridge?.healthWarning; },
     get identityState() { return bridge?.identityState ?? "unpaired"; },
     cancelConfirmation: "unchecked",

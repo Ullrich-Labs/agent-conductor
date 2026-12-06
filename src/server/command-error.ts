@@ -1,7 +1,7 @@
 import type { CommandError } from "../settings/contract.ts";
 
 export class CommandRefusal extends Error {
-  readonly status: 400 | 403 | 404 | 409 | 422;
+  readonly status: 400 | 403 | 404 | 409 | 422 | 429;
   readonly body: CommandError;
 
   constructor(status: CommandRefusal["status"], error: string, field: string | null = null) {

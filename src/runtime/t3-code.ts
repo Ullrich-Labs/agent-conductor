@@ -64,7 +64,10 @@ export abstract class T3CodeTransport {
   abstract findRun(launchKey: string, signal?: AbortSignal): Promise<T3CodeRun | undefined>;
   abstract stopRun(reference: string, signal?: AbortSignal): Promise<T3CodeStop>;
   abstract checkHealth(signal?: AbortSignal): Promise<boolean>;
-  pairEnvironment?(signal?: AbortSignal): Promise<boolean>;
+  readPairingIdentity?(signal?: AbortSignal): Promise<string | undefined>;
+  verifyPairingIdentity?(expected: string, signal?: AbortSignal): Promise<boolean>;
+  setPairingIdentitySource?(read: () => string | null): void;
+  get pairingScope(): string | undefined { return undefined; }
 
   get cancelConfirmation(): "configured" | "unchecked" { return "unchecked"; }
   get healthWarning(): RuntimeHealth["warning"] { return undefined; }

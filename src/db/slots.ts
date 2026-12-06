@@ -15,6 +15,7 @@ export interface HostRow {
   cancel_confirmation: "configured" | "unchecked" | null;
   health_checked_at: number | null;
   runtime_identity_state: RuntimeIdentityState | null;
+  runtime_identity_fingerprint: string | null;
   created_at: number;
 }
 

@@ -5,7 +5,7 @@ import {
   listProjectCards, openDatabase, reserveRun, setCardExternalLink, setCardPullRequest, setCardStage, setPublication, transitionRun, type Db,
 } from "../src/db/index.ts";
 import {
-  GitHubRateLimitError, GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskSource,
+  GitHubRateLimitError, GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskCursor, type TaskSource,
 } from "../src/task-source/index.ts";
 
 import { applyFact, applyTaskFact } from "../src/loop/facts.ts";
@@ -160,11 +160,50 @@ test("an issue lane checkpoints the next page without advancing its watermark pa
   assert.equal(listProjectCards(db, project).length, 5);
   assert.equal(JSON.parse(getProject(db, project)!.task_cursor!).since, null);
   await sync();
-  assert.deepEqual(pages, [1, 2, 3, 4, 5, 5, 4, 5, 6, 7, 8]);
+  assert.equal(listProjectCards(db, project).length, 7);
+  assert.equal(JSON.parse(getProject(db, project)!.task_cursor!).since, null);
+  await sync();
+  assert.equal(pages.at(-1), 8);
   assert.equal(listProjectCards(db, project).length, 8);
   const cursor = JSON.parse(getProject(db, project)!.task_cursor!);
   assert.equal(cursor.since, start);
   assert.equal(cursor.issuePage, undefined);
+});
+
+test("a creation-time tie spanning three poll budgets resumes its saved page and reaches later issues", async () => {
+  const tieTime = new Date(start).toISOString();
+  const later = new Date(start + 60_000).toISOString();
+  let requests = 0;
+  const rows = Array.from({ length: 1_600 }, (_, index) => issue(index + 1, { created_at: index < 1_500 ? tieTime : later }));
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === `${issuesPath}/1601`) return Response.json({}, { status: 503 });
+    requests++;
+    const page = Number(url.searchParams.get("page") ?? 1);
+    return Response.json(rows.slice((page - 1) * 100, page * 100),
+      { headers: page < 16 ? { link: `<?page=${page + 1}>; rel="next"` } : undefined });
+  });
+  let cursor: TaskCursor | null = null;
+  const seen = new Set<number>();
+  let completed = false;
+  for (let poll = 0; poll < 8; poll++) {
+    const previous = cursor?.issuePage;
+    requests = 0;
+    const next = await source.readChanges(repo, cursor, { ...noTargets, issues: [1601] }, undefined, undefined,
+      { lane: "issues", intervalMs: 30_000 });
+    cursor = next.cursor;
+    assert.ok(requests <= 5, "the request budget includes replayed pages");
+    assert.equal(cursor.nextIssue, 1601, "a failed tracked issue cannot discard progress through the tie");
+    for (const { number } of next.issues) seen.add(number);
+    if (!cursor.issuePage) {
+      completed = true;
+      break;
+    }
+    assert.equal(cursor.since, null);
+    assert.notEqual(cursor.issuePage.forward ?? cursor.issuePage.anchor, previous?.forward ?? previous?.anchor);
+  }
+  assert.ok(completed, "the overlap and new pages finish within the poll bound");
+  assert.equal(seen.size, 1_600);
+  assert.ok(seen.has(1_600));
 });
 
 for (const change of ["editing", "deleting"] as const) test(`${change} a scanned issue does not skip unread issue 501`, async () => {

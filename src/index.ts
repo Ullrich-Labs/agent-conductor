@@ -58,7 +58,7 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   });
   const app = createApp(db, {
     ...appOptions, engine: engine && { ...engine, reporting }, masterKeys, bearerPost: reports?.route,
-    settingsChecks: { ...createSettingsChecks(env, fetcher, settingsHealthFetch), pairEnvironment: bridge?.pairEnvironment },
+    settingsChecks: { ...createSettingsChecks(env, fetcher, settingsHealthFetch), pairing: bridge?.pairing },
     taskSourceFetch: fetcher,
   });
   if (bridge === undefined) return app;
@@ -97,6 +97,7 @@ function runtimeProvider(db: Db, createTransport: TransportFactory, reports: Ret
     const host = getHost(db, hostId);
     if (host === undefined) throw new Error("Runtime host unavailable.");
     const transport = createTransport(host);
+    transport.setPairingIdentitySource?.(() => getHost(db, hostId)?.runtime_identity_fingerprint ?? null);
     transports.add(transport);
     const runtime = new T3CodeRuntime(transport, reports.result);
     const adapter = { runtime, transport };
@@ -105,10 +106,21 @@ function runtimeProvider(db: Db, createTransport: TransportFactory, reports: Ret
   }
   return {
     forHost: (hostId: number) => adapterForHost(hostId).runtime,
-    async pairEnvironment(hostId: number) {
-      const { transport } = adapterForHost(hostId);
-      if (!transport.pairEnvironment) return false;
-      return callPort(systemClock, 20_000, shutdown.signal, (signal) => transport.pairEnvironment!(signal));
+    pairing: {
+      scope(hostId: number) {
+        const { transport } = adapterForHost(hostId);
+        if (transport.readPairingIdentity && transport.verifyPairingIdentity && transport.setPairingIdentitySource) {
+          return transport.pairingScope ?? `host:${hostId}`;
+        }
+      },
+      identify(hostId: number) {
+        const { transport } = adapterForHost(hostId);
+        return callPort(systemClock, 10_000, shutdown.signal, (signal) => transport.readPairingIdentity!(signal));
+      },
+      verify(hostId: number, expected: string) {
+        const { transport } = adapterForHost(hostId);
+        return callPort(systemClock, 20_000, shutdown.signal, (signal) => transport.verifyPairingIdentity!(expected, signal));
+      },
     },
     validateTransports() {
       for (const host of listHosts(db)) adapterForHost(host.id);

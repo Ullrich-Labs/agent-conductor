@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type KeyProbe, type MasterKeys } from "../auth/index.ts";
@@ -13,13 +14,12 @@ import { batchCommand, cardCommand, decide } from "./now-commands.ts";
 import type { AgentLink } from "./now-view.ts";
 import { finishSettingsTest, settingsCommand, settingsCommandId } from "./settings-commands.ts";
 import type { SettingsChecks } from "./settings-checks.ts";
-import { CONNECTIONS, DEFAULT_CHOICES, projectPolicy, type TestOutcome } from "./settings-data.ts";
+import { CONNECTIONS, DEFAULT_CHOICES, projectPolicy, TEST_TIMEOUT_MS, type TestOutcome } from "./settings-data.ts";
 import { storedTaskSource } from "./task-source.ts";
 import { createSettingsWorker } from "./settings-worker.ts";
 
 const SETTINGS_COMMAND = "/api/settings/command";
 const NOW_COMMAND = /^\/api\/(needs|batches|cards)\/([1-9][0-9]*)\/(decide|command)$/;
-const TEST_TIMEOUT_MS = 60_000;
 const STARTUP_WAIT_MS = 35_000;
 
 export interface AppOptions extends HttpOptions {
@@ -36,6 +36,7 @@ export function createApp(db: Db, options: AppOptions) {
   const now = options.now ?? Date.now;
   const timezone = options.timezone ?? getSettingValue<string>(db, "display_timezone") ?? "UTC";
   const choices = options.choices ?? DEFAULT_CHOICES;
+  const pairingIssuer = randomUUID();
   const live = createLiveData(db, { now, timezone, choices, agentLink: options.agentLink });
   const keyStore = options.masterKeys && createKeyStore(db, options.masterKeys, new Map<string, KeyProbe | undefined>([
     [CONNECTIONS[0].secretName, options.settingsChecks?.github],
@@ -55,7 +56,7 @@ export function createApp(db: Db, options: AppOptions) {
     return result;
   }
   const worker = options.settingsChecks && createSettingsWorker(db, {
-    checks: options.settingsChecks, keys: keyStore, write, finish: completeTest,
+    checks: options.settingsChecks, keys: keyStore, pairingIssuer, write, finish: completeTest,
   });
 
   const bearerPost = options.bearerPost;
@@ -97,9 +98,10 @@ export function createApp(db: Db, options: AppOptions) {
           write(() => nowCommand(db, id, body, context.require("operator").userId, now()));
         } else {
           const id = settingsCommandId(body);
-          write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id,
+          const refusal = write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id,
             loop && ((host_id, enabled) => { loop.accept({ type: "HostChanged", host_id, enabled }, "settings"); }),
-            options.settingsChecks?.pairEnvironment !== undefined), id);
+            options.settingsChecks?.pairing && { scope: options.settingsChecks.pairing.scope, issuer: pairingIssuer }), id);
+          if (refusal) throw refusal;
           if (body.command === "test" || body.command === "server.pair") void worker?.wake();
         }
       });
@@ -113,9 +115,9 @@ export function createApp(db: Db, options: AppOptions) {
     end(res, 404);
   });
 
-  function completeTest(id: number, outcome: TestOutcome): void {
+  function completeTest(id: number, outcome: TestOutcome, verifiedIdentity?: string): void {
     let commandId: string | undefined;
-    write(() => { commandId = finishSettingsTest(db, id, outcome, now()); }, () => commandId);
+    write(() => { commandId = finishSettingsTest(db, id, outcome, now(), verifiedIdentity); }, () => commandId);
   }
 
   function tick(): void {

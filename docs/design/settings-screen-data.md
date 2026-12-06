@@ -151,7 +151,10 @@ or service-unavailable response marks it unreachable. Credential and configurati
 the last reachability state and timestamp in place. The test text explains the outcome.
 
 Operators pair an unpaired runtime or choose **Pair again** when its identity changes. The app
-changes the pin after a passing authenticated test, and records the operator and reason in Audit.
+binds the request to the first probed identity, then verifies it again during the authenticated test.
+An interrupted request whose identity was never bound requires a fresh operator action.
+Test success, the trusted pin, and the audit entry commit together. Each configured environment
+allows one attempt per 30 seconds and five per UTC day. Rate-limited requests increment a counter.
 
 ## 2.4 Audit log
 
@@ -237,6 +240,7 @@ that only one may pass (the same name twice, two test starts), the second gets `
 | `403` | The role does not allow the command | `{ error: string, field: null }` |
 | `409` | The state does not allow it now (a test running, slots below busy, name taken) | `{ error, field }` |
 | `422` | A value is out of range or malformed | `{ error, field }` |
+| `429` | The configured environment has reached a pairing limit | `{ error, field }` |
 
 An edit that changes nothing gets `409` "Nothing changed."; the screen closes a form without posting when its values
 equal the current ones. `error` is one sentence for the screen. `field` names the form field it belongs to, if any.

@@ -109,7 +109,8 @@ export class T3ThreadEvidence {
     return matches;
   }
 
-  pairIdentity(identity: string): void {
+  /** Mirror a committed app pin and discard evidence collected under the previous identity. */
+  useCommittedIdentity(identity: string): void {
     transaction(this.#store, () => {
       if (this.identity !== identity) {
         this.#invalidatePairs();
