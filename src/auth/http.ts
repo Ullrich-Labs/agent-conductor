@@ -7,7 +7,7 @@ import { createSessions, permits, ROLES, SESSION_MS, type Identity, type Role } 
 const SESSION_PATH = "/api/auth/session";
 const PASSWORD_PATH = "/api/auth/password";
 const USERS_PATH = "/api/auth/users";
-const BODY_LIMIT = 24 * 1024;
+export const JSON_BODY_LIMIT = 24 * 1024;
 const ACCOUNT_STATUS = { changed: 204, missing: 404, conflict: 409, busy: 429, "wrong-password": 403 } as const;
 
 export interface RequestContext {
@@ -22,11 +22,20 @@ export interface RequestContext {
 
 type AppHandler = (req: IncomingMessage, res: ServerResponse, context: RequestContext) => void | Promise<void>;
 
+export interface BearerPost {
+  readonly path: string;
+  /** Resolves the authenticated principal for this operation. */
+  authenticate(bearer: string): number | undefined;
+  handle(req: IncomingMessage, res: ServerResponse, principal: number): void | Promise<void>;
+}
+
 export interface HttpOptions {
   /** Public origins with explicit non-default ports. The TLS proxy must preserve Host. */
   origins: readonly string[];
   now?: () => number;
   waitForSignInDelay?: (ms: number) => Promise<void>;
+  /** A service credential can reach this exact POST path only. */
+  bearerPost?: BearerPost;
 }
 
 class RequestError extends Error {
@@ -78,12 +87,12 @@ export async function readJson(req: IncomingMessage): Promise<Record<string, unk
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")) {
     throw new RequestError(415);
   }
-  if (Number(req.headers["content-length"]) > BODY_LIMIT) throw new RequestError(413);
+  if (Number(req.headers["content-length"]) > JSON_BODY_LIMIT) throw new RequestError(413);
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
     bytes += chunk.length;
-    if (bytes > BODY_LIMIT) {
+    if (bytes > JSON_BODY_LIMIT) {
       req.resume();
       throw new RequestError(413);
     }
@@ -91,7 +100,7 @@ export async function readJson(req: IncomingMessage): Promise<Record<string, unk
   }
   let data: unknown;
   try {
-    data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
   } catch {
     throw new RequestError(400);
   }
@@ -117,6 +126,10 @@ function accountResponse(res: ServerResponse, result: keyof typeof ACCOUNT_STATU
 export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: AppHandler) {
   const origins = configuredOrigins(options.origins);
   const sessions = createSessions(db, options.now ?? Date.now, options.waitForSignInDelay);
+  const bearerPost = options.bearerPost;
+  if (bearerPost && (!/^\/api\/(?!auth\/)[a-z-]+(?:\/[a-z-]+)*$/.test(bearerPost.path) || bearerPost.path === "/api/auth")) {
+    throw new Error("Configure a scoped API path for bearer requests.");
+  }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     securityHeaders(res);
@@ -132,11 +145,21 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
     if (!/^\/(?!\/)[^\\\u0000-\u0020\u007f]*$/u.test(target)) return noBody(res, 400);
     const url = new URL(target, origin);
     const method = req.method ?? "";
+    const requestOrigins = req.headersDistinct.origin;
+    if (bearerPost && url.pathname === bearerPost.path && method === "POST") {
+      if (requestOrigins && (requestOrigins.length !== 1 || requestOrigins[0] !== origin.origin)) {
+        return noBody(res, 403);
+      }
+      const authorization = req.headersDistinct.authorization;
+      const bearer = authorization?.length === 1 ? /^Bearer ([\w.-]{1,160})$/i.exec(authorization[0])?.[1] : undefined;
+      const principal = bearer ? bearerPost.authenticate(bearer) : undefined;
+      if (principal === undefined) return noBody(res, 401);
+      return bearerPost.handle(req, res, principal);
+    }
     const safe = method === "GET" || method === "HEAD";
     const signIn = method === "POST" && url.pathname === SESSION_PATH;
     const session = sessions.authenticate(sessionToken);
     if (!signIn && !session) return noBody(res, 401);
-    const requestOrigins = req.headersDistinct.origin;
     if (!safe && (requestOrigins?.length !== 1 || requestOrigins[0] !== origin.origin)) return noBody(res, 403);
     if (!safe && !["POST", "PUT", "PATCH", "DELETE"].includes(method)) return noBody(res, 405);
 

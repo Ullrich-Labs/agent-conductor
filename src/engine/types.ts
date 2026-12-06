@@ -247,7 +247,14 @@ export interface StartRefused { type: "StartRefused"; run_id: Id; error_class: "
 export interface StartUnclear { type: "StartUnclear"; run_id: Id }
 export interface LookupFound { type: "LookupFound"; run_id: Id; external_ref: string; status: ObservedStatus }
 export interface LookupNotFound { type: "LookupNotFound"; run_id: Id }
-export interface RunReported { type: "RunReported"; card_id: Id; launch_key: string; result: unknown }
+export interface RunReported {
+  type: "RunReported";
+  card_id: Id;
+  launch_key: string;
+  result: unknown;
+  /** Set by report intake after recording the review findings with the result. */
+  findings_recorded?: true;
+}
 export interface RunObserved { type: "RunObserved"; run_id: Id; observation_id: string; status: ObservedStatus }
 export interface CancelConfirmed { type: "CancelConfirmed"; run_id: Id }
 export interface DeadlinePassed { type: "DeadlinePassed"; run_id: Id; deadline_at: Ms }
