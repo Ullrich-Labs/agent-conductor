@@ -715,6 +715,96 @@ test("the configured server starts the engine and consumes scoped reports throug
   }
 });
 
+test("configured review publication creates a summary with only the task source credential", async (t) => {
+  await checkConfiguredReviewPublication(t, false);
+});
+
+test("configured native approval uses a separate write-only Settings key when supplied", async (t) => {
+  await checkConfiguredReviewPublication(t, true);
+});
+
+async function checkConfiguredReviewPublication(t: TestContext, nativeApproval: boolean) {
+  const db = openDatabase(":memory:");
+  const at = FIXED_CLOCK;
+  const admin = session(db, "publication-admin", "admin", at);
+  const project = insertProject(db, { name: "work", repo: "example/work" }, at);
+  const card = newCard(db, at, 1, project);
+  const commit = "3".repeat(40);
+  setCardStage(db, card, { stage: "review", waiting_on: "agent", at, actor: "test" });
+  setCardPullRequest(db, card, { pr_number: 4, head_sha: commit });
+  updateCardTaskPullRequest(db, card, JSON.stringify([4, "open", commit]));
+  const review = reserveRun(db, { card_id: card, kind: "review", base_sha: commit, deadline_at: at + 60_000 }, at);
+  transitionRun(db, review.id, "starting", at, "test");
+  transitionRun(db, review.id, "running", at, "test");
+
+  const material = randomBytes(32);
+  const encoded = material.toString("base64");
+  const tasks = randomBytes(20).toString("hex");
+  const reviewer = randomBytes(20).toString("hex");
+  const submissions: string[] = [];
+  const fetcher: typeof fetch = async (input, options) => {
+    const path = new URL(String(input)).pathname;
+    const account = new Headers(options?.headers).get("authorization");
+    if (path === "/user") {
+      assert.equal(account, `Bearer ${reviewer}`);
+      return Response.json({ id: 2 });
+    }
+    if (path === "/repos/example/work/pulls/4") {
+      return Response.json({ number: 4, state: "open", head: { sha: commit }, user: { id: 1 } });
+    }
+    if (options?.method === "POST") {
+      const { body, event, commit_id } = JSON.parse(String(options.body));
+      if (path === "/repos/example/work/issues/4/comments") {
+        assert.equal(account, `Bearer ${tasks}`);
+        assert.match(body, /Approved/);
+        submissions.push("summary");
+        return Response.json({ id: 11, body }, { status: 201 });
+      }
+      assert.equal(path, "/repos/example/work/pulls/4/reviews");
+      assert.equal(account, `Bearer ${reviewer}`);
+      assert.equal(event, "APPROVE");
+      assert.equal(commit_id, commit);
+      submissions.push("approval");
+      return Response.json({ id: 12, body, commit_id, state: "APPROVED", user: { id: 2 } });
+    }
+    return Response.json([]);
+  };
+  const app = createConfiguredApp(db, { origins: [ORIGIN], now: () => at, engine: { runtime: new FakeAgentRuntime() } }, {
+    APP_REPORT_SIGNING_KEY: encoded,
+    APP_SECRET_KEYS: JSON.stringify({ 1: randomBytes(32).toString("base64") }),
+    APP_SECRET_KEY_VERSION: "1",
+    APP_GITHUB_REVIEW_PUBLICATION: "1",
+  }, fetcher);
+  t.after(async () => { await app.close(); db.close(); });
+  const postSettings = (body: unknown) => dispatch(app.handler, "/api/settings/command", { ...admin, method: "POST", body });
+  assert.equal((await postSettings({ command: "key.replace", connectionId: "github", key: "token", value: tasks })).statusCode, 202);
+  if (nativeApproval) {
+    assert.equal((await postSettings({ command: "key.replace", connectionId: "github.reviewer", key: "token", value: reviewer })).statusCode, 202);
+    assert.equal((await postSettings({ command: "test", target: "connection", id: "github.reviewer" })).statusCode, 202);
+  }
+  await app.start();
+  const capability = createAgentReports(db, material).credential(review.id);
+  const { launch_key } = review;
+  assert.equal((await dispatch(app.handler, REPORT_PATH, {
+    method: "POST", headers: { authorization: `Bearer ${capability}` }, sendOrigin: false,
+    body: {
+      version: 1, report_id: randomUUID(), run_id: review.id, card_id: card, launch_key, role: "review",
+      status: "done", result: { verdict: "approve", reviewed_sha: commit, findings: [] },
+    },
+  })).statusCode, 204);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const settings = (await dispatch(app.handler, "/api/settings", admin)).json<SettingsSnapshot>();
+  assert.equal(settings.connections.find(({ id }) => id === "github.reviewer")?.state, nativeApproval ? "connected" : "not_set_up");
+  const now = (await dispatch(app.handler, "/api/now", admin)).json<NowSnapshot>();
+  assert.deepEqual(now.cards[0].detail.runs[0].reviewPublications, [
+    { kind: "summary", text: "Published on GitHub." },
+    ...(nativeApproval ? [{ kind: "approval", text: "Published on GitHub." }] : []),
+  ]);
+  assert.deepEqual(submissions, nativeApproval ? ["summary", "approval"] : ["summary"]);
+  assert.ok(!JSON.stringify({ settings, now }).includes(reviewer));
+  assert.ok(!JSON.stringify({ settings, now }).includes(tasks));
+}
+
 test("configured startup re-derives report capabilities only for the transport's open runs", async (t) => {
   const db = openDatabase(":memory:");
   insertProject(db, { name: "work", repo: "example/work" }, FIXED_CLOCK);

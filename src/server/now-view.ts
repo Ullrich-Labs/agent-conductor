@@ -1,9 +1,9 @@
 import { cardLinkHref } from "../card-link.ts";
-import { isOpenRunState, listActivity, type CardSize, type Db, type EventRow, type RunRow } from "../db/index.ts";
+import { all, isOpenRunState, listActivity, type CardSize, type Db, type EventRow, type OutboxRow, type RunRow } from "../db/index.ts";
 import { assign, NEED_OPTIONS, want, type NeedInfo, type WaitReason } from "../engine/index.ts";
 import { allowedFixRounds, canReleaseHold, decisionHeadAvailable, decisionPullRequest, publicationReviewHead } from "../engine/want.ts";
 import { ACTIVITY_LIMIT } from "../now/apply.ts";
-import type { LiveStatus, NowSnapshot, RunView } from "../now/contract.ts";
+import type { LiveStatus, NowSnapshot, ReviewPublicationStatus, RunView } from "../now/contract.ts";
 import { assembleNeutral, type WCard, type WRun } from "../now/projection.ts";
 import type { readBoardRows } from "./board-rows.ts";
 import { CONNECTIONS, lastReachability, projectRules } from "./settings-data.ts";
@@ -65,7 +65,8 @@ function recentActivity(db: Db, rows: ReturnType<typeof readBoardRows>) {
   }));
 }
 
-function runFact(run: RunRow, slot: number | null, findings: WRun["findings"], link?: AgentLink): WRun {
+function runFact(run: RunRow, slot: number | null, findings: WRun["findings"],
+  reviewPublications?: ReviewPublicationStatus[], link?: AgentLink): WRun {
   const result = run.result !== null && run.kind === "review" ? JSON.parse(run.result) as Partial<{
     verdict: RunView["verdict"];
     reviewed_sha: string;
@@ -78,9 +79,55 @@ function runFact(run: RunRow, slot: number | null, findings: WRun["findings"], l
     verdict: result?.verdict === "approve" || result?.verdict === "changes" ? result.verdict : null,
     reviewedSha: typeof result?.reviewed_sha === "string" && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(result.reviewed_sha)
       ? result.reviewed_sha : null,
+    reviewPublications,
     agentUrl: link && run.runtime !== null && run.external_ref !== null ? cardLinkHref(link(run.runtime, run.external_ref)) : null,
     tokensIn: run.tokens_in, tokensOut: run.tokens_out, cost: run.cost, findings,
   };
+}
+
+function publicationStatus(row: Pick<OutboxRow, "state" | "last_error">, kind: ReviewPublicationStatus["kind"]): string {
+  switch (row.state) {
+    case "sent": return "Published on GitHub.";
+    case "cancelled": return row.last_error === "reviewer_is_author"
+      ? "Skipped because GitHub does not allow an account to approve its own pull request."
+      : "Skipped because this pull request or commit is no longer approved here.";
+    case "sending": return "Publishing to GitHub.";
+  }
+  switch (row.last_error) {
+    case "review_publication_disabled": return "Waiting for an administrator to enable GitHub review publishing.";
+    case "github_connection_missing": return "Add the GitHub connection token in Settings to publish the summary.";
+    case "github_reviewer_missing": return "Configure the GitHub reviewer token in Settings for an account other than the pull request author.";
+    case "reviewer_identity_unverified": return "GitHub could not verify the reviewer identity. Check the GitHub reviewer connection and pull request author.";
+    case "github_rate_limited": return "GitHub rate-limited publication. The app will try again.";
+    case "pull_request_closed": return "Approval will be checked again if this pull request reopens.";
+    case "review_preflight_failed": return row.state === "failed"
+      ? "The GitHub checks failed repeatedly. Check the connection before publishing."
+      : "The GitHub checks failed. The app will try again.";
+    case "lookup_unclear": return row.state === "unknown" ? "Checking GitHub for the earlier submission."
+      : `Delivery could not be confirmed. Check the pull request's ${kind === "summary" ? "conversation" : "reviews"} on GitHub before publishing again.`;
+  }
+  if (row.last_error?.startsWith("github_http_")) {
+    const status = row.last_error.slice("github_http_".length);
+    const access = kind === "summary" ? "GitHub connection permissions" : "reviewer permissions and repository review policy";
+    const message = row.state === "unknown" ? "GitHub blocked confirmation" : "GitHub refused publication";
+    return `${message} (HTTP ${status}). Check the pull request and the ${access}.`;
+  }
+  if (row.state === "unknown") return "Checking GitHub for the earlier submission.";
+  return row.state === "failed" ? "Publication failed. Check the pull request on GitHub." : "Waiting to publish.";
+}
+
+function readReviewPublications(db: Db): Map<number, ReviewPublicationStatus[]> {
+  const rows = all<Pick<OutboxRow, "state" | "last_error"> & { run_id: number; kind: "review_summary" | "review_approval" }>(db,
+    `SELECT run_id, kind, state, last_error FROM outbox
+     WHERE kind IN ('review_summary', 'review_approval') AND run_id IS NOT NULL ORDER BY id`);
+  const byRun = new Map<number, ReviewPublicationStatus[]>();
+  for (const row of rows) {
+    const kind = row.kind === "review_summary" ? "summary" : "approval";
+    const statuses = byRun.get(row.run_id) ?? [];
+    statuses.push({ kind, text: publicationStatus(row, kind) });
+    byRun.set(row.run_id, statuses);
+  }
+  return byRun;
 }
 
 function runtimeHealth(db: Db, published: LiveStatus["runtimes"]): LiveStatus["runtimes"] {
@@ -99,6 +146,7 @@ function runtimeHealth(db: Db, published: LiveStatus["runtimes"]): LiveStatus["r
 export type AgentLink = (runtime: string, externalRef: string) => string | null;
 
 export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: PublishedState, link?: AgentLink): NowSnapshot {
+  const reviewPublications = readReviewPublications(db);
   const views = new Map(rows.cards.map((card) => [card.id, rows.view(card.id)]));
   const perProject = new Map(rows.projects.map((p) => [p.id, projectRules(db, p, rows.policy)]));
   const wants = rows.cards.map((card) => want(views.get(card.id)!, policyFor(card.project_id)));
@@ -143,7 +191,7 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
         runs: runs.map((r) => runFact(r, isOpenRunState(r.state) ? rows.leaseByRun.get(r.id)?.host_slot_id ?? null : null,
           (rows.findings.get(r.id) ?? []).map((f) => ({
             id: f.id, severity: f.severity, title: f.title, location: f.location, fixedByRunId: f.fixed_by_run_id,
-          })), link)),
+          })), reviewPublications.get(r.id), link)),
         pr: card.pr_number === null ? null : { number: card.pr_number, headSha: card.head_sha ?? "" },
         closedAt: card.closed_at,
         deps: view.dependencies.filter((d) => !d.waived || d.stage !== "dropped").map((d) => d.card_id),

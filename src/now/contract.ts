@@ -127,10 +127,16 @@ export interface RunView {
   agentUrl: string | null;
   verdict: "approve" | "changes" | null;
   reviewedSha: string | null;
+  reviewPublications?: ReviewPublicationStatus[];
   tokensIn: number | null;
   tokensOut: number | null;
   cost: number | null;
   typicalMs: null;
+}
+
+export interface ReviewPublicationStatus {
+  kind: "summary" | "approval";
+  text: string;
 }
 
 export type RunKind = "work" | "review" | "fix" | "gate" | "merge" | "triage";

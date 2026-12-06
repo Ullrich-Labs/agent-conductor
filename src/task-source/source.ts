@@ -34,6 +34,22 @@ export interface TaskPullRequest {
   headSha: string;
 }
 
+export interface PullRequestApproval {
+  repo: string;
+  pull: number;
+  commit: string;
+  marker: string;
+}
+
+export type ApprovalPublication = { state: "sent" }
+  | { state: "skipped"; pull?: TaskPullRequest; reason?: "reviewer_is_author" };
+
+export interface PullRequestReviewer {
+  /** Check the live head and reporter identity before submitting an approval pinned to commit. */
+  postApproval(approval: PullRequestApproval, canSubmit: () => boolean, signal?: AbortSignal): Promise<ApprovalPublication>;
+  findApproval(approval: PullRequestApproval, signal?: AbortSignal): Promise<number | null>;
+}
+
 export interface TaskIssueUnavailable {
   number: number;
   reason: "not_found" | "forbidden" | "gone" | "transferred";
@@ -81,6 +97,8 @@ export interface TaskSource {
   /** A marker identifies one outbox action. Use the same marker for lookup and every delivery attempt. */
   findComment(repo: string, issue: number, marker: string, signal?: AbortSignal): Promise<number | null>;
   postComment(repo: string, issue: number, body: string, marker: string, signal?: AbortSignal): Promise<void>;
+  /** Call beforePost immediately before the first request that can write to GitHub. */
+  postReviewSummary?(repo: string, issue: number, body: string, marker: string, beforePost: () => void, signal?: AbortSignal): Promise<void>;
   setLabel(repo: string, issue: number, label: string, present: boolean, signal?: AbortSignal): Promise<void>;
   setState(repo: string, issue: number, state: TaskState, signal?: AbortSignal): Promise<void>;
 }

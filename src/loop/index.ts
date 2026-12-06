@@ -5,7 +5,7 @@ import * as db from "../db/index.ts";
 import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy, type ProcessingFailed } from "../engine/index.ts";
 import { hasStartReport, InvalidStoredReport, readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
 import { DEFAULT_SAFETY_INTERVAL_MS, type RuntimeHealth } from "../runtime/runtime.ts";
-import { syncProjectTasks } from "../task-source/sync.ts";
+import { StaleTaskSyncError, syncProjectTasks } from "../task-source/sync.ts";
 import { callPort, type PortCall } from "./call.ts";
 import { applyFact, applyTaskFact } from "./facts.ts";
 import { enqueueTaskStatus, Outbox, type Checkpoint, type OutboxOptions, type TaskStatus } from "./outbox.ts";
@@ -42,6 +42,7 @@ export interface LoopOptions {
   clock: Clock;
   runtime: RuntimeProvider;
   taskSource?: TaskSource;
+  reviewPublication?: OutboxOptions["reviewPublication"];
   notifier?: Notifier;
   reporting?: OutboxOptions["reporting"];
   /** Read the latest routing and limits. The supplied installation id must remain the launch-key namespace. */
@@ -219,7 +220,13 @@ export class EngineLoop {
 
   #policy(projectId?: number): Policy {
     const id = db.getInstallationId(this.#db);
-    return { ...(this.#options.policy ?? defaultPolicy)(id, projectId), installation_id: id };
+    const { reviewPublication } = this.#options;
+    return {
+      ...(this.#options.policy ?? defaultPolicy)(id, projectId),
+      installation_id: id,
+      review_publication: reviewPublication === undefined ? undefined
+        : reviewPublication.reviewer ? "summary_and_approval" : "summary",
+    };
   }
 
   #apply(fact: Fact, at: number, actor: string): ApplyResult {
@@ -263,8 +270,9 @@ export class EngineLoop {
       );
       const nextSend = Math.min(...LANES.map((lane) => {
         const { pending, retryAt } = this.#lanes[lane];
-        return pending === undefined
-          ? Math.max(retryAt, db.nextOutboxTime(this.#db, at, lane) ?? (retryAt || Infinity)) : Infinity;
+        if (pending !== undefined) return Infinity;
+        const nextAction = db.nextOutboxTime(this.#db, at, lane, this.#options.reviewPublication !== undefined);
+        return Math.max(retryAt, nextAction ?? (retryAt || Infinity));
       }));
       const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
       const nextReport = Math.min(...this.#reportRetries.values());
@@ -283,7 +291,7 @@ export class EngineLoop {
       this.#outbox.recover(lane);
       sender.retryAt = 0;
     }
-    const row = db.nextDueOutbox(this.#db, at, lane);
+    const row = db.nextDueOutbox(this.#db, at, lane, this.#options.reviewPublication !== undefined);
     if (row === undefined) return;
     sender.pending = this.#outbox.process(row)
       .catch((error: unknown) => {
@@ -482,6 +490,8 @@ export class EngineLoop {
             this.#assertOwner();
           },
           applyFact: (fact) => applyTaskFact(this.#db, fact, at, (projectId) => this.#policy(projectId)),
+        }).catch((error: unknown) => {
+          if (!(error instanceof StaleTaskSyncError)) throw error;
         });
         this.wake();
       });

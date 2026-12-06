@@ -23,6 +23,11 @@ export function updateProjectTaskCursor(db: Db, projectId: number, cursor: unkno
   });
 }
 
+/** An observation made outside the polling lane supersedes any poll that is already in flight. */
+export function invalidateProjectTaskPoll(db: Db, projectId: number): void {
+  run(db, "UPDATE project SET task_sync_revision = task_sync_revision + 1 WHERE id = :id", { id: projectId });
+}
+
 export function updateCardTaskIssue(db: Db, cardId: number, issue: StoredTaskIssue): void {
   run(db, "UPDATE card SET task_issue = :issue WHERE id = :id", { id: cardId, issue: json(issue) });
 }
