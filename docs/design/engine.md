@@ -112,9 +112,11 @@ Rules for facts:
   card, the kind and the attempt number, so the same attempt can never be reserved twice (rule 2 of the data model).
 - **Automatic retry** only for a start that definitely did not happen (`StartRefused` with `transient`,
   `LookupNotFound`, a `reserved` run that ran out of time) and for a run that is `gone`, up to `max_attempts` for
-  that kind. A retry prefers another server. Every other failure opens a `run_failed` entry.
-- **Observations carry a stable id.** The core stores the id of the last `RunObserved` it consumed on the run, so a
-  replayed observation changes nothing (E9). The reminder count below moves only on a new id.
+  that kind. A retry prefers another server than the failed or cancelled try before it, and takes the same server
+  only when no other has a free slot. Every other failure opens a `run_failed` entry.
+- **Observations carry a stable id.** The core stores the id of the last `RunObserved` it consumed on the run, and
+  the loop gives `apply` every id already consumed for the run (from the audit log of its facts), so a replayed
+  observation changes nothing, also after a newer one (E9). The reminder count below moves only on a new id.
 - **No report.** When a running agent is observed `idle` without a report, the core sends one reminder and counts it
   on the run. At `max_nudges`, the next `idle` closes the run as `failed` with the class `no_report` and opens a
   `run_failed` entry. The work may exist, so there is no automatic retry.
@@ -145,16 +147,32 @@ back only on the two negative facts named in the table.
   merge" entry. Slice 2 switches both to `core` without changing this table.
 - **Fix rounds** are counted as `fix` run rows of the card, never by time. When a `changes` verdict arrives and
   `max_fix_rounds` is used up, the card gets a "needs you" entry instead of another round.
+- **Tries** (`max_attempts`) are counted per step: the runs of the kind since the card's last succeeded run that
+  moved it. A succeeded run that did not move it (a verdict for an older commit, a fix with the same head) is a
+  try of the step, not its end. An owner's grant of one more try counts for the kind and step it was given in.
 - **A fix goes back to the worker.** The `fix` run points to the `work` run as its parent. If that agent still
   exists, the fix is a message to it and needs a slot on its server. If the agent is gone or its server is switched
   off, a new agent gets the findings.
 - **Sent back by the owner.** The owner's note is stored as a finding, and the card moves from `merge` to `fix`.
 - **Pull request facts apply in every stage.** `merged` → `done`, and open runs get a cancel request. `closed`
-  without a merge → "needs you". A new head commit is stored on the card; in `merge` it also voids the approval
-  and closes the "ready to merge" entry.
+  without a merge → "needs you" (`pr_closed`); observed `open` again, that entry closes. A new head commit is
+  stored on the card; in `merge` it also voids the approval and closes the "ready to merge" entry, whether the
+  pull request is open or closed at the new head.
+- **One card per pull request.** A pull request number that another card of the project already has is not
+  stored: a `PullRequestObserved` with it changes nothing (reason `pr_conflict`), and a `work` report naming it
+  closes the run as `failed` with the class `pr_conflict` and opens a `run_failed` entry. The loop tells `apply`
+  which card has the number (the database holds one card per number and project).
+- **Continue with a new pull request** (`pr_closed` entry) frees the closed pull request's number and keeps the
+  head commit and the stage: E13 allows no move back to `working`. The replacement is attached when the task
+  source observes it; at another head commit it voids an approval like any head change.
 - **Task closed.** With a pull request: no change, the pull request decides. Without one: `dropped`, and open runs
-  get a cancel request. A `merged` fact and a `closed` task therefore end in `done` in either order.
-- **A dependency that is `dropped`** gives the waiting card the hold `owner` and a "needs you" entry of kind `blocked`.
+  get a cancel request. A `merged` fact and a `closed` task therefore end in `done` in either order **once the card
+  has a pull request**. Without one, a `closed` task first ends in `dropped`, and a later `merged` changes nothing
+  (E13: `dropped` never changes); `merged` first ends in `done`. The task source therefore observes a pull request's
+  merge before it reports the task closed.
+- **A dependency that is `dropped`** gives the waiting card the hold `owner` and a "needs you" entry of kind
+  `blocked` naming the dropped dependencies. "Remove the dependency" waives exactly those; a dependency dropped
+  later opens a new entry.
 
 Holds and "needs you":
 
@@ -203,13 +221,16 @@ Results:
   from the routing table in the policy. A card gets at most one grant per pass.
 - **Impossible wants**: no enabled server has a slot of that role at all, or the only one is excluded by rule 5.
   These are returned with the reason and become a `cannot_place` entry. A want that is only waiting for a busy
-  slot is not impossible.
+  slot is not impossible, also when the run holding that slot belongs to another batch: it waits on a busy slot
+  (`no_free_slot`), and that run has a deadline.
 - **Stuck batches**: see section 7.
 
 ## 7. Batches
 
 - `draft` → `running` on start. An empty batch does not start. `running` ⇄ `paused`. Stop → `stopped`: open runs
-  get a cancel request and the remaining cards leave the batch.
+  get a cancel request and the remaining cards leave the batch. A card whose run is still open (waiting for its
+  cancel) cannot be added to another batch until the run has closed (reason `card_has_open_run`), so it never
+  counts against that batch's limit (E6).
 - A membership goes from `queued` to `active` with the card's first grant, and to `finished` when the card is
   `done` or `dropped`.
 - A card whose pull request is `merged` stays `active` in its batch until its open runs have closed (cancel
@@ -217,7 +238,9 @@ Results:
   the last membership (E15). A `running` batch also becomes `done` when its last card is removed.
 - **Stuck.** `assign` reports a `running` batch as stuck when it has an unfinished card, no open run, no grant in
   this pass and no open "needs you" entry on itself or on any of its cards. It then gets one `batch_stuck` entry
-  that lists why each card waits.
+  that lists why each card waits. A batch whose ready card waits only because a run of another running batch
+  holds the slot it needs is **not** stuck and gets no `cannot_place`: it waits on a busy slot, and the other run
+  has a deadline (E12).
 
 ## 8. Policy
 
@@ -252,11 +275,11 @@ every step of a random sequence of facts and passes.
 | E7 | No `work` grant takes a slot that a grantable `fix` could have used, and no `review` or `work` grant uses the last place under a batch limit while a `fix` of that batch is grantable. |
 | E8 | The same input gives the same output, also when the input lists are shuffled. |
 | E9 | Applying a fact twice equals applying it once. A fact about a closed run changes nothing. |
-| E10 | `merged` and "task closed" end in `done` in either order. `StartConfirmed` after `StartUnclear` ends in `running` with no second run. |
+| E10 | `merged` and "task closed" end in `done` in either order, once the card has a pull request (section 5). `StartConfirmed` after `StartUnclear` ends in `running` with no second run. |
 | E11 | No sequence of `DeadlinePassed` facts closes an `unknown` run or leads to a second run for its card. |
-| E12 | No silent stall: a `running` batch always has an open run with a deadline, a possible grant, an open "needs you" entry, or it becomes `done` in this step. |
+| E12 | No silent stall: a `running` batch always has an open run with a deadline, a possible grant, an open "needs you" entry, or it becomes `done` in this step. A want waiting for a slot held by another batch's run is a possible grant. |
 | E13 | A card moves forward only as section 5 lists. It moves back only from `review` to `fix` (verdict `changes`), from `merge` to `review` (head commit changed) and from `merge` to `fix` (the owner sends it back). `done` and `dropped` never change. |
-| E14 | Without an owner decision a card never has more than `max_fix_rounds` fix runs or more than `max_attempts` attempts of one kind. Clock values, also ones that jump back, change no count and no order. |
+| E14 | Without an owner decision a card never has more than `max_fix_rounds` fix runs or more than `max_attempts` attempts of one kind in one step (section 5). Clock values, also ones that jump back, change no count and no order. |
 | E15 | A batch is `done` only when every card in it is finished or removed, and never while one of its runs is open. |
 | E16 | The hold `owner` is set exactly while the card has an open "needs you" entry. |
 | E17 | An approval for a commit that is not the card's current head never moves the card forward. |

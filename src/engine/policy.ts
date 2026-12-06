@@ -1,0 +1,60 @@
+// Policy defaults (engine.md section 8), the "needs you" options (section 5) and the launch key.
+
+import type { AgentKind, NeedKind, Policy } from "./types.ts";
+
+const MINUTE = 60_000;
+
+/** The default policy. The installation id comes from the setting `installation_id`. */
+export function defaultPolicy(installationId: string): Policy {
+  const route = { runtime: "default", model: "default", effort: "default" };
+  return {
+    installation_id: installationId,
+    deadlines: {
+      reserved: 2 * MINUTE,
+      starting: 2 * MINUTE,
+      unknown: 10 * MINUTE,
+      cancel: 5 * MINUTE,
+      running: { work: 120 * MINUTE, review: 45 * MINUTE, fix: 60 * MINUTE },
+    },
+    max_attempts: { work: 2, review: 2, fix: 2 },
+    max_nudges: 1,
+    max_fix_rounds: 3,
+    gate: "off",
+    merge: "owner",
+    routing: { work: { ...route }, review: { ...route }, fix: { ...route } },
+    reviewer_other_server: true,
+  };
+}
+
+/** Option ids per entry kind, recommended first (now-screen-data.md section 4.3). */
+export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
+  ready_to_merge: ["merge_on_github", "send_back"],
+  run_overdue: ["wait_longer", "cancel_retry", "cancel_hold"],
+  start_unclear: ["look_again", "confirm_missing", "hold"],
+  cancel_unclear: ["look_again", "treat_as_gone"],
+  run_failed: ["retry", "hold", "drop"],
+  attempts_used: ["one_more", "hold", "drop"],
+  fix_rounds_used: ["one_more", "hold", "drop"],
+  pr_closed: ["drop", "continue_new_pr"],
+  blocked: ["remove_dependency", "drop"],
+  cannot_place: ["change_settings", "hold"],
+  batch_stuck: [],
+};
+
+/** Options that are links in the screen; deciding them is refused. */
+export const LINK_OPTIONS: readonly string[] = ["merge_on_github", "change_settings"];
+
+/** Resolutions that allow one more try of a kind beyond `max_attempts`. */
+export const ATTEMPT_GRANTS: readonly (readonly [NeedKind, string])[] = [
+  ["attempts_used", "one_more"],
+  ["run_failed", "retry"],
+  ["run_overdue", "cancel_retry"],
+];
+
+/** Resolutions that hold the card (hold `blocked` once no entry is open). */
+export const HOLD_RESOLUTIONS: readonly string[] = ["hold", "cancel_hold"];
+
+/** The launch key of an attempt; the same format as `launchKey` in src/db/runs.ts. */
+export function launchKey(installationId: string, cardId: number, kind: AgentKind, attempt: number): string {
+  return `${installationId}:card-${cardId}:${kind}:${attempt}`;
+}

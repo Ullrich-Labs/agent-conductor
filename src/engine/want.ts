@@ -1,0 +1,255 @@
+// want(view, policy): what a card needs next and why it waits (engine.md sections 2 and 5).
+
+import { ATTEMPT_GRANTS, launchKey } from "./policy.ts";
+import type {
+  AgentKind,
+  CardStage,
+  Id,
+  NeedInfo,
+  Policy,
+  RunInfo,
+  RunKind,
+  RunState,
+  View,
+  WaitReason,
+  WaitingOn,
+  Want,
+} from "./types.ts";
+
+const OPEN: readonly RunState[] = ["reserved", "starting", "running", "unknown"];
+
+export function isOpen(state: RunState): boolean {
+  return OPEN.includes(state);
+}
+
+export function isFinalStage(stage: CardStage): boolean {
+  return stage === "done" || stage === "dropped";
+}
+
+const byId = <T extends { id: number }>(a: T, b: T): number => a.id - b.id;
+
+/** A copy of the view with every list sorted by id, so no result depends on the order of the input lists. */
+export function canonical(view: View): View {
+  return {
+    card: view.card === null ? null : { ...view.card },
+    runs: [...view.runs].sort(byId).map((r) => ({ ...r })),
+    findings: [...view.findings].sort(byId).map((f) => ({ ...f })),
+    needs: [...view.needs].sort(byId).map(copyNeed),
+    dependencies: [...view.dependencies].sort((a, b) => a.card_id - b.card_id).map((d) => ({ ...d })),
+    membership: view.membership === null ? null : { ...view.membership },
+    batch:
+      view.batch === null
+        ? null
+        : {
+            ...view.batch,
+            members: [...view.batch.members].sort(byId).map((m) => ({ ...m })),
+            open_runs: [...view.batch.open_runs].sort(byId).map((r) => ({ ...r })),
+            needs: [...view.batch.needs].sort(byId).map(copyNeed),
+          },
+    pr_owner_card_id: view.pr_owner_card_id ?? null,
+  };
+}
+
+function copyNeed(n: NeedInfo): NeedInfo {
+  const copy: NeedInfo = { ...n, options: [...n.options] };
+  if (n.dependency_ids !== undefined) copy.dependency_ids = [...n.dependency_ids].sort((a, b) => a - b);
+  return copy;
+}
+
+export function openRunOf(runs: readonly RunInfo[]): RunInfo | undefined {
+  return runs.find((r) => isOpen(r.state));
+}
+
+export function openNeedsOf(needs: readonly NeedInfo[]): NeedInfo[] {
+  return needs.filter((n) => n.resolved_at === null);
+}
+
+/** The run kind a stage asks for, an owner decision, or nothing. */
+export function needOfStage(stage: CardStage): AgentKind | "owner" | "nothing" {
+  switch (stage) {
+    case "up_next":
+    case "working":
+      return "work";
+    case "review":
+      return "review";
+    case "fix":
+      return "fix";
+    case "merge":
+      return "owner";
+    default:
+      return "nothing";
+  }
+}
+
+function countResolved(needs: readonly NeedInfo[], pairs: readonly (readonly [string, string])[]): number {
+  return needs.filter((n) => n.resolved_at !== null && pairs.some(([k, r]) => n.kind === k && n.resolution === r))
+    .length;
+}
+
+/**
+ * Error classes of a succeeded run whose report did not move the card: a verdict for an older commit, a fix with
+ * the same head, or a report that arrived after the card left the run's stage. Such a run is a try of its step,
+ * not the end of it (E14).
+ */
+export const NOT_COUNTED: readonly string[] = ["stale_commit", "same_head", "stage_moved"];
+
+/** The id of the card's latest succeeded run that moved it, or 0: the current step began after it. */
+export function stepStart(runs: readonly RunInfo[]): Id {
+  return runs.reduce(
+    (max, r) => (r.state === "succeeded" && (r.error_class === null || !NOT_COUNTED.includes(r.error_class)) && r.id > max ? r.id : max),
+    0,
+  );
+}
+
+/** Tries of a kind in the current step: since the card's latest succeeded run that moved it. */
+export function triesInRound(runs: readonly RunInfo[], kind: RunKind): number {
+  const start = stepStart(runs);
+  return runs.filter((r) => r.kind === kind && r.id > start).length;
+}
+
+/** Owner decisions that allow one more try of `kind` in the current step. */
+export function grantsInRound(view: View, kind: AgentKind): number {
+  const start = stepStart(view.runs);
+  return view.needs.filter(
+    (n) =>
+      n.resolved_at !== null &&
+      ATTEMPT_GRANTS.some(([k, r]) => n.kind === k && n.resolution === r) &&
+      (n.run_kind === undefined || n.run_kind === null || n.run_kind === kind) &&
+      (n.last_run_id === undefined || n.last_run_id === null || n.last_run_id >= start),
+  ).length;
+}
+
+export function allowedTries(view: View, kind: AgentKind, policy: Policy): number {
+  return policy.max_attempts[kind] + grantsInRound(view, kind);
+}
+
+export function allowedFixRounds(view: View, policy: Policy): number {
+  return policy.max_fix_rounds + countResolved(view.needs, [["fix_rounds_used", "one_more"]]);
+}
+
+/** The entry a want of `kind` needs before another try: rounds or tries used up. */
+export function exhaustion(view: View, kind: AgentKind, policy: Policy): "fix_rounds_used" | "attempts_used" | null {
+  if (kind === "fix" && view.runs.filter((r) => r.kind === "fix").length >= allowedFixRounds(view, policy)) {
+    return "fix_rounds_used";
+  }
+  if (triesInRound(view.runs, kind) >= allowedTries(view, kind, policy)) return "attempts_used";
+  return null;
+}
+
+/** The dependency cards the owner waived ("remove the dependency"); each entry waives the cards it names. */
+export function waivedDependencies(needs: readonly NeedInfo[]): Set<Id> {
+  const waived = new Set<Id>();
+  for (const n of needs) {
+    if (n.kind === "blocked" && n.resolved_at !== null && n.resolution === "remove_dependency") {
+      for (const id of n.dependency_ids ?? []) waived.add(id);
+    }
+  }
+  return waived;
+}
+
+/** Dropped dependencies that no owner decision waived. */
+export function unwaivedDropped(view: View): Id[] {
+  const waived = waivedDependencies(view.needs);
+  return view.dependencies.filter((d) => d.stage === "dropped" && !waived.has(d.card_id)).map((d) => d.card_id);
+}
+
+/** Whether a dependency is open: not done, and not dropped and waived by the owner for that dependency. */
+export function dependencyOpen(view: View): boolean {
+  const waived = waivedDependencies(view.needs);
+  return view.dependencies.some((d) => d.stage !== "done" && !(d.stage === "dropped" && waived.has(d.card_id)));
+}
+
+function latest(runs: readonly RunInfo[], test: (r: RunInfo) => boolean): RunInfo | undefined {
+  let found: RunInfo | undefined;
+  for (const r of runs) if (test(r) && (found === undefined || r.id > found.id)) found = r;
+  return found;
+}
+
+function blockedWant(base: Omit<Want, "blocked" | "on">, blocked: WaitReason, on: WaitingOn): Want {
+  return { ...base, blocked, on };
+}
+
+/** want() on a view that is already canonical. */
+export function wantOf(view: View, policy: Policy): Want {
+  const card = view.card;
+  const membership = view.membership;
+  const order = card?.order_key ?? 0;
+  const base = {
+    card_id: card?.id ?? null,
+    batch_id: membership?.batch_id ?? null,
+    position: membership?.position ?? null,
+    order_key: order,
+    need: "nothing" as Want["need"],
+    run: null as Want["run"],
+  };
+  if (card === null) return blockedWant(base, "none", "nothing");
+  if (isFinalStage(card.stage)) return blockedWant(base, "none", "nothing");
+  const need = needOfStage(card.stage);
+  base.need = need;
+  if (need === "work" || need === "review" || need === "fix") base.run = plan(view, need, policy);
+
+  if (openNeedsOf(view.needs).length > 0) return blockedWant(base, "owner_decision", "owner");
+  if (card.hold !== "none") return blockedWant(base, "held", "owner");
+  const open = openRunOf(view.runs);
+  if (open !== undefined) {
+    if (open.cancel_requested_at !== null) return blockedWant(base, "cancel_pending", "agent");
+    if (open.state === "unknown") return blockedWant(base, "run_unclear", "agent");
+    if (open.state === "running") return blockedWant(base, "agent_working", "agent");
+    return blockedWant(base, "run_starting", "agent");
+  }
+  if (need === "owner") return blockedWant(base, "owner_decision", "owner");
+  if (need === "nothing") return blockedWant(base, "none", "nothing");
+  if (exhaustion(view, need, policy) !== null) return blockedWant(base, "owner_decision", "owner");
+  if (need === "work" && dependencyOpen(view)) return blockedWant(base, "dependency_open", "dependency");
+  const batch = view.batch;
+  if (membership === null || batch === null || batch.id !== membership.batch_id) {
+    return blockedWant(base, "not_in_batch", "slot");
+  }
+  if (batch.state === "draft") return blockedWant(base, "batch_draft", "slot");
+  if (batch.state === "paused") return blockedWant(base, "batch_paused", "slot");
+  if (batch.state !== "running") return blockedWant(base, "not_in_batch", "slot");
+  if (batch.open_runs.length >= batch.parallel_limit) return blockedWant(base, "batch_limit", "slot");
+  return { ...base, blocked: null, on: "slot" };
+}
+
+function plan(view: View, kind: AgentKind, policy: Policy): NonNullable<Want["run"]> {
+  const card = view.card!;
+  const runs = view.runs;
+  const attempt = runs.filter((r) => r.kind === kind).reduce((max, r) => Math.max(max, r.attempt), 0) + 1;
+  const parent =
+    kind === "fix"
+      ? (latest(runs, (r) => r.kind === "work" && r.state === "succeeded") ?? latest(runs, (r) => r.kind === "work"))
+      : undefined;
+  // A fix goes back to the worker's agent, unless a fix try of this round already failed.
+  const toAgent =
+    kind === "fix" &&
+    parent !== undefined &&
+    parent.external_ref !== null &&
+    parent.host_id !== null &&
+    triesInRound(runs, "fix") === 0;
+  const lastWorker = latest(runs, (r) => (r.kind === "work" || r.kind === "fix") && r.host_id !== null);
+  // A retry prefers another server than the try before it, when that try failed or was cancelled.
+  const lastTry = latest(runs, (r) => r.kind === kind);
+  const avoid = lastTry !== undefined && (lastTry.state === "failed" || lastTry.state === "cancelled") ? lastTry.host_id : null;
+  const launch = launchKey(policy.installation_id, card.id, kind, attempt);
+  return {
+    kind,
+    attempt,
+    launch_key: launch,
+    parent_run_id: parent?.id ?? null,
+    base_sha: kind === "work" ? null : card.head_sha,
+    agent_host_id: toAgent ? parent.host_id : null,
+    agent_ref: toAgent ? parent.external_ref : null,
+    exclude_host_id: kind === "review" && policy.reviewer_other_server ? (lastWorker?.host_id ?? null) : null,
+    avoid_host_id: avoid,
+    findings: kind === "fix" ? view.findings.filter((f) => f.fixed_by_run_id === null).map((f) => f.id) : [],
+  };
+}
+
+/**
+ * What the card needs next (a run of one kind, an owner decision, nothing) and why it waits. `blocked` is null
+ * when the card itself allows a grant now; the scheduler then decides.
+ */
+export function want(view: View, policy: Policy): Want {
+  return wantOf(canonical(view), policy);
+}

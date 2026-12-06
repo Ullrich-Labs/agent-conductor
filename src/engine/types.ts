@@ -1,0 +1,546 @@
+// Shapes of the engine core (docs/design/engine.md): the card view, facts, changes, wants, the scheduler's input
+// and output, and the policy. Plain data only. Field names follow the database columns of docs/design/data-model.md
+// so a loader can fill a view from rows without renaming.
+
+import type {
+  BatchCardState,
+  BatchState,
+  CardHold,
+  CardStage,
+  FindingSeverity,
+  OutboxKind,
+  RunKind,
+  RunState,
+  SlotRole,
+  WaitingOn,
+} from "../db/enums.ts";
+
+export type { BatchCardState, BatchState, CardHold, CardStage, FindingSeverity, OutboxKind, RunKind, RunState, SlotRole, WaitingOn };
+
+export type Ms = number;
+export type Id = number;
+
+/** The run kinds slice 1 starts: work, review and fix. */
+export type AgentKind = "work" | "review" | "fix";
+
+// Policy ----------------------------------------------------------------------------------------------------
+
+export interface Route {
+  runtime: string;
+  model: string;
+  effort: string;
+}
+
+/** Settings the engine reads (engine.md section 8). Durations are milliseconds. */
+export interface Policy {
+  /** The installation's own id (setting `installation_id`), part of every launch key. */
+  installation_id: string;
+  deadlines: {
+    reserved: Ms;
+    starting: Ms;
+    unknown: Ms;
+    cancel: Ms;
+    running: Record<AgentKind, Ms>;
+  };
+  /** Tries of one kind in the current step: since the card's last succeeded run that moved it (see engine-notes.md). */
+  max_attempts: Record<AgentKind, number>;
+  max_nudges: number;
+  max_fix_rounds: number;
+  /** Slice 1 supports only gate `off` and merge by `owner`. */
+  gate: "off";
+  merge: "owner";
+  routing: Record<AgentKind, Route>;
+  /** A review never runs on the server of the card's latest work or fix run (scheduler rule 5). */
+  reviewer_other_server: boolean;
+}
+
+// "Needs you" ------------------------------------------------------------------------------------------------
+
+export type NeedKind =
+  | "ready_to_merge"
+  | "run_overdue"
+  | "start_unclear"
+  | "cancel_unclear"
+  | "run_failed"
+  | "attempts_used"
+  | "fix_rounds_used"
+  | "pr_closed"
+  | "blocked"
+  | "cannot_place"
+  | "batch_stuck";
+
+// The card view ------------------------------------------------------------------------------------------------
+
+export interface CardInfo {
+  id: Id;
+  project_id: Id;
+  stage: CardStage;
+  hold: CardHold;
+  hold_reason: string | null;
+  pr_number: number | null;
+  head_sha: string | null;
+  order_key: number;
+  /** `waiting_on` of the card's open stage interval. */
+  waiting_on: WaitingOn | null;
+}
+
+export interface RunInfo {
+  id: Id;
+  card_id: Id;
+  kind: RunKind;
+  attempt: number;
+  parent_run_id: Id | null;
+  host_id: Id | null;
+  /** The slot of the run's open lease, or null. */
+  slot_id: Id | null;
+  launch_key: string;
+  external_ref: string | null;
+  state: RunState;
+  base_sha: string | null;
+  head_sha: string | null;
+  deadline_at: Ms | null;
+  cancel_requested_at: Ms | null;
+  nudges: number;
+  last_observation_id: string | null;
+  /**
+   * Ids of every `RunObserved` already consumed for this run, `last_observation_id` among them. The loop reads them
+   * from the audit log of the run's facts (the run row keeps only the last one). A replayed observation changes
+   * nothing even after a newer one (E9). Absent: only `last_observation_id` is known.
+   */
+  observation_ids?: readonly string[];
+  /** What the agent reported (parsed `run.result`). */
+  result: unknown;
+  error_class: string | null;
+}
+
+export interface FindingInfo {
+  id: Id;
+  run_id: Id;
+  severity: FindingSeverity;
+  title: string;
+  location: string | null;
+  fixed_by_run_id: Id | null;
+}
+
+export interface NeedInfo {
+  id: Id;
+  card_id: Id | null;
+  batch_id: Id | null;
+  kind: NeedKind;
+  /** Option ids, recommended first. */
+  options: readonly string[];
+  resolved_at: Ms | null;
+  resolution: string | null;
+  /**
+   * For `blocked`: the dependency cards the entry is about; "remove the dependency" waives exactly these. For
+   * `attempts_used`, `run_failed` and `run_overdue`: the run kind the entry is about, and the card's latest run id
+   * when it opened; an owner grant counts only for that kind and only in the step that run belongs to. The loop
+   * stores them in the data of the entry's cause event (`need_open` carries them) and loads them from there.
+   * Absent on older entries: a `blocked` entry waives nothing; a grant counts for every kind and step.
+   */
+  dependency_ids?: readonly Id[];
+  run_kind?: AgentKind | null;
+  last_run_id?: Id | null;
+}
+
+export interface DependencyInfo {
+  /** The card depended on. */
+  card_id: Id;
+  stage: CardStage;
+}
+
+export interface MemberInfo {
+  /** The `batch_card` row. */
+  id: Id;
+  batch_id: Id;
+  card_id: Id;
+  position: number;
+  state: BatchCardState;
+}
+
+/** An open run of a card that is queued or active in a batch. */
+export interface BatchRunInfo {
+  id: Id;
+  card_id: Id;
+  kind: RunKind;
+  state: RunState;
+  launch_key: string;
+  deadline_at: Ms | null;
+  cancel_requested_at: Ms | null;
+}
+
+export interface BatchInfo {
+  id: Id;
+  project_id: Id;
+  state: BatchState;
+  parallel_limit: number;
+  /** Memberships that are not removed. */
+  members: readonly MemberInfo[];
+  /** Open runs of the cards queued or active in the batch: the runs the parallel limit counts. */
+  open_runs: readonly BatchRunInfo[];
+  /** Entries of the batch itself (open and resolved). */
+  needs: readonly NeedInfo[];
+}
+
+/**
+ * Everything `apply` and `want` see. For a card fact: the card, all its runs, the findings of those runs, all its
+ * "needs you" entries (open and resolved), the cards it depends on, its open membership and that batch. For a
+ * batch fact (`BatchCommand`, `BatchStuck`): the batch, and for add or remove also the card.
+ */
+export interface View {
+  card: CardInfo | null;
+  runs: readonly RunInfo[];
+  findings: readonly FindingInfo[];
+  needs: readonly NeedInfo[];
+  dependencies: readonly DependencyInfo[];
+  /** The card's membership that is queued or active (data model rule 9: at most one). */
+  membership: MemberInfo | null;
+  /** The batch of that membership; for a batch fact, the batch the fact names. */
+  batch: BatchInfo | null;
+  /**
+   * For `PullRequestObserved` and `RunReported`: another card of the same project that already stores the pull
+   * request number the fact names (`number`, or the `pr_number` of a work report). The loop looks it up in the
+   * same transaction before calling `apply`. Null or absent: no other card has it.
+   */
+  pr_owner_card_id?: Id | null;
+}
+
+// Facts ------------------------------------------------------------------------------------------------------------
+
+export interface WorkResult {
+  pr_number: number;
+  head_sha: string;
+  summary: string;
+}
+
+export interface ReportedFinding {
+  severity: FindingSeverity;
+  title: string;
+  location?: string | null;
+}
+
+export interface ReviewResult {
+  verdict: "approve" | "changes";
+  reviewed_sha: string;
+  findings: ReportedFinding[];
+}
+
+export interface FixResult {
+  head_sha: string;
+  /** Ids of the findings the fix addressed. */
+  addressed: Id[];
+}
+
+export type RunResult = WorkResult | ReviewResult | FixResult;
+
+export type ObservedStatus = "active" | "idle" | "errored" | "gone";
+
+export interface StartSending { type: "StartSending"; run_id: Id }
+export interface StartConfirmed { type: "StartConfirmed"; run_id: Id; external_ref: string }
+export interface StartRefused { type: "StartRefused"; run_id: Id; error_class: "transient" | "permanent" }
+export interface StartUnclear { type: "StartUnclear"; run_id: Id }
+export interface LookupFound { type: "LookupFound"; run_id: Id; external_ref: string; status: ObservedStatus }
+export interface LookupNotFound { type: "LookupNotFound"; run_id: Id }
+export interface RunReported { type: "RunReported"; card_id: Id; launch_key: string; result: unknown }
+export interface RunObserved { type: "RunObserved"; run_id: Id; observation_id: string; status: ObservedStatus }
+export interface CancelConfirmed { type: "CancelConfirmed"; run_id: Id }
+export interface DeadlinePassed { type: "DeadlinePassed"; run_id: Id; deadline_at: Ms }
+export interface PullRequestObserved {
+  type: "PullRequestObserved";
+  card_id: Id;
+  number: number;
+  state: "open" | "merged" | "closed";
+  head_sha: string;
+}
+export interface TaskChanged {
+  type: "TaskChanged";
+  card_id: Id;
+  closed: boolean;
+  /**
+   * New dependencies, with the stage of the card depended on. `cycle` is set by the task source when the
+   * dependency would close a cycle in the dependency graph; such a dependency is not stored.
+   */
+  dependencies?: { card_id: Id; stage: CardStage; cycle?: boolean }[];
+}
+export interface OwnerDecision {
+  type: "OwnerDecision";
+  need_id: Id;
+  option: string;
+  note?: string | null;
+  user_id: Id | null;
+}
+export interface BatchCommand {
+  type: "BatchCommand";
+  batch_id: Id;
+  command: "start" | "pause" | "resume" | "stop" | "add" | "remove";
+  /** For add and remove. */
+  card_id?: Id;
+}
+export interface HostChanged { type: "HostChanged"; host_id: Id; enabled: boolean }
+export interface Granted {
+  type: "Granted";
+  card_id: Id;
+  batch_id: Id;
+  kind: AgentKind;
+  attempt: number;
+  launch_key: string;
+  parent_run_id: Id | null;
+  host_id: Id;
+  slot_id: Id;
+  /** The existing agent a fix is sent to, or null for a new agent. */
+  agent_ref: string | null;
+  runtime: string;
+  model: string;
+  effort: string;
+}
+export interface CannotPlace {
+  type: "CannotPlace";
+  card_id: Id;
+  kind: AgentKind;
+  reason: "no_slot_of_role" | "only_excluded_server";
+}
+export interface BatchStuck {
+  type: "BatchStuck";
+  batch_id: Id;
+  cards: { card_id: Id; reason: WaitReason }[];
+}
+
+export type Fact =
+  | StartSending
+  | StartConfirmed
+  | StartRefused
+  | StartUnclear
+  | LookupFound
+  | LookupNotFound
+  | RunReported
+  | RunObserved
+  | CancelConfirmed
+  | DeadlinePassed
+  | PullRequestObserved
+  | TaskChanged
+  | OwnerDecision
+  | BatchCommand
+  | HostChanged
+  | Granted
+  | CannotPlace
+  | BatchStuck;
+
+export type FactType = Fact["type"];
+
+// Changes ----------------------------------------------------------------------------------------------------------
+
+/** Run fields `apply` may set besides the state. A closed run's deadline is cleared by the writer. */
+export interface RunFields {
+  external_ref?: string | null;
+  head_sha?: string | null;
+  deadline_at?: Ms | null;
+  cancel_requested_at?: Ms | null;
+  last_observation_id?: string | null;
+  result?: unknown;
+  error_class?: string | null;
+}
+
+/**
+ * The closed list of changes `apply` returns, applied in order by the loop in one transaction. The loop writes the
+ * log rows of each change (run transitions, card events) and, for every `need_open`, the cause event and the alert
+ * outbox row (`alert:needs_owner:<id>`).
+ */
+export type Change =
+  | {
+      /** A new run in `reserved`, its slot lease and nothing else; the start request is a separate `outbox`. */
+      type: "run_reserve";
+      card_id: Id;
+      kind: AgentKind;
+      attempt: number;
+      launch_key: string;
+      parent_run_id: Id | null;
+      host_id: Id;
+      slot_id: Id;
+      runtime: string;
+      model: string;
+      effort: string;
+      base_sha: string | null;
+      deadline_at: Ms;
+      at: Ms;
+    }
+  | {
+      /** Closing (succeeded, failed, cancelled) sets the end time, clears the deadline and releases the lease. */
+      type: "run_state";
+      run_id: Id;
+      from: RunState;
+      to: RunState;
+      at: Ms;
+      cause: string;
+      patch: RunFields;
+    }
+  | { type: "run_set"; run_id: Id; patch: RunFields }
+  | { type: "run_nudge"; run_id: Id; observation_id: string }
+  | { type: "card_stage"; card_id: Id; from: CardStage; to: CardStage; waiting_on: WaitingOn; at: Ms; cause: string }
+  | { type: "card_waiting"; card_id: Id; waiting_on: WaitingOn; at: Ms }
+  | { type: "card_hold"; card_id: Id; hold: CardHold; reason: string | null; at: Ms }
+  | { type: "card_pr"; card_id: Id; pr_number: number | null; head_sha: string | null }
+  | { type: "dependency_add"; card_id: Id; depends_on_card_id: Id; at: Ms }
+  | { type: "finding_add"; run_id: Id; severity: FindingSeverity; title: string; location: string | null; at: Ms }
+  | { type: "finding_fixed"; finding_id: Id; fix_run_id: Id }
+  | {
+      type: "need_open";
+      /** A local, negative id for this entry within the list. */
+      ref: number;
+      card_id: Id | null;
+      batch_id: Id | null;
+      kind: NeedKind;
+      reason: string;
+      options: string[];
+      /** See `NeedInfo`: stored in the cause event's data. */
+      dependency_ids?: Id[];
+      run_kind?: AgentKind;
+      last_run_id?: Id;
+      at: Ms;
+    }
+  | { type: "need_resolve"; need_id: Id; resolution: string; resolved_by: Id | null; at: Ms }
+  | {
+      type: "outbox";
+      kind: OutboxKind;
+      dedupe_key: string;
+      payload: unknown;
+      /** The run, or null when the run is reserved in the same list; then `launch_key` names it. */
+      run_id: Id | null;
+      launch_key: string | null;
+      card_id: Id | null;
+      at: Ms;
+    }
+  | { type: "batch_state"; batch_id: Id; from: BatchState; to: BatchState; at: Ms }
+  | { type: "member_add"; batch_id: Id; card_id: Id; position: number; at: Ms }
+  | { type: "member_state"; member_id: Id; batch_id: Id; card_id: Id; from: BatchCardState; to: BatchCardState };
+
+export type ChangeType = Change["type"];
+
+/** Why a fact changed nothing. */
+export type NoChangeReason =
+  | "unchanged"
+  | "duplicate"
+  | "late"
+  | "superseded"
+  | "unknown_run"
+  | "unknown_launch_key"
+  | "wrong_card"
+  | "not_sent"
+  | "wrong_state"
+  | "invalid"
+  | "card_final"
+  | "no_card"
+  | "unknown_need"
+  | "resolved"
+  | "invalid_option"
+  | "link_option"
+  | "batch_mismatch"
+  | "batch_finished"
+  | "empty_batch"
+  | "already_member"
+  | "in_other_batch"
+  | "not_member"
+  | "open_run"
+  | "other_project"
+  | "not_wanted"
+  | "no_cancel_requested"
+  | "card_has_open_run"
+  | "pr_conflict";
+
+export interface ApplyResult {
+  changes: Change[];
+  /** `applied` when `changes` is not empty; otherwise why nothing changed. */
+  reason: "applied" | NoChangeReason;
+}
+
+// Wants -------------------------------------------------------------------------------------------------------------
+
+/** Why a card waits; the list of docs/design/now-screen-data.md section 2.1. */
+export type WaitReason =
+  | "none"
+  | "agent_working"
+  | "run_starting"
+  | "run_unclear"
+  | "cancel_pending"
+  | "not_in_batch"
+  | "batch_draft"
+  | "batch_paused"
+  | "batch_limit"
+  | "no_free_slot"
+  | "reviewer_server_excluded"
+  | "fix_server_busy"
+  | "dependency_open"
+  | "owner_decision"
+  | "held";
+
+/** The run a want asks for. */
+export interface RunPlan {
+  kind: AgentKind;
+  attempt: number;
+  launch_key: string;
+  parent_run_id: Id | null;
+  base_sha: string | null;
+  /** A fix goes to the worker's agent on this server, if the server is enabled and has worker slots. */
+  agent_host_id: Id | null;
+  agent_ref: string | null;
+  /** A review must not run on this server. */
+  exclude_host_id: Id | null;
+  /** A retry prefers another server than the one of the failed or cancelled try before it (section 4). */
+  avoid_host_id?: Id | null;
+  /** Open findings a fix gets. */
+  findings: Id[];
+}
+
+export interface Want {
+  card_id: Id | null;
+  batch_id: Id | null;
+  position: number | null;
+  order_key: number;
+  /** What the card needs next. */
+  need: AgentKind | "owner" | "nothing";
+  /** Why it waits, or null when only the scheduler stands between the card and a run. */
+  blocked: WaitReason | null;
+  /** `stage_interval.waiting_on` for this want. */
+  on: WaitingOn;
+  /** Set when `need` is a run kind. */
+  run: RunPlan | null;
+}
+
+// Scheduler -------------------------------------------------------------------------------------------------------
+
+/** A slot that is not retired. */
+export interface SlotInfo {
+  id: Id;
+  host_id: Id;
+  host_name: string;
+  host_enabled: boolean;
+  role: SlotRole;
+  /** The run holding its open lease, or null when free. */
+  run_id: Id | null;
+}
+
+export interface BatchLoad {
+  id: Id;
+  state: BatchState;
+  parallel_limit: number;
+  /** Open runs of the cards queued or active in the batch, any kind, any open state. */
+  open_runs: number;
+  /** Memberships that are queued or active. */
+  unfinished: number;
+  /** Open entries on the batch itself or on any of its queued or active cards. */
+  open_needs: number;
+}
+
+export interface AssignResult {
+  grants: Granted[];
+  impossible: CannotPlace[];
+  stuck: BatchStuck[];
+  /** Why each want that got no grant waits (for `waiting_on` and the screens). */
+  waits: { card_id: Id; reason: WaitReason; on: WaitingOn }[];
+}
+
+/** What `due` needs of an open run. */
+export interface DueRun {
+  id: Id;
+  state: RunState;
+  deadline_at: Ms | null;
+}

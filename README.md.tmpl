@@ -94,7 +94,7 @@ public hosts. It checks the locally configured Git author's full name and machin
 Set `PRIVACY_DENYLIST` to newline-separated private names or hosts for additional coverage. Keep that list
 outside the repository. Review screenshots and other binary assets for private details before adding them.
 
-Source lives in `src/` (the database module in `src/db/`), scripts in `scripts/dev/`, `scripts/ops/` and
+Source lives in `src/` (the database module in `src/db/`, the engine core in `src/engine/`), scripts in `scripts/dev/`, `scripts/ops/` and
 `scripts/release/`, and shared configuration in `config/`. See the [decision register](docs/decisions.md) for
 architecture decisions and [project logs](logs/README.md) for the append-only log format.
 
