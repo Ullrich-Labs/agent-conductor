@@ -140,7 +140,7 @@ test("bridge recovery, report isolation, and cancellation across connections", a
   assert.ok(lstatSync(reportPath).isSocket());
   assert.equal(lstatSync(reportPath).mode & 0o777, 0o600);
   const submitReport = () => new Promise<number | undefined>((resolve, reject) => {
-    const message = request({ socketPath: reportPath, method: "POST", path: "/",
+    const message = request({ socketPath: reportPath, method: "POST", path: "/", agent: false,
       headers: { "content-type": "application/json" } }, (response) => {
       response.resume();
       resolve(response.statusCode);
