@@ -13,8 +13,45 @@ workflows. Thread and turn operations use a separate interface.
 The agent-facing thread launch tool accepts a `clientRequestId` for replay after a lost reply.
 The thread list can filter by title, and the reader uses an already known thread ID. The
 published tool surface does not offer a definitive lookup by request ID or document retention
-for deduplication. The bundled client also contains orchestration RPCs. This investigation used
-CLI help, installed artifacts, and tool declarations without exercising live thread operations.
+for deduplication. The v2 orchestration interface bundled with 0.1.14 accepts caller-assigned
+thread and message IDs, reads a thread projection, and targets interruption by native run ID.
+
+## D-012 bridge trial
+
+Use a new temporary T3 Code base directory, a loopback server, and one empty Git project. Register
+only that project and issue an expiring T3 Code bearer with orchestration read and operate scopes.
+Use the normal subscription for the provider. Give `T3CodeBridge` a fresh SQLite file, a private
+local directory for report sockets, and the isolated server endpoint and bearer. Use a throwaway
+app database and a freshly generated signing key to issue a report credential for one test run.
+
+1. Prepare a valid test report and a script that appends to a temporary text file until
+   interrupted, with a short time limit. Start once through `T3CodeRuntime` with an explicit
+   launch key. In the caller, drop the successful launch RPC response before the bridge reads
+   it. Open a fresh bridge against the same SQLite file, look up the key, and compare the native
+   run ID with the discarded response. Check that T3 Code has one thread and one run.
+2. In that run, submit the JSON through the appended local relay command. Start the writer only
+   if submission returns 204. Capture `ps -eo args=` in the report handler while the reporter is
+   still running. Save only the marker match count. Check the original prompt, T3 Code transcript
+   and database, provider transcript, bridge database, and logs for the synthetic marker.
+3. Cancel through the adapter while the writer is running. Read the same native run and provider
+   turn. Verify the run is terminal, its writer PID is gone, and the file stops changing. Look up
+   the key again after cancellation and verify it still returns the same handle. Stop the test
+   server and remove the disposable workspace, T3 Code data, and provider transcript.
+
+| Check | Result from one real run on T3 Code 0.1.14 |
+| --- | --- |
+| Lost start reply | PASS. A fresh bridge recovered the accepted native run. The ended lookup and replay returned the original handle. T3 Code retained one thread and one run. |
+| Private report delivery | FAIL, incomplete live evidence. The writer ran after the relay returned 204. The saved prompt, command arguments, both transcripts, state files, and logs had zero matches for the run's bearer format. A model-options assertion exited before saving the live `ps` result. The regression test separately verified the exact synthetic bearer was absent from the reporter's live arguments during an authenticated submission. |
+| Confirmed cancellation | PASS. T3 Code recorded the exact run and its provider turn as interrupted and cleared the active run. The writer PID was gone and the file stopped changing. |
+
+The bridge reserves the launch key before dispatch and correlates the projected run by its exact
+message ID. It retains terminal evidence in SQLite. A reservation with no matching run stays
+unclear and requires manual reconciliation, including when the bridge stops before dispatch.
+The reporter subprocess gets `APP_REPORT_URL` and `APP_REPORT_TOKEN` in its environment. The
+agent sees a local report socket and receives an HTTP status. The socket assumes a trusted OS
+user and a running bridge process. The bridge supports new threads. Sends, thread reuse, and
+report relay recovery across a bridge restart remain integration work. A clean live capture of
+the reporter's process arguments remains manual and requires a separately authorized trial.
 
 ## Transport contract
 
@@ -70,6 +107,6 @@ with the receipt. The converter tells the engine those findings are already pres
 blocked report for an open run uses the engine's run-failure handling. Findings from stale
 reviews stay in history. Fix runs receive only findings from reviews that counted.
 
-The live engine loop and the run transport remain integration work. The startup Settings consumer
+The live engine loop and wiring the trial transport into service startup remain integration work. The startup Settings consumer
 uses the health operation of the T3 Code adapter with a configured bridge health URL. The report
 route is mounted when a dedicated report signing key is configured.

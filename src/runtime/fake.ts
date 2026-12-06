@@ -188,8 +188,11 @@ export class FakeT3CodeTransport extends T3CodeTransport {
     });
   }
 
-  stopRun(reference: string): Promise<void> {
-    return transportCall(() => this.#backend.cancel(this.#handle(reference)));
+  stopRun(reference: string): Promise<T3CodeRun> {
+    return transportCall(async () => {
+      await this.#backend.cancel(this.#handle(reference));
+      return this.readRun(reference);
+    });
   }
 
   checkHealth(): Promise<boolean> {

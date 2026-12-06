@@ -38,7 +38,7 @@ export abstract class T3CodeTransport {
   abstract wasSentToRun(reference: string, dedupeKey: string): Promise<boolean>;
   abstract readRun(reference: string): Promise<T3CodeRun>;
   abstract findRun(launchKey: string): Promise<T3CodeRun | undefined>;
-  abstract stopRun(reference: string): Promise<void>;
+  abstract stopRun(reference: string): Promise<T3CodeRun>;
   abstract checkHealth(): Promise<boolean>;
 }
 
@@ -131,7 +131,12 @@ export class T3CodeRuntime implements AgentRuntime {
   }
 
   cancel(handle: RuntimeHandle): Promise<void> {
-    return call(() => this.#transport.stopRun(handle.reference));
+    return call(async () => {
+      const run = await this.#transport.stopRun(handle.reference);
+      if (run?.reference !== handle.reference || observation(run).status === "running") {
+        throw new RuntimeError("unclear");
+      }
+    });
   }
 
   list(launchKey: string): Promise<readonly RuntimeRun[]> {

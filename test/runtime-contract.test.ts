@@ -182,6 +182,17 @@ test("T3 Code adapter rejects a status response for a different run", async () =
   await assert.rejects(runtime.status(handle), failure("unclear"));
 });
 
+test("T3 Code adapter requires the target run's terminal observation to confirm a stop", async () => {
+  class UnconfirmedStopTransport extends FakeT3CodeTransport {
+    override stopRun(reference: string) {
+      return this.readRun(reference);
+    }
+  }
+  const runtime = new T3CodeRuntime(new UnconfirmedStopTransport(), () => undefined);
+  const handle = await runtime.start(start);
+  await assert.rejects(runtime.cancel(handle), failure("unclear"));
+});
+
 test("fake T3 Code transport preserves permanent backend errors on read and stop", async () => {
   class FailingBackend extends FakeAgentRuntime {
     override async status(): Promise<never> {
