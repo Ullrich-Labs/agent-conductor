@@ -460,6 +460,9 @@ function fromEngineChange(change: E.Change, ctx: ChangeContext): C.Change[] {
     }
     case "run_nudge":
       return [{ kind: "update_run", runId: change.run_id, nudgeObservationId: change.observation_id }];
+    case "cancel_retry":
+      // The rule-test contract has no operation to re-arm an existing outbox row.
+      return [];
     case "card_stage":
       return [{ kind: "move_card_stage", cardId: change.card_id, toStage: change.to, waitingOn: change.waiting_on, at: change.at, cause: change.cause }];
     case "card_waiting":

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { assemble as assembleNow } from "./fixtures/now/world.ts";
-import { normalWorld as nowWorld } from "./fixtures/now/scenarios.ts";
+import { normalWorld as nowWorld, SCENARIOS } from "./fixtures/now/scenarios.ts";
 import { assemble as assembleSettings } from "./fixtures/settings/world.ts";
 import { normalWorld as settingsWorld } from "./fixtures/settings/scenarios.ts";
 import { formKey } from "../src/web/settings-view.ts";
@@ -69,4 +69,24 @@ test("Now clears the decision form and its draft when snapshot access changes", 
   assert.equal(page.root.textarea, null);
   page.click(action);
   assert.equal(page.root.textarea.value, "");
+});
+
+test("Now clears the Look again button after acceptance while the cancellation entry stays open", async (t) => {
+  const snapshot = assembleNow(SCENARIOS.edges());
+  const need = snapshot.needs.find((entry) => entry.kind === "cancel_unclear");
+  const path = `/api/needs/${need.id}/decide`;
+  const page = mountBrowser(t, { fetch: async (url, options) => {
+    if (url !== path) return Response.json(snapshot);
+    assert.deepEqual(JSON.parse(options.body), { optionId: "look_again" });
+    return new Response(null, { status: 202 });
+  } });
+  await import("../src/web/main.ts?cancel-look-again");
+  await page.settled();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  page.click({ act: "decide", need: String(need.id), option: "look_again" });
+  await page.settled();
+  assert.ok(page.requests.includes(path));
+  const button = page.root.html.match(new RegExp(`data-need="${need.id}" data-option="look_again"[^>]*`))?.[0];
+  assert.ok(button);
+  assert.doesNotMatch(button, /disabled|aria-busy/);
 });

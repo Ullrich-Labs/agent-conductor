@@ -131,7 +131,7 @@ functions of task 4, which are the only writers of that field.
 | 13 | A card has exactly one open stage interval. | Database: unique index allows at most one. The function creates and replaces it in the transaction that writes the card, and a test checks that one exists |
 | 14 | Log tables are never changed or deleted. | Database: triggers on `event` and `run_transition` |
 | 15 | An outside action is recorded once. | Database: unique index on `outbox(dedupe_key)` |
-| 16 | One "needs you" entry per cause, and one open entry per kind for a card or a batch. An entry names a card or a batch, not both. | Database: unique index on `needs_owner(cause_event_id)`; unique indexes on `needs_owner(card_id, kind)` and on `needs_owner(batch_id, kind)` where `resolved_at` is null; a `CHECK` |
+| 16 | One "needs you" entry per cause, and one open entry per kind for a card or a batch. Report application failures have one entry per run. An entry names a card or a batch, not both. | Database: unique indexes on cause, open card or batch and kind, and run for report application failures. A `CHECK` requires a card or batch. |
 | 17 | Amounts are never negative. | Database: `CHECK` on tokens, cost, attempts, limits and positions |
 | 18 | A stage or state value is always a known one. | Database: `CHECK` on every enumeration |
 | 19 | Every change of `card.stage` or `run.state` writes its log row. | Function: one writer per field, in one transaction; verified by a test that compares the tables after random sequences |

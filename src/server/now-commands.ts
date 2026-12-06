@@ -52,7 +52,9 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision, cardId: number
   }
   const actor = `user:${userId}`;
   const decision = fact.type === "OwnerDecision";
-  const kind = decision ? "need.resolved" : `batch.${fact.command}`;
+  const kind = decision
+    ? (result.changes.some((change) => change.type === "cancel_retry") ? "need.retry_requested" : "need.resolved")
+    : `batch.${fact.command}`;
   const detail = decision ? { option: fact.option } : { batch_id: fact.batch_id };
   recordOwnerAction(db, { user_id: userId, kind, card_id: cardId,
     needs_owner_id: decision ? fact.need_id : null, at, detail });

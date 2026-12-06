@@ -214,7 +214,7 @@ function optionLabel(kind: NeedKind, id: string): string {
     case "look_again": return "Look again";
     case "confirm_missing": return "It did not start: start again";
     case "hold": return "Hold the card";
-    case "treat_as_gone": return "Treat the run as gone";
+    case "treat_as_gone": return "Release after you confirm the worker stopped";
     case "retry": return "Retry";
     case "drop": return "Drop the card";
     case "one_more": return kind === "fix_rounds_used" ? "Allow one more fix round" : "Allow one more attempt";

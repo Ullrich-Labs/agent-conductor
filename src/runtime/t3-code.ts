@@ -46,6 +46,8 @@ export abstract class T3CodeTransport {
   abstract stopRun(reference: string, signal?: AbortSignal): Promise<T3CodeStop>;
   abstract checkHealth(signal?: AbortSignal): Promise<boolean>;
 
+  get cancelConfirmation(): "configured" | "unchecked" { return "unchecked"; }
+
   /** Release or unreference sockets, timers, and other resources owned by this transport. */
   close(): void | Promise<void> {}
 }
@@ -157,7 +159,8 @@ export class T3CodeRuntime implements AgentRuntime {
     });
   }
 
-  health(signal?: AbortSignal): Promise<{ readonly available: boolean }> {
-    return checkT3CodeHealth(this.#transport, signal);
+  async health(signal?: AbortSignal) {
+    const { available } = await checkT3CodeHealth(this.#transport, signal);
+    return { available, cancelConfirmation: this.#transport.cancelConfirmation };
   }
 }

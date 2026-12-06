@@ -323,6 +323,10 @@ export class EngineLoop {
   }
 
   #deadlineWake(run: db.RunRow): number {
+    // An open cancellation entry is the owner's reminder. Preserve the run deadline without emitting it again.
+    if (run.cancel_requested_at !== null && run.state === "running" &&
+      db.listOpenNeedsOwnerFor(this.#db, { card_id: run.card_id }).some((need) =>
+        need.kind === "cancel_unclear" && (need.run_id === null || need.run_id === run.id))) return Infinity;
     const failed = this.#failedDeadlines.get(run.id);
     if (failed !== undefined && failed.deadline === run.deadline_at) return failed.retryAt;
     return run.deadline_at ?? Infinity;
@@ -360,6 +364,11 @@ export class EngineLoop {
   #consumeReport(run: db.RunRow, at: number, externalRef?: string): boolean {
     const { report_id } = run;
     if (report_id === null || run.report_applied_at !== null || run.report_failed_at !== null) return true;
+    // Intake preserves the receipt, but its task outcome cannot release a cancelling worker's slot.
+    if (run.cancel_requested_at !== null && db.isOpenRunState(run.state)) {
+      this.#reportRetries.delete(run.id);
+      return true;
+    }
     const prior = this.#reportRetries.get(run.id);
     if (prior !== undefined && prior.retryAt > at) return false;
     const attempts = prior?.attempts ?? 0;
@@ -398,21 +407,14 @@ export class EngineLoop {
 
   #reviewReportFailure(run: db.RunRow, reportId: string, at: number): boolean {
     try {
-      const escalated = db.transaction(this.#db, () => {
-        // This kind allows one open entry per card. If another run has one, wait for it to be addressed.
-        if (db.listOpenNeedsOwnerFor(this.#db, { card_id: run.card_id }).some((need) => need.kind === "report_application_failed")) {
-          return false;
-        }
+      db.transaction(this.#db, () => {
         const result = this.#apply({ type: "ReportApplicationFailed", run_id: run.id }, at, "engine");
         if (result.reason !== "applied" || !db.markRunReportFailed(this.#db, reportId, at)) {
           throw new Error("Could not record the report application failure.");
         }
-        return true;
       });
-      if (escalated) {
-        this.#reportRetries.delete(run.id);
-        return true;
-      }
+      this.#reportRetries.delete(run.id);
+      return true;
     } catch (error) {
       this.#reportError(error);
       if (!this.#active) throw error;
@@ -456,12 +458,12 @@ export class EngineLoop {
       if (!this.#active) return;
       if (!host.enabled) continue;
       await this.#tryRead(async () => {
-        const { available } = await this.#runtime.health(host.id);
+        const { available, cancelConfirmation } = await this.#runtime.health(host.id);
         const state = available ? "online" : "offline";
         if (!this.#active) return;
         db.transaction(this.#db, () => {
           this.#assertOwner();
-          if (db.getHost(this.#db, host.id)?.state !== state) db.setHostState(this.#db, host.id, state);
+          db.setHostRuntimeHealth(this.#db, host.id, state, cancelConfirmation ?? null);
         });
         this.wake();
       });

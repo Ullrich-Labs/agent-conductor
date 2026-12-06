@@ -69,7 +69,7 @@ client.onUpdate = (ops) => {
   render();
 };
 
-async function post(key: string, url: string, body: unknown): Promise<void> {
+async function post(key: string, url: string, body: unknown, settlesOnAcceptance = false): Promise<void> {
   const access = client.state?.viewer.access;
   pending.set(key, { state: "pending", text: null });
   render();
@@ -85,6 +85,8 @@ async function post(key: string, url: string, body: unknown): Promise<void> {
       const text = await response.text().catch(() => "");
       if (client.state?.viewer.access !== access) return;
       pending.set(key, { state: "failed", text: `Not accepted (${response.status})${text ? `: ${text.slice(0, 120)}` : ""}` });
+    } else if (settlesOnAcceptance) {
+      clearPending((pendingKey) => pendingKey === key);
     } else {
       pendingTimers.set(key, setTimeout(() => {
         if (pending.get(key)?.state === "pending") {
@@ -200,7 +202,10 @@ root.addEventListener("click", (event) => {
         focusNote(place);
         return;
       }
-      void post(actionId, `/api/needs/${needId}/decide`, { optionId: d.option });
+      // A retry keeps the same cancellation entry open, so it may have no change to send on the stream.
+      const retriesCancel = d.option === "look_again" &&
+        client.state?.needs.some((need) => need.id === needId && need.kind === "cancel_unclear");
+      void post(actionId, `/api/needs/${needId}/decide`, { optionId: d.option }, retriesCancel);
       return;
     }
     case "note-cancel": noteFor = null; render(); return;

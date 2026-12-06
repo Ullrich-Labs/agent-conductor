@@ -1,6 +1,6 @@
 import {
   acquireLease, addCardToBatch, addDependency, addFinding, alertDedupeKey, enqueueOutbox, getNeedsOwner, getRun, getRunByLaunchKey, isOpenRunState,
-  markFindingFixed, openNeedsOwner, recordEvent, recordNudge, reserveRun, resolveLabelDelivery, resolveNeedsOwner, setBatchCardState,
+  markFindingFixed, openNeedsOwner, rearmCancel, recordEvent, recordNudge, reserveRun, resolveLabelDelivery, resolveNeedsOwner, setBatchCardState,
   setBatchState, settleClosedStart, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, transitionRun, updateRun,
   waiveDependency, type Db,
 } from "../db/index.ts";
@@ -24,6 +24,7 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
         break;
       case "run_set": updateRun(db, change.run_id, change.patch, at); break;
       case "run_nudge": recordNudge(db, change.run_id, change.observation_id, at); break;
+      case "cancel_retry": rearmCancel(db, change.run_id, at); break;
       case "card_stage":
         setCardStage(db, change.card_id, { ...change, stage: change.to, actor });
         break;

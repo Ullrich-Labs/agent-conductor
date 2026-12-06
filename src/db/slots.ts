@@ -11,6 +11,7 @@ export interface HostRow {
   name: string;
   enabled: 0 | 1;
   state: HostState;
+  cancel_confirmation: "configured" | "unchecked" | null;
   created_at: number;
 }
 
@@ -56,6 +57,11 @@ export function setHostEnabled(db: Db, hostId: number, enabled: boolean, at: num
 /** Records the health state of a host, as seen by the health check. Not a settings change, so not audited. */
 export function setHostState(db: Db, hostId: number, state: HostState): void {
   run(db, "UPDATE host SET state = :state WHERE id = :id", { id: hostId, state });
+}
+
+export function setHostRuntimeHealth(db: Db, hostId: number, state: HostState, confirmation: HostRow["cancel_confirmation"]): void {
+  run(db, `UPDATE host SET state = :state, cancel_confirmation = :confirmation WHERE id = :id
+    AND (state IS NOT :state OR cancel_confirmation IS NOT :confirmation)`, { id: hostId, state, confirmation });
 }
 
 export function getHost(db: Db, id: number): HostRow | undefined {

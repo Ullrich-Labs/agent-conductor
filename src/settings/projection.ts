@@ -38,6 +38,7 @@ export interface ServerFact {
   name: string;
   enabled: boolean;
   reachable: boolean;
+  cancelConfirmation?: "configured" | "unchecked" | null;
   checkedAt: Ms | null;
   slots: SlotCounts;
   test: TestView | null;
@@ -109,7 +110,8 @@ function serverView(s: ServerFact): SettingsServer {
   return {
     id: s.id, name: s.name, enabled: s.enabled, state, checkedAt: s.checkedAt,
     slots: Object.fromEntries(SLOT_ROLES.map((role) => [role, { ...s.slots[role] }])) as SlotCounts,
-    line, test: s.test && { ...s.test },
+    line: s.cancelConfirmation === "unchecked" ? `${line} · Cancel cannot be confirmed automatically` : line,
+    test: s.test && { ...s.test },
     commands: [testCommand(s.test), command("server.edit"), command("server.set_enabled")],
   };
 }

@@ -54,14 +54,14 @@ function failure(kind: RuntimeFailure) {
 for (const [name, fixture] of Object.entries(implementations)) {
   test(`${name}: concurrent retries, reconnect and cancel reuse the original launch`, async () => {
     const { runtime, reconnect, starts } = fixture(() => undefined);
-    assert.deepEqual(await runtime.health(), { available: true });
+    assert.deepEqual(await runtime.health(), { available: true, cancelConfirmation: "configured" });
     assert.deepEqual(await runtime.list(start.launchKey), []);
 
     const [first, replay] = await Promise.all([runtime.start(start), reconnect().start(start)]);
     assert.deepEqual(first, replay);
     assert.equal(starts(), 1);
 
-    await runtime.cancel(first);
+    assert.equal((await runtime.cancel(first)).workerProcess, "stopped");
     await reconnect().cancel(first);
     assert.equal((await reconnect().status(first)).status, "gone");
     assert.deepEqual(await reconnect().start(start), first);
@@ -237,5 +237,5 @@ test("T3 Code adapter discards transport diagnostics, and an unavailable lookup 
   await assert.rejects(runtime.start(start), sanitized);
   await assert.rejects(runtime.list(start.launchKey), sanitized);
   await assert.rejects(runtime.result({ reference: "example", launchKey: start.launchKey }), sanitized);
-  assert.deepEqual(await runtime.health(), { available: false });
+  assert.deepEqual(await runtime.health(), { available: false, cancelConfirmation: "configured" });
 });

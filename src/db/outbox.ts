@@ -122,6 +122,13 @@ export function getOutbox(db: Db, id: number): OutboxRow | undefined {
   return one<OutboxRow>(db, "SELECT * FROM outbox WHERE id = :id", { id });
 }
 
+/** Re-arm the existing action after the owner asks for another round. An active round keeps its remaining budget. */
+export function rearmCancel(db: Db, runId: number, at: number): void {
+  run(db, `UPDATE outbox SET state = 'pending', attempts = 0, lookup_attempts = 0, next_attempt_at = :at, last_error = NULL
+    WHERE run_id = :id AND state = 'failed'
+      AND dedupe_key = (SELECT 'cancel:' || launch_key FROM run WHERE id = :id)`, { id: runId, at });
+}
+
 export function getOutboxByKey(db: Db, dedupeKey: string): OutboxRow | undefined {
   return one<OutboxRow>(db, "SELECT * FROM outbox WHERE dedupe_key = :key", { key: dedupeKey });
 }

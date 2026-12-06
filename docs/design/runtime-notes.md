@@ -59,11 +59,12 @@ the run. Each relay submission also checks SQLite for a terminal runtime run, in
 different bridge instance recorded it. Running the reporter as a separate OS user is a later
 hardening option. Startup removes app-owned relay directories whose recorded PID no longer exists.
 
-Cancellation confirms the exact T3 run has a terminal state and completion timestamp. When a
-trusted worker PID or heartbeat check is configured and available for that run, cancellation
-also requires evidence that its worker stopped. The result records whether this check ran.
-The T3 projection alone gives no worker PID or heartbeat. Processes started in the background
-by the agent are unchecked. The original live trial verified its writer separately.
+The bridge checks that the exact T3 run has a terminal state and completion timestamp. The T3 projection
+has no worker PID or heartbeat. The bridge reports `workerProcess: "stopped"` only when a trusted
+run-specific probe confirms the worker stopped. A probe that still sees the worker leaves the stop unclear.
+A missing probe or unavailable run-specific evidence produces `workerProcess: "unchecked"`, which keeps the
+slot held. Processes started in the background by the agent are unchecked. The original live trial verified
+its writer separately.
 
 The bridge supports new threads. Sends, thread reuse, and report relay recovery across a bridge
 restart remain integration work.
@@ -109,8 +110,8 @@ in-memory transport exercises the adapter. A live transport needs to provide the
   by run and key across retries and after the run ends. Return false only when the bridge
   can rule out an accepted or still-pending send. Scope sends to the intended turn when
   threads are reused.
-- Confirm runtime termination for the targeted turn. Confirm the worker stopped whenever there
-  is run-specific process evidence and report the scope of the confirmation.
+- Confirm runtime termination for the targeted turn. Report whether run-specific evidence confirms that the
+  worker stopped. The loop releases the slot on worker-stop confirmation or an audited owner release.
 - Check availability and classify failures. A definite refusal guarantees that the operation
   took no effect and may be transient. A permanent failure also guarantees no effect and needs a
   changed target or configuration. Timeouts, lost connections, and unclassified failures stay
@@ -150,6 +151,12 @@ or unreferences them in its shutdown `close()` hook. The transport factory is re
 the runtime start request's repository to its T3 Code project. The trial bridge requires a
 provider-qualified model name such as `provider/model`. The factory can supply one when the
 engine's routing has no explicit model.
+
+To enable automatic cancellation confirmation, the factory supplies `workerHasStopped({ threadId, runId })`
+to `T3CodeBridge`. Bind the probe to the worker for that exact run. It returns `true` when the worker stopped,
+`false` when it is still present, or `undefined` when evidence for that run is unavailable. If the factory omits
+the probe, runtime health reports `cancelConfirmation: "unchecked"` and Settings shows **Cancel cannot be
+confirmed automatically** on that server.
 
 When the transport is configured, set `APP_REPORT_SIGNING_KEY` and put the origin reachable
 by agents first in `APP_ORIGINS`. The server gives the bridge the report URL and bridge-scoped run credential

@@ -224,6 +224,10 @@ export class T3CodeBridge extends T3CodeTransport {
     return { run, workerProcess: stopped === true ? "stopped" : "unchecked" };
   }
 
+  override get cancelConfirmation(): "configured" | "unchecked" {
+    return this.#options.workerHasStopped === undefined ? "unchecked" : "configured";
+  }
+
   async stopRun(reference: string): Promise<T3CodeStop> {
     const intent = this.#byReference(reference);
     if (intent.terminal_run) return this.#confirmStop(await this.#read(intent));
@@ -254,9 +258,13 @@ export class T3CodeBridge extends T3CodeTransport {
   }
 
   async checkHealth(): Promise<boolean> {
-    const response = await this.#http("/api/orchestration/shell");
-    void response.body?.cancel().catch(() => undefined);
-    return response.ok;
+    try {
+      const response = await this.#http("/api/orchestration/shell");
+      void response.body?.cancel().catch(() => undefined);
+      return response.ok;
+    } catch {
+      return false;
+    }
   }
 
   close(): void {

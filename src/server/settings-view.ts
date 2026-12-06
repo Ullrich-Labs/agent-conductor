@@ -82,7 +82,7 @@ export function readSettings(
     servers: rows.hosts.map((h) => {
       const history = tests("server", h.id);
       return {
-        id: h.id, name: h.name, enabled: Boolean(h.enabled), reachable: h.state === "online",
+        id: h.id, name: h.name, enabled: Boolean(h.enabled), reachable: h.state === "online", cancelConfirmation: h.cancel_confirmation,
         checkedAt: lastReachability(db, "server", h.id)?.checkedAt ?? null, test: testView(history?.latest), slots: counts.get(h.id) ?? emptyCounts(),
       };
     }),

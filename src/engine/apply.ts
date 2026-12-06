@@ -272,7 +272,10 @@ class Draft {
 
   openNeed(kind: NeedKind, reason: string, scope: NeedScope = {}): boolean {
     if (this.card === null) return false;
-    if (openNeedsOf(this.needs).some((n) => n.kind === kind)) return false;
+    const exists = kind === "report_application_failed"
+      ? this.needs.some((n) => n.kind === kind && n.run_id === scope.run_id)
+      : openNeedsOf(this.needs).some((n) => n.kind === kind);
+    if (exists) return false;
     // Nothing to merge without a pull request number: `finish` asks for one (awaiting_pr) instead.
     if (kind === "ready_to_merge" && this.card.pr_number === null) return false;
     const ref = this.newRef();
@@ -760,6 +763,7 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
   if (run === undefined) return "unknown_launch_key";
   if (isClosed(run.state)) return "late";
   if (run.state === "reserved") return "not_sent";
+  if (run.cancel_requested_at !== null) return "wrong_state";
   const result = fact.result;
   const handle = run.external_ref == null && isText(fact.external_ref) ? { external_ref: fact.external_ref } : {};
   if (typeof result === "object" && result !== null && "status" in result && result.status === "blocked" &&
@@ -898,9 +902,23 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
   if (LINK_OPTIONS.includes(fact.option)) return "link_option";
   if (need.card_id !== null && d.card === null) return "no_card";
   const by = fact.user_id ?? null;
-  d.resolveNeed(need, fact.option, by);
   const open = openRunOf(d.runs);
   const option = fact.option;
+  if (need.kind === "cancel_unclear") {
+    if (open === undefined || open.cancel_requested_at === null || (need.run_id != null && need.run_id !== open.id)) {
+      return "no_cancel_requested";
+    }
+    if (option === "look_again") {
+      d.extendDeadline(open, d.policy.deadlines.cancel);
+      d.changes.push({ type: "cancel_retry", run_id: open.id });
+    } else {
+      if (!isId(by)) return "invalid";
+      d.resolveNeed(need, option, by);
+      d.runState(open, "cancelled");
+    }
+    return null;
+  }
+  d.resolveNeed(need, option, by);
   switch (need.kind) {
     case "ready_to_merge": {
       // send_back: the note becomes a finding of the latest review, and the card goes to fix.
@@ -923,12 +941,6 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
       if (option === "look_again" && open?.state === "unknown") d.extendDeadline(open, d.policy.deadlines.unknown);
       if (option === "confirm_missing" && (open?.state === "unknown" || open?.state === "starting")) d.failRun(open, "not_found", false);
       if (option === "hold") d.holdChosen = true;
-      break;
-    case "cancel_unclear":
-      if (open !== undefined && open.cancel_requested_at !== null) {
-        if (option === "look_again") d.extendDeadline(open, d.policy.deadlines.cancel);
-        else d.runState(open, "cancelled");
-      }
       break;
     case "pr_closed":
       // A new pull request from the same branch replaces the closed one: the number is freed, head and stage stay

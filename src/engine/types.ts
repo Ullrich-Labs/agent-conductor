@@ -420,6 +420,7 @@ export type Change =
     }
   | { type: "run_set"; run_id: Id; patch: RunFields }
   | { type: "run_nudge"; run_id: Id; observation_id: string }
+  | { type: "cancel_retry"; run_id: Id }
   | { type: "card_stage"; card_id: Id; from: CardStage; to: CardStage; waiting_on: WaitingOn; at: Ms; cause: string }
   | { type: "card_waiting"; card_id: Id; waiting_on: WaitingOn; at: Ms }
   | { type: "card_hold"; card_id: Id; hold: CardHold; reason: string | null; at: Ms }

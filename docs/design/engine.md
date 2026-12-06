@@ -107,8 +107,8 @@ Rules for facts:
 |---|---|---|---|
 | `reserved` | The run row, its slot and the start request are stored. Nothing was sent. | `StartSending` → `starting` | → `cancelled`. Safe, because nothing was sent. The card wants again. |
 | `starting` | The request is being sent. | `StartConfirmed` → `running`. `StartRefused` → `failed`. `StartUnclear` → `unknown`. | → `unknown`, opens the `start_unclear` entry and sets the lookup deadline, all in the same list of changes. Every new deadline after a passed one lies after it (`unknown` timeout from the later of now and the passed deadline), so the same fact again is superseded (E9). |
-| `unknown` | Sent, answer unclear. Keeps its slot. | `LookupFound` → `running`, or closed if it has ended. `LookupNotFound` → `failed`. | "Needs you" entry and a new deadline. **Never a second start.** |
-| `running` | The agent works. | `RunReported` → `succeeded`. `RunObserved` `errored` or `gone` → `failed` if no cancel is pending. `CancelConfirmed` → `cancelled`. | "Needs you" entry and a new deadline. |
+| `unknown` | Sent, answer unclear. Keeps its slot. | `LookupFound` → `running`, or closed if it has ended and no cancel is pending. `LookupNotFound` → `failed`. | "Needs you" entry and a new deadline. **Never a second start.** |
+| `running` | The agent works. | With no cancel pending, `RunReported` → `succeeded`, or `RunObserved` `errored` or `gone` → `failed`. `CancelConfirmed` → `cancelled`. | "Needs you" entry and a new deadline. A cancellation entry stays open without repeat deadline reminders. |
 | `succeeded`, `failed`, `cancelled` | Closed. | Nothing. | No deadline. |
 
 - The sender may send only after its change of the outbox row from `pending` to `sending` succeeded. A run in
@@ -129,13 +129,14 @@ Rules for facts:
   the run; a run still `starting` or `unknown` is `running` from that observation on. At `max_nudges`, the next `idle` closes the run as `failed` with the class `no_report` and opens a
   `run_failed` entry. The work may exist, so there is no automatic retry.
 - **Cancel.** A cancel request is stored on the run with a short deadline, and an outbox row asks the runtime.
-  The runtime's `cancel` operation confirms the stop when its worker check passes, or when the runtime explicitly
-  confirms the stop with no worker check available. A `gone` or `errored` observation can describe a terminal
-  thread whose worker is still running. The run keeps its slot and the sender retries until it gets
-  `CancelConfirmed` or exhausts the attempt limit. Exhaustion or a passed cancel deadline opens a
-  `cancel_unclear` entry naming the run and warning that the worker may still be running. The owner can release
-  the slot after verifying the worker has stopped. A `reserved` run closes at once. For a run in `starting`
-  or `unknown` the cancel is sent when the run turns out to exist. A report that arrives before the cancel lands is still accepted.
+  Only a `cancel` result of `workerProcess: "stopped"` yields `CancelConfirmed`. An `unchecked` result or a
+  terminal observation leaves the worker's stop unconfirmed. The run keeps its slot while the sender retries up
+  to the attempt limit. Exhaustion or a passed deadline opens one `cancel_unclear` entry identifying the worker
+  by run and host. The initial alert is sent once for this entry. **Look again** gives an exhausted action one
+  more capped round with the same entry. After checking the worker, the owner can release the slot with an audited
+  decision. A `reserved` run closes at once. For a run in `starting` or `unknown`, the cancel is sent when the
+  run turns out to exist. A report received during cancellation stays in the inbox until the run closes and is
+  then handled as a late report.
 
 Slice 1 answers every passed deadline of a sent run with a "needs you" entry. Slice 2 adds automatic answers
 (extend while the agent is active, cancel and retry) and deadlines on waits that have no run.
@@ -203,7 +204,7 @@ Holds and "needs you":
 
 - A held card gets no new run. Runs that are open continue.
 - The hold `owner` is set exactly while the card has an open "needs you" entry. `apply` writes both together.
-- At most one open entry per card and kind. A second cause of the same kind adds nothing.
+- At most one open entry per card and kind, except for report application failures, which open one entry per run.
 - Every entry names a recommended option first. An `OwnerDecision` must pick one of the stored options.
 
 | Entry kind | Opened when | Options, recommended first |
@@ -211,7 +212,8 @@ Holds and "needs you":
 | `ready_to_merge` | Review approved (slice 1) | Merge on GitHub (the entry closes when the merge is observed); send back with a note |
 | `run_overdue` | A `running` deadline passed | Wait longer; cancel and retry; cancel and hold |
 | `start_unclear` | An `unknown` deadline passed | Look again; confirm that it does not exist; hold |
-| `cancel_unclear` | A cancel was not confirmed in time | Look again; treat as gone |
+| `cancel_unclear` | A cancel was not confirmed in time or exhausted its attempts | Look again; release after you confirm the worker stopped |
+| `report_application_failed` | A stored report exhausted its application attempts | Acknowledge |
 | `run_failed` | A run failed and is not retried by itself: the agent ended with an error, stopped without a report, or the start was refused for a lasting reason | Retry; hold; drop |
 | `attempts_used` | `max_attempts` reached | One more attempt; hold; drop |
 | `fix_rounds_used` | `max_fix_rounds` reached | One more round; hold; drop |

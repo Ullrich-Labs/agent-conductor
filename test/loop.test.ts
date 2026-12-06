@@ -13,6 +13,10 @@ import {
 import { FakeT3CodeTransport, RuntimeError, T3CodeBridge, T3CodeRuntime, T3CodeTransportError } from "../src/runtime/index.ts";
 import type { Checkpoint } from "../src/loop/outbox.ts";
 import { GitHubRequestError, type TaskSourceBatch } from "../src/task-source/index.ts";
+import { readBoardRows } from "../src/server/board-rows.ts";
+import { readNow } from "../src/server/now-view.ts";
+import { DEFAULT_CHOICES } from "../src/server/settings-data.ts";
+import { readSettings } from "../src/server/settings-view.ts";
 
 const SHA1 = "1".repeat(40);
 const SHA2 = "2".repeat(40);
@@ -1510,6 +1514,39 @@ test("persistent report application failure is escalated once for its run, even 
   assert.equal(reviews().length, 1);
 });
 
+test("two failed reports on one card each exhaust their own budget and open their own entry", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { first } = fixture(conn, clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const runs = [1, 2].map((pr_number) => {
+    const at = clock.now();
+    const run = db.reserveRun(conn, { card_id: first, kind: "work", deadline_at: at + 50 }, at);
+    const closed = db.transitionRun(conn, run.id, "cancelled", at, "fixture");
+    persistReport(conn, closed, { pr_number, head_sha: SHA1, summary: "Valid report" });
+    return run.id;
+  });
+  conn.exec(`CREATE TEMP TRIGGER fail_two_reports BEFORE INSERT ON event
+    WHEN NEW.kind = 'RunReported' AND NEW.actor = 'inbox'
+    BEGIN SELECT RAISE(ABORT, 'persistent report fixture'); END;`);
+  loop.start();
+  await drain();
+  for (let attempt = 2; attempt <= 4; attempt++) {
+    clock.advance(10);
+    await drain();
+    assert.equal(errors.length, attempt * runs.length);
+  }
+  const reviews = () => db.listOpenNeedsOwnerFor(conn, { card_id: first })
+    .filter((need) => need.kind === "report_application_failed").map((need) => need.run_id).sort();
+  assert.deepEqual(reviews(), runs);
+  assert.ok(runs.every((id) => db.getRun(conn, id)?.report_failed_at === clock.now()));
+  clock.advance(1_000);
+  await drain();
+  assert.deepEqual(reviews(), runs);
+  assert.equal(errors.length, 8);
+});
+
 test("an unclear cancel of an idle run retries and asks the owner at the attempt cap", async (t) => {
   for (const confirms of [true, false]) {
     await t.test(confirms ? "cancel confirms on retry" : "cancel exhausts its cap", async () => {
@@ -1547,7 +1584,7 @@ test("an unclear cancel of an idle run retries and asks the owner at the attempt
   }
 });
 
-function bridgeWithWorkerProbe(t: TestContext, conn: db.Db) {
+function bridgeFixture(t: TestContext, conn: db.Db, withWorkerProbe = true) {
   const directory = mkdtempSync(join(tmpdir(), "cancel-bridge-"));
   const store = db.openDatabase(":memory:");
   let threadId: string;
@@ -1593,11 +1630,11 @@ function bridgeWithWorkerProbe(t: TestContext, conn: db.Db) {
   const endpoint = new URL(["http:", "", "127.0.0.1:1"].join("/"));
   const bridge = new T3CodeBridge({ endpoint, bearer: "test-session", store,
     installationId: db.getInstallationId(conn), reportDirectory: directory,
-    async workerHasStopped(target) {
+    workerHasStopped: withWorkerProbe ? async (target) => {
       assert.deepEqual(target, { threadId, runId: "native-run" });
       probes++;
       return workerStopped;
-    },
+    } : undefined,
   });
   t.after(() => {
     bridge.close();
@@ -1616,7 +1653,7 @@ test("the real bridge's cached gone status cannot confirm a cancel while its wor
       const clock = new FakeClock();
       const conn = db.openDatabase(":memory:");
       const { batchId, first } = fixture(conn, clock);
-      const bridge = bridgeWithWorkerProbe(t, conn);
+      const bridge = bridgeFixture(t, conn);
       const { loop, errors } = setup(conn, clock, bridge.runtime, {
         safetyIntervalMs: 10, maxOutboxAttempts: 3,
         policy: (id) => {
@@ -1633,6 +1670,7 @@ test("the real bridge's cached gone status cannot confirm a cancel while its wor
       loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA1 });
       await drain();
       assert.equal(bridge.probes, 1);
+      assert.equal((await bridge.runtime.health()).cancelConfirmation, "configured");
       assert.equal((await bridge.runtime.status({ launchKey: run.launch_key, reference: run.external_ref! })).status, "gone");
       assert.equal(db.getOutboxByKey(conn, marker)?.state, "pending");
       assert.ok(db.getOpenLease(conn, run.id));
@@ -1663,6 +1701,112 @@ test("the real bridge's cached gone status cannot confirm a cancel while its wor
       assert.deepEqual(errors, []);
     });
   }
+});
+
+test("a bridge without a worker probe warns in Settings, retries unchecked stops, and keeps the slot", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first, worker } = fixture(conn, clock);
+  const { runtime } = bridgeFixture(t, conn, false);
+  const { loop } = setup(conn, clock, runtime, { maxOutboxAttempts: 2, policy: (id) => {
+    const policy = defaultPolicy(id);
+    policy.routing.work.model = "codex/example-model";
+    return policy;
+  } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  const key = `cancel:${run.launch_key}`;
+  loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA1 });
+  await drain();
+  assert.equal(db.getOutboxByKey(conn, key)?.state, "pending");
+  assert.ok(db.getOpenLease(conn, run.id));
+  clock.advance(10);
+  await drain();
+  assert.equal(db.getOutboxByKey(conn, key)?.state, "failed");
+  assert.equal(db.getOutboxByKey(conn, key)?.attempts, 2);
+  assert.equal(db.getRun(conn, run.id)?.state, "running");
+  assert.ok(db.getOpenLease(conn, run.id));
+  const [need] = db.listOpenNeedsOwnerFor(conn, { card_id: first }).filter((entry) => entry.kind === "cancel_unclear");
+  assert.equal(need?.run_id, run.id);
+  assert.match(need!.reason, /worker may still be running/i);
+  assert.deepEqual(await runtime.health(), { available: true, cancelConfirmation: "unchecked" });
+  const settings = readSettings(conn, readBoardRows(conn), "UTC", DEFAULT_CHOICES);
+  assert.match(settings.servers.find((host) => host.id === worker)!.line, /cancel cannot be confirmed automatically/i);
+});
+
+test("look again re-arms one capped cancel round, keeps one entry, and lets the owner release the slot", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const owner = db.insertUser(conn, "owner", clock.now());
+  const runtime = new FakeRuntime();
+  runtime.onCancel = async () => ({ state: "unclear" });
+  const { loop, errors } = setup(conn, clock, runtime, { maxOutboxAttempts: 2 });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  const needRows = () => db.listNeedsOwnerFor(conn, { card_id: first }).filter((entry) => entry.kind === "cancel_unclear");
+  const attempts = () => runtime.calls.filter((call) => call === `cancel:${run.launch_key}`).length;
+  conn.exec(`CREATE TEMP TRIGGER fail_report_before_cancel BEFORE INSERT ON event
+    WHEN NEW.kind = 'RunReported' AND NEW.actor = 'inbox'
+    BEGIN SELECT RAISE(ABORT, 'transient report fixture'); END;`);
+  persistReport(conn, run, { pr_number: 1, head_sha: SHA1, summary: "Task finished" });
+  loop.wake();
+  await drain();
+  assert.equal(errors.length, 1);
+  conn.exec("DROP TRIGGER fail_report_before_cancel");
+
+  loop.accept({ type: "PullRequestObserved", card_id: first, state: "merged", number: 1, head_sha: SHA1 });
+  await drain();
+  clock.advance(10);
+  await drain();
+  assert.equal(attempts(), 2);
+  const [need] = needRows();
+  assert.ok(need);
+  const now = readNow(conn, readBoardRows(conn), { timezone: "UTC", dayStart: 0, runtimes: [] });
+  assert.equal(now.needs.find((entry) => entry.id === need.id)?.options.find((option) => option.id === "treat_as_gone")?.label,
+    "Release after you confirm the worker stopped");
+  const again = () => loop.accept({ type: "OwnerDecision", need_id: need.id, option: "look_again", user_id: owner });
+  assert.equal(again().reason, "applied");
+  await drain();
+  assert.equal(attempts(), 3);
+  again();
+  await drain();
+  clock.advance(10);
+  await drain();
+  assert.equal(attempts(), 4);
+  assert.equal(db.getOutboxByKey(conn, `cancel:${run.launch_key}`)?.state, "failed");
+  assert.equal(db.getBatch(conn, batchId)?.state, "running");
+  assert.ok(db.getOpenLease(conn, run.id));
+
+  assert.equal(db.getRun(conn, run.id)?.report_applied_at, null);
+  assert.ok([...clock.timers.values()].every((scheduled) => scheduled > clock.now()), "a parked report leaves no retry due");
+  const deadlineCount = () => db.listCardHistory(conn, first).filter((event) => event.kind === "DeadlinePassed").length;
+  const before = deadlineCount();
+  for (let i = 0; i < 6; i++) {
+    clock.advance(100);
+    await drain();
+  }
+  assert.equal(deadlineCount(), before);
+  assert.equal(attempts(), 4);
+  assert.deepEqual(needRows().map((entry) => [entry.id, entry.resolved_at]), [[need.id, null]]);
+  assert.equal(db.getOutboxByKey(conn, db.alertDedupeKey(need.id))?.attempts, 1);
+  assert.ok(db.getOpenLease(conn, run.id));
+
+  assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option: "treat_as_gone", user_id: owner }).reason, "applied");
+  await drain();
+  assert.equal(db.getNeedsOwner(conn, need.id)?.resolved_by, owner);
+  const release = db.listOwnerActions(conn, first).at(-1);
+  assert.equal(release?.user_id, owner);
+  assert.equal(release?.needs_owner_id, need.id);
+  assert.deepEqual(JSON.parse(release!.detail!), { option: "treat_as_gone" });
+  assert.equal(db.getRun(conn, run.id)?.state, "cancelled");
+  assert.equal(db.getRun(conn, run.id)?.report_applied_at, clock.now());
+  assert.equal(db.getOpenLease(conn, run.id), undefined);
+  assert.equal(db.getBatch(conn, batchId)?.state, "done");
 });
 
 test("owner-confirmed label outcomes release the queue without replaying the older write", async (t) => {

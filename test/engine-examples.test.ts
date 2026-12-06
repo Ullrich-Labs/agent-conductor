@@ -317,7 +317,7 @@ test("section 4: running leaves on RunReported, RunObserved (idle nudge -> no_re
   assert.ok(overdue.changes.some((c) => c.type === "need_open" && c.kind === "run_overdue"));
   assert.ok(overdue.changes.some((c) => c.type === "run_set" && c.patch.deadline_at === run.deadline_at! + POLICY.deadlines.running.work));
 
-  // DeadlinePassed while cancelling -> cancel_unclear + new cancel deadline
+  // DeadlinePassed while cancelling -> cancel_unclear + new cancel deadline.
   const cancelLate = apply(vCancelling, { type: "DeadlinePassed", run_id: run.id, deadline_at: T0 + 50 + POLICY.deadlines.cancel }, T0 + 50 + POLICY.deadlines.cancel, POLICY);
   assert.ok(cancelLate.changes.some((c) => c.type === "need_open" && c.kind === "cancel_unclear"));
 });

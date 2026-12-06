@@ -102,8 +102,8 @@ export class FakeAgentRuntime implements AgentRuntime {
     return run ? [{ handle: { ...run.handle }, observation: { ...run.observation } }] : [];
   }
 
-  async health(): Promise<{ readonly available: boolean }> {
-    return { available: true };
+  async health() {
+    return { available: true, cancelConfirmation: "configured" as const };
   }
 }
 
@@ -137,6 +137,10 @@ export class FakeT3CodeTransport extends T3CodeTransport {
 
   get starts(): number {
     return this.#backend.starts;
+  }
+
+  override get cancelConfirmation(): "configured" {
+    return "configured";
   }
 
   failNextStart(failure: FakeFailure): void {

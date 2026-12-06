@@ -40,6 +40,12 @@ export interface RuntimeCancellation {
   readonly backgroundProcesses: "unchecked";
 }
 
+export interface RuntimeHealth {
+  readonly available: boolean;
+  /** Whether this runtime is configured to obtain worker-stop evidence. */
+  readonly cancelConfirmation?: "configured" | "unchecked";
+}
+
 export type ReportReader = (launchKey: string) => AgentReport | undefined;
 
 export interface AgentRuntime {
@@ -52,11 +58,11 @@ export interface AgentRuntime {
   status(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeObservation>;
   /** The explicit agent report, if accepted by the app. */
   result(handle: RuntimeHandle): Promise<AgentReport | undefined>;
-  /** Idempotent stop of this logical run. Throw unclear if available worker evidence has not confirmed termination. */
+  /** Idempotent stop of this logical run. Only `workerProcess: "stopped"` confirms worker termination. */
   cancel(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeCancellation>;
   /** An empty result is definitive. An unresolved or failed lookup throws. Includes retained ended runs. */
   list(launchKey: string, signal?: AbortSignal): Promise<readonly RuntimeRun[]>;
-  health(signal?: AbortSignal): Promise<{ readonly available: boolean }>;
+  health(signal?: AbortSignal): Promise<RuntimeHealth>;
 }
 
 const FAILURE_MESSAGES = {
