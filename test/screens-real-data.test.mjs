@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SCENARIOS } from "./fixtures/now/scenarios.ts";
-import { mountBrowser, withoutHtmlComments } from "./support/mount-browser.mjs";
+import { activeTags, mountBrowser } from "./support/mount-browser.mjs";
 import { dispatch, ORIGIN, session } from "./support/server-http.ts";
 import { databaseNowWorld, seedNow } from "./support/server-worlds.ts";
 
@@ -40,10 +40,14 @@ function build(t) {
 
 async function signInBrowser(ctx, html, request, options) {
   const page = mountBrowser(ctx, { ...options, html });
-  const moduleTag = /<script type="module" src="([^"]+)"/.exec(withoutHtmlComments(html));
-  assert.ok(moduleTag, "the sign-in page declares a module script");
-  const script = await request(moduleTag[1]);
-  assert.equal(script.statusCode, 200, moduleTag[1]);
+  const moduleTag = [...activeTags(html)].find(([tag, attrs]) =>
+    tag === "script" && attrs.get("type") === "module" && attrs.has("src"));
+  const modulePath = moduleTag?.[1].get("src");
+  assert.ok(modulePath, "the sign-in page declares a module script");
+  const button = page.document.getElementById("sign-in-submit");
+  assert.ok(button?.tagName === "BUTTON", "the sign-in page has a submit button");
+  const script = await request(modulePath);
+  assert.equal(script.statusCode, 200, modulePath);
   const source = encodeURIComponent(script.chunks.join(""));
   // Import the served module separately for each document so it binds to the current DOM.
   await import(`data:text/javascript,${source}#${encodeURIComponent(ctx.name)}`);
@@ -51,7 +55,6 @@ async function signInBrowser(ctx, html, request, options) {
   const login = page.document.getElementById("login-name");
   const passwordInput = page.document.getElementById("login-password");
   const error = page.document.getElementById("sign-in-error");
-  const button = page.document.getElementById("sign-in-submit");
   return {
     page,
     async signIn(name, value) {
@@ -303,47 +306,32 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.equal(alreadySignedIn.headers.get("location"), "/");
   });
 
-  await t.test("sign-in fails when the served submit button ID changes", async (ctx) => {
-    const { app } = openApp(ctx, "login-mismatch");
-    const request = (path) => dispatch(app.handler, path);
-    const html = await request("/sign-in");
-    assert.equal(html.statusCode, 200);
-    const markup = html.chunks.join("");
-    const mutated = markup.replace('id="sign-in-submit"', 'id="renamed-submit"');
-    assert.notEqual(mutated, markup);
-    await assert.rejects(signInBrowser(ctx, mutated, request, browserOptions(request)), {
-      name: "TypeError",
-      message: /Cannot set properties of null \(setting 'disabled'\)/,
+  const submitButton = /<button\b[^>]*\bid="sign-in-submit"[^>]*>.*?<\/button>/s;
+  const moduleScript = /<script type="module"[^>]*><\/script>/;
+  const missingButton = "the sign-in page has a submit button";
+  const missingScript = "the sign-in page declares a module script";
+  const signInMutations = [
+    ["the submit button ID changes", 'id="sign-in-submit"', 'id="renamed-submit"', missingButton],
+    ["the submit button is commented out", submitButton, "<!--\n$&\n-->", missingButton],
+    ["the submit button is inside nested templates", submitButton, "<template><template>$&</template></template>", missingButton],
+    ["the module script is commented out", moduleScript, "<!--\n$&\n-->", missingScript],
+    ["the module script is inside a template", moduleScript, "<template>$&</template>", missingScript],
+  ];
+  for (const [mutation, target, replacement, message] of signInMutations) {
+    await t.test("sign-in fails when " + mutation, async (ctx) => {
+      const { app } = openApp(ctx, mutation.replaceAll(" ", "-"));
+      const request = (path) => dispatch(app.handler, path);
+      const html = await request("/sign-in");
+      assert.equal(html.statusCode, 200);
+      const markup = html.chunks.join("");
+      const mutated = markup.replace(target, replacement);
+      assert.notEqual(mutated, markup);
+      await assert.rejects(signInBrowser(ctx, mutated, request, browserOptions(request)), {
+        name: "AssertionError",
+        message,
+      });
     });
-  });
-
-  await t.test("sign-in fails when the served submit button is commented out", async (ctx) => {
-    const { app } = openApp(ctx, "login-commented-button");
-    const request = (path) => dispatch(app.handler, path);
-    const html = await request("/sign-in");
-    assert.equal(html.statusCode, 200);
-    const markup = html.chunks.join("");
-    const mutated = markup.replace(/<button\b[^>]*\bid="sign-in-submit"[^>]*>.*?<\/button>/s, "<!--\n$&\n-->");
-    assert.notEqual(mutated, markup);
-    await assert.rejects(signInBrowser(ctx, mutated, request, browserOptions(request)), {
-      name: "TypeError",
-      message: /Cannot set properties of null \(setting 'disabled'\)/,
-    });
-  });
-
-  await t.test("sign-in fails when the served module script is commented out", async (ctx) => {
-    const { app } = openApp(ctx, "login-commented-script");
-    const request = (path) => dispatch(app.handler, path);
-    const html = await request("/sign-in");
-    assert.equal(html.statusCode, 200);
-    const markup = html.chunks.join("");
-    const mutated = markup.replace(/<script type="module"[^>]*><\/script>/, "<!--\n$&\n-->");
-    assert.notEqual(mutated, markup);
-    await assert.rejects(signInBrowser(ctx, mutated, request, browserOptions(request)), {
-      name: "AssertionError",
-      message: "the sign-in page declares a module script",
-    });
-  });
+  }
 
   await t.test("sign-in uses Now for unrecognized return paths", async (ctx) => {
     const { app } = openApp(ctx, "login-fallback");

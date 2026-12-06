@@ -42,19 +42,41 @@ class Form extends Element {
   querySelectorAll() { return [...this.inputs, ...this.selects]; }
 }
 
-export function withoutHtmlComments(html) {
-  return html.replace(/<!--.*?(?:--!?>|$)/gs, " ");
-}
+const RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title"]);
 
-function elementsById(html) {
-  const elements = new Map();
-  for (const [, tag, attributes] of withoutHtmlComments(html).matchAll(/<([a-z][\w-]*)\b([^>]*)>/gi)) {
+export function* activeTags(html) {
+  // Tokenize the server's test markup so comment and template contents stay outside the document.
+  const tokens = /<!--.*?(?:--!?>|$)|<(\/?)([a-z][\w-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*)>/gis;
+  let templateDepth = 0;
+  for (let token = tokens.exec(html); token; token = tokens.exec(html)) {
+    const [, closing, name, attributes] = token;
+    if (name === undefined) continue;
+    const tag = name.toLowerCase();
+    const insideTemplate = templateDepth > 0;
+    if (tag === "template") {
+      templateDepth = closing ? Math.max(0, templateDepth - 1) : templateDepth + 1;
+    }
+    if (closing) continue;
+    if (RAW_TEXT_TAGS.has(tag)) {
+      const end = new RegExp("</" + tag + "\\s*>", "gi");
+      end.lastIndex = tokens.lastIndex;
+      tokens.lastIndex = end.exec(html) ? end.lastIndex : html.length;
+    }
+    if (insideTemplate) continue;
+
     const attrs = new Map();
     for (const [, name, doubleQuoted, singleQuoted, unquoted] of attributes.matchAll(
       /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g,
     )) {
       attrs.set(name.toLowerCase(), doubleQuoted ?? singleQuoted ?? unquoted ?? "");
     }
+    yield [tag, attrs];
+  }
+}
+
+function elementsById(html) {
+  const elements = new Map();
+  for (const [tag, attrs] of activeTags(html)) {
     const id = attrs.get("id");
     if (!id || elements.has(id)) continue;
     const tagName = tag.toUpperCase();
