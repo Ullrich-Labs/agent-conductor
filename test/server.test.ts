@@ -33,7 +33,7 @@ import { applySettingsOps } from "../src/settings/apply.ts";
 import type { SettingsMessage, SettingsSnapshot } from "../src/settings/contract.ts";
 import { SETTINGS_SCENARIOS } from "./fixtures/settings/scenarios.ts";
 import { assemble as sampleSettings, CHOICES } from "./fixtures/settings/world.ts";
-import { CONNECTIONS } from "../src/server/settings-data.ts";
+import { CONNECTIONS, TEST_TIMEOUT_MS } from "../src/server/settings-data.ts";
 import { stopServing } from "../src/server/shutdown.ts";
 import { storedTaskSource } from "../src/server/task-source.ts";
 import { dayStartAt } from "../src/server/now-view.ts";
@@ -931,7 +931,9 @@ test("Settings pairing ignores a misrouted first probe and audits a passing re-p
   assert.deepEqual(JSON.parse(entry.detail!), { reason: "replace_identity" });
 });
 
-test("late success after the pairing request times out cannot replace the trusted pin", async (t) => {
+for (const timeoutBy of ["queue tick", "probe settlement"]) test(`late pairing success cannot replace the trusted pin (${timeoutBy})`, async (t) => {
+  // Control when the queue tick can expire the job.
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const expected = "b".repeat(64);
   let release!: (passed: boolean) => void;
   let began!: () => void;
@@ -950,14 +952,15 @@ test("late success after the pairing request times out cannot replace the truste
   const post = await f.request("/api/settings/command", { ...f.admin, method: "POST", body: { command: "server.pair", id: host } });
   assert.equal(post.statusCode, 202);
   await probing;
-  f.setTime(FIXED_CLOCK + 60_000);
-  f.app.tick();
+  const job = () => f.db.prepare("SELECT state, last_error FROM outbox WHERE kind = 'settings_test'").get();
+  assert.equal(job()?.state, "sending");
+  f.setTime(FIXED_CLOCK + TEST_TIMEOUT_MS + 1);
+  if (timeoutBy === "queue tick") f.app.tick();
   release(true);
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(f.db.prepare("SELECT runtime_identity_fingerprint AS fingerprint FROM host").get()?.fingerprint, original);
-  const job = f.db.prepare("SELECT state, last_error FROM outbox WHERE kind = 'settings_test'").get();
-  assert.equal(job?.state, "failed");
-  assert.equal(job?.last_error, "test_timeout");
+  assert.equal(job()?.state, "failed");
+  assert.equal(job()?.last_error, "test_timeout");
   assert.equal(listAudit(f.db, 20).filter((row) => row.action === "host.pair_failed").length, 1);
   assert.equal(listAudit(f.db, 20).filter((row) => row.action === "host.paired").length, 0);
 });
