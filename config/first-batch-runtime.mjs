@@ -109,13 +109,17 @@ export function createTransport(host) {
     return result.value;
   }
 
+  async function startWithKey(method, request, signal) {
+    if (request.project !== config.repository) throw new T3CodeTransportError("unsupported");
+    return withKey(() => bridge[method]({
+      ...request, project: target.projectId, model: request.model ?? (request.resume ? undefined : target.model),
+    }, signal));
+  }
+
   return {
-    async ensureRun(request) {
-      if (request.project !== config.repository) throw new T3CodeTransportError("unsupported");
-      return withKey(() => bridge.ensureRun({
-        ...request, project: target.projectId, model: request.model ?? target.model,
-      }));
-    },
+    ensureRun: (request, signal) => startWithKey("ensureRun", request, signal),
+    recoverPendingStart: (request, signal) => startWithKey("recoverPendingStart", request, signal),
+    restoreReportRelays: (recover, signal) => withKey(() => bridge.restoreReportRelays(recover, signal)),
     findRun: (key) => withKey(() => bridge.findRun(key)),
     readRun: (reference) => withKey(() => bridge.readRun(reference)),
     stopRun: (reference) => withKey(() => bridge.stopRun(reference)),

@@ -79,9 +79,12 @@ report socket and that the relay can reach the report URL. See the
 [runtime wiring notes](../design/runtime-notes.md#engine-and-http-wiring) and
 [report intake ADR](../adr/0003-agent-reports.md). Confirm how to reconcile a cancel
 if the factory has no run-specific worker-stop probe.
-The bundled bridge launches new threads. Resuming the original worker thread
-for a fix still needs transport support. Agree on how to handle review changes
-before relying on a fix in the same thread.
+The bridge can send fixes to the original worker thread. A fresh launch uses
+the mapped model if the request omits one. A resumed fix can inherit its
+thread's model. The wrapper maps pending starts the same way as new starts and
+forwards the recovery signal and blocked launch keys. Both recovery hooks
+are required at startup. Relay recovery needs the original report directory,
+signing key, and bridge stores.
 
 ## Run the batch
 
@@ -151,3 +154,109 @@ try {
 NODE
 "$START"
 ```
+
+## Deploy the fix-round bridge
+
+Run this procedure on the owner's go. Main must contain both task 14 and the
+instance wrapper with its recovery hooks. Use the instance checkout and the
+same user unit. The agents' checkout is separate.
+
+Set `INSTANCE_DIR`, `UNIT`, `START`, `DB_FILE`, and `PORT` to the live
+instance's paths, unit, and port. Set `STORE_DIR` and `RELAY_DIR` from
+`storeDirectory` and `reportDirectory` in its private runtime JSON. Set
+`PREVIOUS_REF` to the commit that supplied the running build's static assets
+and transport wrapper. Set `WIRING_REF` to the commit in main that integrates
+the updated wrapper. Make Node and npm available on `PATH`.
+
+Before the stop, record the running batch's state, members and holds in Now.
+The first batch has a held card, issue #16. Its hold, stage and head must
+survive. Use a window with zero open runs and no cards ready to dispatch so the
+upgrade and a rollback preserve the same work.
+
+```sh
+set -eu
+umask 077
+test -z "$(git status --porcelain)"
+git fetch origin
+git merge-base --is-ancestor 70135aa origin/main
+git merge-base --is-ancestor "$WIRING_REF" origin/main
+git cat-file -e "$PREVIOUS_REF:config/first-batch-runtime.mjs"
+BACKUP=$(mktemp -d "$INSTANCE_DIR/bridge-upgrade.XXXXXXXX")
+cp -a dist "$BACKUP/dist"
+cp -a "$INSTANCE_DIR/config" "$BACKUP/config"
+cp -p "$START" "$BACKUP/start"
+
+backup_databases() {
+  mkdir -p "$1/bridge"
+  node --input-type=module - "$DB_FILE" "$STORE_DIR" "$1" <<'NODE'
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+const [app, stores, target] = process.argv.slice(2);
+function copy(source, destination) {
+  const db = new DatabaseSync(source, { readOnly: true, timeout: 5000 });
+  try { db.prepare('VACUUM INTO ?').run(destination); }
+  finally { db.close(); }
+}
+copy(app, join(target, 'app.db'));
+for (const file of readdirSync(stores)) {
+  if (/^host-\d+\.db$/.test(file)) copy(join(stores, file), join(target, 'bridge', file));
+}
+NODE
+}
+
+backup_databases "$BACKUP/before-stop"
+systemctl --user stop "$UNIT"
+backup_databases "$BACKUP/stopped"
+git switch main
+git merge --ff-only origin/main
+npm ci
+npm run build
+"$START"
+```
+
+Give the app up to 35 seconds for startup and relay verification. Check the unit
+and startup logs, then probe the loopback listener and the protected report route.
+
+```sh
+systemctl --user is-active "$UNIT"
+journalctl --user -u "$UNIT" -n 30 --no-pager
+ORIGIN="http://127.0.0.1:$PORT"
+curl --fail --silent --show-error "$ORIGIN/sign-in" >/dev/null
+test "$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+  --header 'Content-Type: application/json' --data '{}' "$ORIGIN/api/agent/reports")" = 401
+find "$RELAY_DIR" -type s -print
+```
+
+Sign in through the existing tunnel. In **Now**, compare the batch state,
+membership, active-run count and held #16 card with the baseline. At this
+zero-open-run cutover, the relay socket listing should be empty. In **Settings**,
+verify both connections and servers are healthy and the report relay recovery
+warning is absent. The pre-existing cancellation-evidence notice can remain
+on a server without a worker-stop probe.
+
+### Roll back a failing deployment
+
+Use the same shell variables and the stopped snapshot. Stop the replacement
+before moving SQLite files. Preserve its database and sidecars separately
+from the restored copy.
+
+```sh
+if systemctl --user is-active --quiet "$UNIT"; then systemctl --user stop "$UNIT"; fi
+git switch --detach "$PREVIOUS_REF"
+mkdir "$BACKUP/failed"
+if [ -d dist ]; then mv dist "$BACKUP/failed/dist"; fi
+cp -a "$BACKUP/dist" dist
+for file in "$DB_FILE" "$DB_FILE-wal" "$DB_FILE-shm" "$DB_FILE-journal"; do
+  if [ -e "$file" ]; then mv "$file" "$BACKUP/failed/"; fi
+done
+cp -p "$BACKUP/stopped/app.db" "$DB_FILE"
+mv "$STORE_DIR" "$BACKUP/failed/bridge"
+cp -a "$BACKUP/stopped/bridge" "$STORE_DIR"
+mv "$INSTANCE_DIR/config" "$BACKUP/failed/config"
+cp -a "$BACKUP/config" "$INSTANCE_DIR/config"
+cp -p "$BACKUP/start" "$START"
+"$START"
+```
+
+Repeat the probes and compare Now and Settings with the recorded baseline.
