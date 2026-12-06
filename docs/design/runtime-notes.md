@@ -15,6 +15,8 @@ The thread list can filter by title, and the reader uses an already known thread
 published tool surface does not offer a definitive lookup by request ID or document retention
 for deduplication. The v2 orchestration interface bundled with 0.1.14 accepts caller-assigned
 thread and message IDs, reads a thread projection, and targets interruption by native run ID.
+The bundled v2 `orchestration.dispatchCommand` API also supports `message.dispatch`
+with `queue_after_active`, which starts a distinct turn and preserves the thread and worktree.
 
 ## D-012 bridge trial
 
@@ -47,15 +49,25 @@ for one test run.
 | Confirmed cancellation | PASS. T3 Code recorded the exact run and its provider turn as interrupted and cleared the active run. The writer PID was gone and the file stopped changing. |
 
 The bridge reserves the launch key before dispatch and uses the stable installation ID to derive
-thread and message IDs. It checks the project when reading the projected run and retains terminal
-evidence in SQLite. A reservation with no matching run stays unclear and requires manual
+its logical reference and message ID. A fresh launch derives a thread ID from that reference.
+A fix stores the existing worker's thread ID with a new launch key and message ID. The parent
+handle must match this installation's stored launch and the request's project, and the projected
+thread must still be available in that project. Archived and deleted threads are refused.
+A completed worker turn remains a valid target while its thread is available.
+
+Lookup matches the message ID to a native run in that thread. The bridge recovers a lost reply
+through this lookup without dispatching again. Terminal evidence and cancellation use the native
+run ID for the matching turn. Existing bridge rows continue to derive their thread ID from the
+original reference. A reservation with no matching run stays unclear and requires manual
 reconciliation, including when the bridge stops before dispatch.
 
 The reporter subprocess gets `APP_REPORT_URL` and `APP_REPORT_TOKEN` in its environment. The
 agent submits JSON through an owner-only local socket and receives an HTTP status. A hostile
 agent running as the same OS user could read the reporter's environment during submission. The
 credential is scoped to one run and one stored report. It becomes unusable once the app closes
-the run. Each relay submission also checks SQLite for a terminal runtime run, including when a
+the run. Each newly reserved launch records a one-way credential digest to reject reuse across
+launches. A fix opens its own relay for its own credential. Each relay submission also checks
+SQLite for a terminal runtime run, including when a
 different bridge instance recorded it. Running the reporter as a separate OS user is a later
 hardening option. Startup removes app-owned relay directories whose recorded PID no longer exists.
 
@@ -66,8 +78,10 @@ A missing probe or unavailable run-specific evidence produces `workerProcess: "u
 slot held. Processes started in the background by the agent are unchecked. The original live trial verified
 its writer separately.
 
-The bridge supports new threads. Sends, thread reuse, and report relay recovery across a bridge
-restart remain integration work.
+Fix-turn dispatch, lost-reply recovery, relay isolation and targeted cancellation are covered by
+the bridge stub. A disposable live trial should confirm those behaviors on an existing worktree.
+The bridge's reminder-message operation and report relay recovery across a bridge restart remain
+integration work.
 
 ### Second disposable run
 
@@ -148,9 +162,9 @@ returns a `T3CodeTransport` that satisfies the durable lookup and delivery contr
 The T3 Code CLI commands listed earlier do not supply that contract. Each configured host
 gets its own adapter. A transport with sockets, timers, or other owned resources releases
 or unreferences them in its shutdown `close()` hook. The transport factory is responsible for matching
-the runtime start request's repository to its T3 Code project. The trial bridge requires a
+the runtime start request's repository to its T3 Code project. A fresh thread requires a
 provider-qualified model name such as `provider/model`. The factory can supply one when the
-engine's routing has no explicit model.
+engine's routing has no explicit model. A fix send can inherit the thread's model selection.
 
 To enable automatic cancellation confirmation, the factory supplies `workerHasStopped({ threadId, runId })`
 to `T3CodeBridge`. Bind the probe to the worker for that exact run. It returns `true` when the worker stopped,

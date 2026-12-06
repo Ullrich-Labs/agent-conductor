@@ -50,6 +50,9 @@ export function buildView(
   const rows = card === undefined ? [] : db.listCardRuns(conn, card.id);
   const runs: RunInfo[] = rows.map((r) => ({
     ...withStartReportEvidence(r),
+    start_was_send: r.kind === "fix" && r.error_class === "refused_permanent"
+      ? db.getOutboxByKey(conn, `send:${r.launch_key}`)?.kind === "send"
+      : undefined,
     host_name: r.cancel_requested_at === null || r.host_id === null ? undefined : db.getHost(conn, r.host_id)?.name,
     slot_id: db.getOpenLease(conn, r.id)?.host_slot_id ?? null,
     observation_ids: db.listRunObservations(conn, r.id),

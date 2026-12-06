@@ -60,7 +60,7 @@ class FakeRuntime implements AgentRuntime {
   start: AgentRuntime["start"] = async (request) => {
     const { launchKey: key } = request;
     this.calls.push(`${request.resume ? "fix" : "start"}:${key}`);
-    const reply = this.onStart ? await this.onStart(request, key) : this.create(key, request.resume?.reference);
+    const reply = this.onStart ? await this.onStart(request, key) : this.create(key);
     if (this.unclearFix && request.resume) throw new RuntimeError("unclear");
     if (reply.state === "unclear") throw new RuntimeError("unclear");
     if (reply.state === "refused") throw new RuntimeError(reply.error_class === "permanent" ? "permanent" : "refused");
@@ -490,6 +490,56 @@ test("the task-source safety check supplies the awaiting-PR hook and commits its
   assert.deepEqual(errors, []);
   await loop.stop();
   conn.close();
+});
+
+test("owner Retry creates a new fix send after a permanent refusal of the first send", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  const { loop, errors } = setup(conn, clock, runtime);
+  t.after(async () => {
+    await loop.stop();
+    conn.close();
+  });
+  startBatch(loop, batchId);
+  await drain();
+  const work = running(conn, first);
+  report(loop, work, { pr_number: 1, head_sha: SHA1, summary: "First version" });
+  await drain();
+  const review = running(conn, first);
+  const findings = [{ severity: "major", title: "Handle the empty list" }];
+  runtime.onStart = () => ({ state: "refused", error_class: "permanent" });
+  report(loop, review, { reviewed_sha: SHA1, verdict: "changes", findings });
+  await drain();
+
+  const failed = db.listCardRuns(conn, first).find((run) => run.kind === "fix")!;
+  const oldSend = db.getOutboxByKey(conn, `send:${failed.launch_key}`)!;
+  assert.equal(failed.error_class, "refused_permanent");
+  assert.equal(oldSend.state, "failed");
+  const [need] = db.listOpenNeedsOwner(conn);
+  assert.equal(need?.kind, "run_failed");
+  assert.equal(need.run_id, failed.id);
+
+  let retryRequest: RuntimeStart | undefined;
+  runtime.onStart = (request, key) => {
+    retryRequest = request;
+    return runtime.create(key);
+  };
+  const owner = db.insertUser(conn, "owner", clock.now());
+  assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option: "retry", user_id: owner }).reason, "applied");
+  await drain();
+  const fix = running(conn, first);
+  assert.equal(fix.kind, "fix");
+  assert.equal(fix.attempt, failed.attempt + 1);
+  assert.notEqual(fix.launch_key, failed.launch_key);
+  const newSend = db.getOutboxByKey(conn, `send:${fix.launch_key}`);
+  assert.equal(newSend?.state, "sent");
+  assert.equal(db.getOutbox(conn, oldSend.id)?.state, "failed");
+  assert.deepEqual(JSON.parse(newSend.payload).findings, JSON.parse(oldSend.payload).findings);
+  assert.deepEqual(retryRequest?.resume, { launchKey: work.launch_key, reference: work.external_ref });
+  assert.match(retryRequest?.prompt ?? "", /Handle the empty list/);
+  assert.deepEqual(errors, []);
 });
 
 test("a definite late refusal keeps its error class and does not start again", async () => {

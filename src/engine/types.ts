@@ -110,6 +110,8 @@ export interface RunInfo {
   cancel_requested_at: Ms | null;
   /** A valid persisted report proves the run started. */
   start_report_received?: boolean;
+  /** A permanently refused fix was an outbox send to its parent thread. */
+  start_was_send?: boolean;
   nudges: number;
   last_observation_id: string | null;
   /**
