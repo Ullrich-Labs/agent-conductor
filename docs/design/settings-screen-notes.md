@@ -14,7 +14,7 @@ npm run dev:sample          # builds, then serves the app on 127.0.0.1, port 431
   every edge state), `operator`, `viewer`, `empty`. Or open `/settings?scenario=edges`.
 - Buttons post to the sample server. Malformed or not-allowed posts are answered at once. Otherwise it waits about
   0.6 s, checks the post again against the state of that moment, publishes the change and answers in the same step
-  (so of two identical posts the second gets the conflict answer); a test reports its result about 2 s after the
+  (so of two identical posts whose first write makes the second invalid, such as adding the same server twice, the second gets the conflict answer; two identical key replacements are both accepted and audited); a test reports its result about 2 s after the
   post. Replies are scripted, not task 9's code.
 - Keyboard: Tab through links and buttons, Enter submits a form, Esc closes it and returns focus to its button.
 - Narrow screens: under 1000 px the section links sit on top; under 700 px rows stack and the audit log becomes a list.

@@ -14,7 +14,6 @@ export class PostTracker {
   /** key -> the command id its post waits for. */
   private readonly waiting = new Map<string, string>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  private count = 0;
   private readonly prefix: string;
   private readonly onTimeout: () => void;
   private readonly timeoutMs: number;
@@ -33,29 +32,30 @@ export class PostTracker {
   /** A post starts: returns the command id to send with it. */
   begin(key: string): string {
     this.clear(key);
-    this.count += 1;
-    const commandId = `${this.prefix}-${this.count}`;
+    // A fresh random id per submission: ids seen on the stream tell nothing about later ones.
+    const random = crypto.getRandomValues(new Uint32Array(4));
+    const commandId = `${this.prefix}-${[...random].map((n) => n.toString(16)).join("")}`;
     this.pending.set(key, { state: "pending", text: null });
     this.waiting.set(key, commandId);
+    // The deadline starts with the post, so a stalled post cannot leave the control pending for ever.
+    this.timers.set(key, setTimeout(() => {
+      this.timers.delete(key);
+      if (this.waiting.get(key) !== commandId || !this.isPending(key)) return;
+      this.waiting.delete(key);
+      this.pending.set(key, { state: "failed", text: "No answer or change has arrived yet." });
+      this.onTimeout();
+    }, this.timeoutMs));
     return commandId;
   }
 
   /** The post's HTTP answer. Ignored when a newer post replaced it, or its change already arrived. */
   answered(key: string, commandId: string, answer: PostAnswer): void {
     if (this.waiting.get(key) !== commandId || !this.isPending(key)) return;
-    if (!answer.ok) {
-      this.waiting.delete(key);
-      this.pending.set(key, { state: "failed", text: answer.text, field: answer.field ?? null });
-      return;
-    }
+    if (answer.ok) return;
+    this.waiting.delete(key);
     clearTimeout(this.timers.get(key));
-    this.timers.set(key, setTimeout(() => {
-      this.timers.delete(key);
-      if (this.waiting.get(key) !== commandId || !this.isPending(key)) return;
-      this.waiting.delete(key);
-      this.pending.set(key, { state: "failed", text: "Accepted, but no change has arrived yet." });
-      this.onTimeout();
-    }, this.timeoutMs));
+    this.timers.delete(key);
+    this.pending.set(key, { state: "failed", text: answer.text, field: answer.field ?? null });
   }
 
   /** A failure found before posting (an empty key field). */

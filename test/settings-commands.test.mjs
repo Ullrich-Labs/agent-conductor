@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { guardHandler } from "../src/now/sample/guard.ts";
 import { normalWorld, SETTINGS_LIVE_LOOP } from "../src/settings/sample/scenarios.ts";
 import { settingsSample } from "../src/settings/sample/routes.ts";
-import { connectionState, runCommand, ScriptedSettingsServer } from "../src/settings/sample/world.ts";
+import { commandIdOf, connectionState, runCommand, ScriptedSettingsServer } from "../src/settings/sample/world.ts";
 import { PostTracker } from "../src/web/posts.ts";
 
 /** Timers the test releases by hand, so two commands can be in flight at once. */
@@ -87,14 +87,18 @@ test("the sample server answers malformed command bodies with 400 and keeps runn
     child.stdout.on("data", (d) => { out += d; const m = / port (\d+);/.exec(out); if (m) resolve(Number(m[1])); });
     child.on("exit", (code) => reject(new Error(`exited ${code}`)));
   });
-  const post = (body) => new Promise((resolve, reject) => {
-    const req = request({ host: "127.0.0.1", port, method: "POST", path: "/api/settings/command?scenario=empty", headers: { "content-type": "application/json" } },
+  const post = (body, type = "application/json") => new Promise((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port, method: "POST", path: "/api/settings/command?scenario=empty", headers: { "content-type": type } },
       (res) => { let b = ""; res.on("data", (d) => { b += d; }); res.on("end", () => resolve({ status: res.statusCode, body: b })); });
     req.on("error", reject);
     req.end(body);
   });
   for (const body of ['{"command":{"toString":1}}', '{"command":"constructor"}', '[]', 'null', '{"command":"test","commandId":{}}']) {
     assert.equal((await post(body)).status, 400, body);
+  }
+  const valid = JSON.stringify({ command: "server.add", name: "cross-site", slots: { worker: 1, reviewer: 0, gate: 0 } });
+  for (const type of ["text/plain", "application/x-www-form-urlencoded", "text/plain;charset=UTF-8", ""]) {
+    assert.equal((await post(valid, type)).status, 400, `content type "${type}" is not applied`);
   }
   const ok = await post(JSON.stringify({ command: "server.add", name: "still-up", slots: { worker: 1, reviewer: 0, gate: 0 } }));
   assert.equal(ok.status, 202, "the server still answers");
@@ -156,4 +160,26 @@ test("a disabled server takes no new lease in the live loop (M 5)", () => {
   const before = vm.slots.worker.busy;
   SETTINGS_LIVE_LOOP[0](w);
   assert.equal(vm.slots.worker.busy, before);
+});
+
+test("command ids are random per submission, and the deadline starts with the post", async () => {
+  const a = new PostTracker("p", () => {}, 60_000);
+  const b = new PostTracker("p", () => {}, 60_000);
+  const ids = new Set([a.begin("x"), a.begin("y"), b.begin("x"), b.begin("y")]);
+  assert.equal(ids.size, 4, "no two submissions share an id, even with the same prefix");
+  for (const id of ids) assert.match(id, /^p-[0-9a-f]{4,}$/);
+  let timedOut = 0;
+  const slow = new PostTracker("p", () => { timedOut += 1; }, 5);
+  slow.begin("stalled");
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(timedOut, 1, "a post that never answers still ends");
+  assert.equal(slow.pending.get("stalled").state, "failed");
+  a.dropPending();
+  b.dropPending();
+});
+
+test("an explicit null commandId is malformed", () => {
+  assert.equal(commandIdOf({ commandId: null }), undefined);
+  assert.equal(commandIdOf({}), null);
+  assert.equal(commandIdOf({ commandId: "page-1" }), "page-1");
 });

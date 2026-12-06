@@ -125,6 +125,8 @@ function page(screen: "Now" | "Settings"): string {
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown> | null> {
+  // Only JSON: a cross-site form or text/plain post must not be applied.
+  if (!/^application\/json\s*(;|$)/i.test(req.headers["content-type"] ?? "")) return null;
   let body = "";
   for await (const chunk of req) {
     body += chunk;

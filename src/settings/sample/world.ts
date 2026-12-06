@@ -297,7 +297,7 @@ const COMMAND_ID = /^[A-Za-z0-9_-]{1,64}$/;
 /** The optional commandId of a command body (section 4): the id, null when absent, undefined when malformed. */
 export function commandIdOf(body: unknown): string | null | undefined {
   const id = typeof body === "object" && body !== null ? (body as Record<string, unknown>).commandId : undefined;
-  if (id === undefined || id === null) return null;
+  if (id === undefined) return null;
   return typeof id === "string" && COMMAND_ID.test(id) ? id : undefined;
 }
 
