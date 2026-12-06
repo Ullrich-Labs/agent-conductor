@@ -58,7 +58,7 @@ function parseFindings(value: unknown): ReviewResult["findings"] | undefined {
     if (!object(item) || !fields(item, Object.hasOwn(item, "location") ? ["severity", "title", "location"] : ["severity", "title"])) return;
     const severity = FINDING_SEVERITIES.find((level) => level === item.severity);
     const { title, location = null } = item;
-    if (!severity || !reportText(title, 512) || (location !== null && !text(location, 512))) return;
+    if (!severity || !reportText(title, 512) || (location !== null && !reportText(location, 512))) return;
     findings.push({ severity, title, location });
   }
   return findings;

@@ -201,6 +201,9 @@ test("report text rejects lone surrogates, controls, and bidirectional overrides
     assert.equal((await send({
       ...review, result: { ...review.result, findings: [{ severity: "major", title: invalid }] },
     }, reviewToken)).status, 400);
+    assert.equal((await send({
+      ...review, result: { ...review.result, findings: [{ severity: "major", title: "ok", location: invalid }] },
+    }, reviewToken)).status, 400, "locations are checked like titles");
   }
   assert.equal(getRun(db, first.id)?.report_id, null);
   assert.deepEqual(listFindings(db, second.id), []);
