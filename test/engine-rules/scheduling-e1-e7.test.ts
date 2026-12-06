@@ -401,6 +401,8 @@ test("E3: pausing a batch lets an open run complete, then grants nothing until r
   );
   assert.equal(world.cards.get(1)!.stage, "review");
 
+  applyFactToWorld(world, { kind: "card", id: 1 },
+    { kind: "PullRequestObserved", cardId: 1, prNumber: 10, state: "open", headSha: "sha-1" }, 3_000, DEFAULT_POLICY);
   const pausedPass = runSchedulerPass(world, 4_000, DEFAULT_POLICY);
   assert.equal(pausedPass.assignResult.grants.length, 0, "E3: paused batch must grant neither review nor work");
 

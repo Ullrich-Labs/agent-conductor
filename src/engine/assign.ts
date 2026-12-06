@@ -68,10 +68,14 @@ export function assign(
   const grantedBatches = new Set<Id>();
   const impossibleBatches = new Set<Id>();
   const readyBatches = new Set<Id>();
+  const waitingForSource = new Set<Id>();
 
   for (const w of ordered) {
     const cardId = w.card_id!;
     if (w.blocked !== null || !isRunKind(w.need) || w.run === null || w.batch_id === null) {
+      if (w.batch_id !== null && (w.blocked === "fix_publication" || w.blocked === "pr_unobserved")) {
+        waitingForSource.add(w.batch_id);
+      }
       waits.push({ card_id: cardId, reason: w.blocked ?? "none", on: w.blocked === null ? "nothing" : w.on });
       continue;
     }
@@ -144,7 +148,7 @@ export function assign(
   const stuck: BatchStuck[] = [];
   for (const batch of batchMap.values()) {
     if (batch.state !== "running" || batch.unfinished === 0 || batch.open_runs > 0 || batch.open_needs > 0) continue;
-    if (grantedBatches.has(batch.id) || impossibleBatches.has(batch.id) || readyBatches.has(batch.id)) continue;
+    if (grantedBatches.has(batch.id) || impossibleBatches.has(batch.id) || readyBatches.has(batch.id) || waitingForSource.has(batch.id)) continue;
     stuck.push({
       type: "BatchStuck",
       batch_id: batch.id,

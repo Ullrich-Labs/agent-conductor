@@ -110,6 +110,7 @@ function toEngineNeed(n: C.NeedsOwnerSnapshot): E.NeedInfo {
     batch_id: n.batchId,
     kind: n.kind as E.NeedKind,
     options: n.options.map(toEngineOption),
+    opened_at: n.openedAt,
     resolved_at: n.resolvedAt,
     resolution: null,
     run_id: null,
@@ -145,7 +146,7 @@ function toEngineRun(r: C.RunSnapshot): E.RunInfo {
     cancel_requested_at: r.cancelRequestedAt,
     nudges: r.nudges,
     last_observation_id: r.lastObservationId,
-    result: null,
+    result: r.result ?? null,
     error_class: r.errorClass,
   };
 }
@@ -263,6 +264,11 @@ function toEngineView(view: C.CardView): E.View {
             hold_reason: card.holdReason,
             pr_number: card.prNumber,
             head_sha: toEngineSha(card.headSha),
+            task_pull_request: card.observedPr == null ? null
+              : JSON.stringify([card.observedPr[0], card.observedPr[1], toEngineSha(card.observedPr[2])]),
+            fix_publication_run_id: card.fixPublication?.runId ?? null,
+            fix_publication_deadline_at: card.fixPublication?.deadlineAt ?? null,
+            owner_held: card.ownerHeld,
             order_key: order,
             waiting_on: null,
           },
@@ -334,6 +340,10 @@ function toEngineFact(view: C.CardView, engineView: E.View, fact: C.Fact, policy
       return { type: "DeadlinePassed", run_id: fact.runId, deadline_at: fact.deadlineAt };
     case "PullRequestObserved":
       return { type: "PullRequestObserved", card_id: fact.cardId, number: fact.prNumber, state: fact.state, head_sha: toEngineSha(fact.headSha) ?? "" };
+    case "FixPublicationDeadlinePassed":
+      return { type: fact.kind, card_id: fact.cardId, run_id: fact.runId, deadline_at: fact.deadlineAt };
+    case "ReleaseHold":
+      return { type: fact.kind, card_id: fact.cardId, user_id: fact.userId };
     case "TaskChanged": {
       const stages = new Map<number, E.CardStage>(view.dependencies.map((d) => [d.dependsOnCardId, d.stage]));
       return {
@@ -451,6 +461,7 @@ function fromEngineChange(change: E.Change, ctx: ChangeContext): C.Change[] {
       if (synthetic(change.run_id)) return [];
       const p = change.patch;
       const fields = {
+        ...(p.error_class !== undefined ? { errorClass: p.error_class } : {}),
         ...(p.deadline_at !== undefined ? { deadlineAt: p.deadline_at } : {}),
         ...(p.cancel_requested_at !== undefined ? { cancelRequestedAt: p.cancel_requested_at } : {}),
         ...(p.external_ref !== undefined ? { externalRef: p.external_ref } : {}),
@@ -469,9 +480,16 @@ function fromEngineChange(change: E.Change, ctx: ChangeContext): C.Change[] {
       // The contract has no change for `waiting_on` within a stage.
       return [];
     case "card_hold":
-      return [{ kind: "set_card_hold", cardId: change.card_id, hold: change.hold, reason: change.reason, at: change.at }];
+      return [{ kind: "set_card_hold", cardId: change.card_id, hold: change.hold, reason: change.reason, ownerHeld: change.owner_held, at: change.at }];
     case "card_pr":
       return [{ kind: "set_card_pull_request", cardId: change.card_id, prNumber: change.pr_number, headSha: fromEngineSha(change.head_sha) }];
+    case "card_pr_observed": {
+      const [number, state, head] = JSON.parse(change.observation) as [number, C.ObservedPrState, string];
+      return [{ kind: "observe_pull_request", cardId: change.card_id, observedPr: [number, state, fromEngineSha(head)!] }];
+    }
+    case "fix_publication":
+      return [{ kind: "set_fix_publication", cardId: change.card_id,
+        fixPublication: change.run_id === null ? null : { runId: change.run_id, deadlineAt: change.deadline_at } }];
     case "dependency_add":
       return [{ kind: "set_card_dependencies", cardId: change.card_id, add: [change.depends_on_card_id] }];
     case "dependency_waive":
@@ -503,9 +521,10 @@ function fromEngineChange(change: E.Change, ctx: ChangeContext): C.Change[] {
       // The contract records owner grants as allowances instead of resolved entries.
       const card = ctx.view.card;
       if (kind !== undefined && card !== null) {
-        if (kind === "fix_rounds_used" && change.resolution === "one_more") {
+        if ((kind === "fix_rounds_used" && change.resolution === "one_more") || (kind === "fix_not_published" && change.resolution === "rerun_fix")) {
           out.push({ kind: "record_extra_allowance", cardId: card.id, allowance: "fix_round" });
-        } else if (ATTEMPT_GRANTS.some(([k, r]) => k === kind && r === change.resolution)) {
+        }
+        if (ATTEMPT_GRANTS.some(([k, r]) => k === kind && r === change.resolution)) {
           const runKind = grantKind(ctx.view, kind);
           out.push({ kind: "record_extra_allowance", cardId: card.id, allowance: "attempt", ...(runKind === null ? {} : { runKind }) });
         }

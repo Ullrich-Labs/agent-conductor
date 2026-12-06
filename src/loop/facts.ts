@@ -17,6 +17,7 @@ export function applyFact(conn: db.Db, fact: Fact, at: number, policy: FactPolic
 }
 
 function subject(conn: db.Db, fact: Fact) {
+  if (fact.type === "FixPublicationDeadlinePassed") return { cardId: fact.card_id, runId: fact.run_id };
   if ("run_id" in fact) {
     const run = db.getRun(conn, fact.run_id);
     return { cardId: run?.card_id, runId: run?.id };

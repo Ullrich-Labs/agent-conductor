@@ -42,12 +42,14 @@ export { safeHref };
 export const actionKey = {
   decide: (needId: Id, optionId: string) => `need:${needId}:${optionId}`,
   command: (batchId: Id, command: string) => `batch:${batchId}:${command}`,
+  releaseHold: (cardId: Id) => `card:${cardId}:release_hold`,
   remove: (batchId: Id, cardId: Id) => `batch:${batchId}:remove:${cardId}`,
 };
 
 const KIND_LABEL: Record<NeedKind, string> = {
   ready_to_merge: "Ready to merge", run_overdue: "Past its deadline", start_unclear: "Start unclear",
   cancel_unclear: "Cancel unclear", run_failed: "Run failed", attempts_used: "Attempts used up",
+  fix_not_published: "Fix not published",
   fix_rounds_used: "Fix rounds used up", pr_closed: "Pull request closed", blocked: "Blocked",
   cannot_place: "Cannot place", batch_stuck: "Batch stuck",
   awaiting_pr: "Waiting for a pull request", task_closed: "Issue closed",
@@ -321,10 +323,11 @@ function renderActivity(m: ViewModel, s: NowSnapshot): string {
 
 function renderAction(m: ViewModel, c: Card, a: CardAction): string {
   const title = a.disabledText ? ` title="${attr(a.disabledText)}"` : "";
-  if (a.kind === "remove_from_batch") {
-    const actionId = c.batch ? actionKey.remove(c.batch.id, c.id) : "";
+  if (a.kind === "remove_from_batch" || a.kind === "release_hold") {
+    const release = a.kind === "release_hold";
+    const actionId = release ? actionKey.releaseHold(c.id) : c.batch ? actionKey.remove(c.batch.id, c.id) : "";
     const pending = m.pending.get(actionId);
-    return `<button class="btn sm" data-act="remove" data-card="${c.id}" data-batch="${c.batch?.id ?? ""}"${title}${!a.enabled || pending?.state === "pending" ? " disabled" : ""}>${h(a.label)}${pending?.state === "pending" ? " …" : ""}</button>${pending?.state === "failed" ? `<span class="err" role="alert">${h(pending.text ?? "Failed")}</span>` : ""}`;
+    return `<button class="btn sm" data-act="${release ? "release-hold" : "remove"}" data-card="${c.id}"${release ? "" : ` data-batch="${c.batch?.id ?? ""}"`}${title}${!a.enabled || pending?.state === "pending" ? " disabled" : ""}>${h(a.label)}${pending?.state === "pending" ? " …" : ""}</button>${pending?.state === "failed" ? `<span class="err" role="alert">${h(pending.text ?? "Failed")}</span>` : ""}`;
   }
   const href = safeHref(a.href);
   if (!a.enabled || href === null) return `<span class="btn sm" aria-disabled="true"${title}>${h(a.label)}</span>`;
@@ -357,7 +360,7 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
 
   const facts: [string, string][] = [
     ["Stage", STAGE_LABEL[c.stage] + (c.outcome ? ` · ${c.outcome}` : "")],
-    ["Waiting on", `${ON_LABEL[c.waiting.on]} since ${clock(c.waiting.since, tz)}`],
+    ["Waiting on", `${c.waiting.reason === "fix_publication" || c.waiting.reason === "pr_unobserved" ? "the pull request" : ON_LABEL[c.waiting.on]} since ${clock(c.waiting.since, tz)}`],
   ];
   if (c.hold !== "none") facts.push(["Hold", c.hold === "owner" ? "waits for your decision" : `held${c.holdReason ? `: ${c.holdReason}` : ""}`]);
   if (c.rounds.review + c.rounds.fix > 0) facts.push(["Rounds", `Review ${c.rounds.review} · Fix ${c.rounds.fix} of ${c.rounds.maxFix}`]);

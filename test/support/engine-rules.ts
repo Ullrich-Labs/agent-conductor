@@ -18,8 +18,8 @@ const ROLE: Record<string, string> = { work: "worker", fix: "worker", review: "r
 const SLOT_KINDS = new Set(["work", "review", "fix", "gate"]);
 const AGENT_KINDS: AgentKind[] = ["work", "review", "fix"];
 /** Error classes of a succeeded run whose report did not move the card: a try of the step, not its end. */
-const NOT_COUNTED = new Set(["stale_commit", "same_head", "stage_moved"]);
-const GRANTS = new Set(["attempts_used:one_more", "run_failed:retry", "run_overdue:cancel_retry"]);
+const NOT_COUNTED = new Set(["stale_commit", "same_head", "stage_moved", "fix_unverified"]);
+const GRANTS = new Set(["attempts_used:one_more", "fix_not_published:rerun_fix", "run_failed:retry", "run_overdue:cancel_retry"]);
 
 function fail(rule: string, message: string): never {
   assert.fail(`${rule}: ${message}`);
@@ -72,10 +72,11 @@ export function checkState(w: World): void {
     const resolved = (kind: string, option: string) => needs.filter((n) => n.kind === kind && n.resolution === option).length;
     const runs = [...w.runs.values()].filter((r) => r.card_id === c.id);
     const fixRows = runs.filter((r) => r.kind === "fix").length;
-    if (fixRows > w.policy.max_fix_rounds + resolved("fix_rounds_used", "one_more")) fail("E14", `card ${c.id} has ${fixRows} fix runs`);
+    if (fixRows > w.policy.max_fix_rounds + resolved("fix_rounds_used", "one_more") + resolved("fix_not_published", "rerun_fix")) fail("E14", `card ${c.id} has ${fixRows} fix runs`);
     const stepStart = runs.reduce((m, r) => (r.state === "succeeded" && !NOT_COUNTED.has(r.error_class ?? "") ? Math.max(m, r.id) : m), 0);
     for (const kind of AGENT_KINDS) {
-      const tries = runs.filter((r) => r.kind === kind && r.id > stepStart).length;
+      const tries = runs.filter((r) => r.kind === kind && r.id > stepStart && !(kind === "review" &&
+        (r.error_class === "stale_commit" || r.error_class === "stage_moved"))).length;
       // A grant counts for the kind of the run its entry is about, in that run's step (needs_owner.run_id).
       const grants = needs.filter((n) => {
         if (!GRANTS.has(`${n.kind}:${n.resolution}`)) return false;
@@ -145,8 +146,7 @@ export function checkDelivery(w: World, d: Delivery, rand: () => number, full = 
     }
   }
 
-  // E14: a succeeded run whose report did not move the card is marked as a try of the step, so it does not reset
-  // the count of tries (a stale review reported again and again would otherwise launch reviews without end).
+  // E14: a succeeded run whose report did not move the card cannot reset the step budget.
   if (fact.type === "RunReported" && view.card !== null && !["done", "dropped"].includes(view.card.stage)) {
     const moved = result.changes.some((c) => c.type === "card_stage");
     for (const c of result.changes) {
@@ -243,7 +243,7 @@ export function checkPass(w: World, p: Pass, rand: () => number, full = true): v
   }
 
   // E12: no silent stall.
-  const possible = new Set(["no_free_slot", "fix_server_busy", "reviewer_server_excluded"]);
+  const possible = new Set(["no_free_slot", "fix_server_busy", "reviewer_server_excluded", "fix_publication", "pr_unobserved"]);
   for (const batch of w.batches.values()) {
     if (batch.state !== "running") continue;
     const cards = new Set([...w.members.values()].filter((m) => m.batch_id === batch.id && (m.state === "queued" || m.state === "active")).map((m) => m.card_id));

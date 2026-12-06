@@ -40,6 +40,9 @@ export interface CardRow {
   external_url: string | null;
   task_issue: string | null;
   task_pull_request: string | null;
+  fix_publication_run_id: number | null;
+  fix_publication_deadline_at: number | null;
+  owner_held: 0 | 1;
   size: CardSize | null;
   risk: CardRisk | null;
   order_key: number;
@@ -275,15 +278,16 @@ export function setCardWaitingOn(db: Db, cardId: number, waitingOn: WaitingOn, a
 export function setCardHold(
   db: Db,
   cardId: number,
-  change: { hold: CardHold; reason?: string | null; at: number; actor: string },
+  change: { hold: CardHold; reason?: string | null; owner_held?: 0 | 1; at: number; actor: string },
 ): void {
   transaction(db, () => {
     const card = requireCard(db, cardId);
     const reason = change.hold === "none" ? null : (change.reason ?? null);
-    run(db, "UPDATE card SET hold = :hold, hold_reason = :reason WHERE id = :id", {
+    run(db, "UPDATE card SET hold = :hold, hold_reason = :reason, owner_held = :ownerHeld WHERE id = :id", {
       id: cardId,
       hold: change.hold,
       reason,
+      ownerHeld: change.owner_held ?? card.owner_held,
     });
     recordEvent(db, {
       at: change.at,
@@ -306,6 +310,25 @@ export function setCardPullRequest(
     pr: fields.pr_number,
     sha: fields.head_sha,
   });
+}
+
+export interface FixPublicationDeadline {
+  card_id: number;
+  run_id: number;
+  deadline_at: number;
+}
+
+export function listFixPublicationDeadlines(db: Db): FixPublicationDeadline[] {
+  return all<FixPublicationDeadline>(db, `SELECT id AS card_id, fix_publication_run_id AS run_id,
+    fix_publication_deadline_at AS deadline_at FROM card
+    WHERE fix_publication_deadline_at IS NOT NULL ORDER BY fix_publication_deadline_at, id`);
+}
+
+export function setFixPublication(
+  db: Db, cardId: number, runId: number | null, deadline: number | null,
+): void {
+  run(db, `UPDATE card SET fix_publication_run_id = :runId, fix_publication_deadline_at = :deadline
+    WHERE id = :id`, { id: cardId, runId, deadline });
 }
 
 /** Updates the fields copied from the task source. The local link has its own writer. */

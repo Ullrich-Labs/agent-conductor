@@ -32,6 +32,7 @@ export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
   run_overdue: ["wait_longer", "cancel_retry", "cancel_hold"],
   start_unclear: ["look_again", "confirm_missing", "hold"],
   cancel_unclear: ["look_again", "treat_as_gone"],
+  fix_not_published: ["check_publication", "rerun_fix", "hold"],
   run_failed: ["retry", "hold", "drop"],
   attempts_used: ["one_more", "hold", "drop"],
   fix_rounds_used: ["one_more", "hold", "drop"],
@@ -54,12 +55,10 @@ export const LINK_OPTIONS: readonly string[] = ["merge_on_github", "change_setti
 /** Resolutions that allow one more try of a kind beyond `max_attempts`. */
 export const ATTEMPT_GRANTS: readonly (readonly [NeedKind, string])[] = [
   ["attempts_used", "one_more"],
+  ["fix_not_published", "rerun_fix"],
   ["run_failed", "retry"],
   ["run_overdue", "cancel_retry"],
 ];
-
-/** Resolutions that hold the card (hold `blocked` once no entry is open). */
-export const HOLD_RESOLUTIONS: readonly string[] = ["hold", "cancel_hold"];
 
 /** The launch key of an attempt; the same format as `launchKey` in src/db/runs.ts. */
 export function launchKey(installationId: string, cardId: number, kind: AgentKind, attempt: number): string {

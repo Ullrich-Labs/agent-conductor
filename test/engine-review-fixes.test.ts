@@ -44,6 +44,10 @@ function start(w: World, cardId: Id): RunInfo {
 function report(w: World, cardId: Id, result: unknown): void {
   const { launch_key } = openRun(w, cardId);
   w.deliver({ type: "RunReported", card_id: cardId, launch_key, result });
+  const card = w.cards.get(cardId)!;
+  if (card.stage === "review" && card.pr_number !== null && card.head_sha !== null && card.task_pull_request === null) {
+    w.deliver({ type: "PullRequestObserved", card_id: cardId, number: card.pr_number, state: "open", head_sha: card.head_sha });
+  }
 }
 
 function openNeeds(w: World, cardId: Id, kind?: string) {
@@ -198,7 +202,7 @@ test("E20: a pull request number another card has is refused without a database 
 
 // 6. E14 ------------------------------------------------------------------------------------------------------
 
-test("E14: reviews of an older commit do not reset the count of review tries", () => {
+test("E14: stale review verdicts preserve the budget and genuine failures still exhaust it", () => {
   const { w } = world();
   start(w, 1);
   report(w, 1, { pr_number: 101, head_sha: HEAD_A, summary: "done" });
@@ -210,8 +214,15 @@ test("E14: reviews of an older commit do not reset the count of review tries", (
     checkState(w);
   }
   const reviews = [...w.runs.values()].filter((r) => r.card_id === 1 && r.kind === "review");
-  assert.equal(reviews.length, w.policy.max_attempts.review);
-  assert.ok(reviews.every((r) => r.state === "succeeded" && r.error_class === "stale_commit"));
+  assert.equal(reviews.length, 7, "six stale verdicts leave the next review eligible");
+  assert.ok(reviews.slice(0, -1).every((r) => r.state === "succeeded" && r.error_class === "stale_commit"));
+  assert.equal(openNeeds(w, 1, "attempts_used").length, 0);
+  for (let i = 0; i < w.policy.max_attempts.review; i++) {
+    const review = openRun(w, 1);
+    w.deliver({ type: "StartSending", run_id: review.id });
+    w.deliver({ type: "StartRefused", run_id: review.id, error_class: "transient" });
+    w.pass();
+  }
   assert.equal(openNeeds(w, 1, "attempts_used").length, 1);
 });
 
@@ -388,24 +399,19 @@ test("pr_closed / continue_new_pr: a replacement at a new head voids the approva
   checkState(w);
 });
 
-test("continue_new_pr during review, then an approval: the card waits for a pull request, never ready_to_merge", () => {
+test("continue_new_pr during review waits for the task source to observe a replacement", () => {
   const mirror = new DbMirror();
   const { w } = world(1, 1, defaultPolicy(mirror.installationId()), mirror);
   start(w, 1);
   report(w, 1, { pr_number: 101, head_sha: HEAD_A, summary: "done" });
-  assert.equal(w.cards.get(1)!.stage, "review");
   w.deliver({ type: "PullRequestObserved", card_id: 1, number: 101, state: "closed", head_sha: HEAD_A });
   decide(w, 1, "pr_closed", "continue_new_pr");
   assert.equal(w.cards.get(1)!.pr_number, null);
+  assert.equal(want(w.cardView(1), w.policy).blocked, "pr_unobserved");
   w.pass();
-  start(w, 1);
-  report(w, 1, { verdict: "approve", reviewed_sha: HEAD_A, findings: [] });
-  const card = w.cards.get(1)!;
-  assert.equal(card.stage, "merge");
-  assert.deepEqual(openNeeds(w, 1).map((n) => n.kind), ["awaiting_pr"], "no ready_to_merge without a pull request number");
-  checkState(w);
   w.deliver({ type: "PullRequestObserved", card_id: 1, number: 202, state: "open", head_sha: HEAD_A });
-  assert.deepEqual(openNeeds(w, 1).map((n) => n.kind), ["ready_to_merge"]);
+  w.pass();
+  assert.equal(openRun(w, 1).base_sha, HEAD_A);
   checkState(w);
   mirror.compare(w);
 });

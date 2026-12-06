@@ -27,6 +27,7 @@ export type NeedsOwnerKind =
   | "run_overdue"
   | "start_unclear"
   | "cancel_unclear"
+  | "fix_not_published"
   | "run_failed"
   | "attempts_used"
   | "fix_rounds_used"
@@ -41,6 +42,8 @@ export type OwnerDecisionOption =
   | "wait_longer"
   | "cancel_and_retry"
   | "cancel_and_hold"
+  | "check_publication"
+  | "rerun_fix"
   | "look_again"
   | "confirm_gone"
   | "hold"
@@ -97,6 +100,9 @@ export interface CardSnapshot {
   readonly holdReason: string | null;
   readonly prNumber: number | null;
   readonly headSha: string | null;
+  readonly observedPr?: readonly [number, ObservedPrState, string] | null;
+  readonly fixPublication?: { readonly runId: number; readonly deadlineAt: number | null } | null;
+  readonly ownerHeld?: 0 | 1;
   readonly orderKey: number;
   readonly closedAt: number | null;
 }
@@ -124,6 +130,7 @@ export interface RunSnapshot {
   readonly nudges: number;
   readonly lastObservationId: string | null;
   readonly errorClass: string | null;
+  readonly result?: unknown;
 }
 
 export interface FindingSnapshot {
@@ -435,6 +442,8 @@ export type Fact =
   | CancelConfirmedFact
   | DeadlinePassedFact
   | PullRequestObservedFact
+  | { readonly kind: "FixPublicationDeadlinePassed"; readonly cardId: number; readonly runId: number; readonly deadlineAt: number }
+  | { readonly kind: "ReleaseHold"; readonly cardId: number; readonly userId: number }
   | TaskChangedFact
   | OwnerDecisionFact
   | BatchCommandFact
@@ -482,6 +491,7 @@ export interface UpdateRunChange {
   readonly cancelRequestedAt?: number | null;
   readonly externalRef?: string | null;
   readonly nudgeObservationId?: string | null;
+  readonly errorClass?: string | null;
 }
 
 export interface MoveCardStageChange {
@@ -495,6 +505,7 @@ export interface MoveCardStageChange {
 
 export interface SetCardHoldChange {
   readonly kind: "set_card_hold";
+  readonly ownerHeld?: 0 | 1;
   readonly cardId: number;
   readonly hold: CardHold;
   readonly reason: string | null;
@@ -601,6 +612,8 @@ export type Change =
   | MoveCardStageChange
   | SetCardHoldChange
   | SetCardPullRequestChange
+  | { readonly kind: "observe_pull_request"; readonly cardId: number; readonly observedPr: NonNullable<CardSnapshot["observedPr"]> }
+  | { readonly kind: "set_fix_publication"; readonly cardId: number; readonly fixPublication: CardSnapshot["fixPublication"] }
   | SetCardDependenciesChange
   | AddFindingChange
   | MarkFindingFixedChange

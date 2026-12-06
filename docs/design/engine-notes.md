@@ -39,21 +39,17 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
 
 ## Rules settled here
 
-- **`max_attempts` counts the tries of a kind in the current step:** since the card's last succeeded run that moved
-  it. The `attempt` column numbers every row of a kind and must be unique (data model), so a review in fix round 3
-  has attempt 4; counting rows would stop the third fix round at the default of 2. A succeeded run whose report did
-  not move the card gets an error class (`stale_commit`: a verdict for an older commit; `same_head`: a fix without
-  a new head; `stage_moved`: the card had left the run's stage) and does not end the step. Otherwise an agent
-  reporting an old commit again and again would get reviews without end (review finding E14). No schema change:
-  `error_class` is free text.
-- **Fix rounds are all `fix` rows (section 5).** A fix retry therefore also needs a free round, or
-  `fix_rounds_used` opens, so E14 holds for rows.
-- **Owner decisions that allow one more try** (`attempts_used`/`one_more`, `run_failed`/`retry`,
-  `run_overdue`/`cancel_retry`) count only for their run kind and step. `need_open` carries `run_id`, stored in
-  `needs_owner.run_id`: the failed or overdue run, or the last try for `attempts_used`. A grant counts for that
-  run's kind while the run is newer than the step's start. An entry without a run counts for every kind and step.
-- **The "hold" options leave hold `blocked`** once no entry is open (now-screen open point 6). Nothing releases
-  hold `blocked` in slice 1 except drop or removal from the batch. **Needs a release fact; owner decision.**
+- **`max_attempts` counts tries in the current step.** The run's `attempt` number is unique across the card's entire
+  history for its kind. Review rows classified as `stale_commit` or `stage_moved` preserve history and consume
+  no review allowance. Same-head and unverified fixes consume an attempt and a fix round until a verified fix
+  ends the step.
+- **Fix publication** stores the successful fix's run id and deadline on the card. The loop uses its regular
+  deadline timer and retry path. Fresh task-source observations and the persisted last observation let either
+  event order confirm the publication. The run row keeps the reported commit.
+- **Owner grants** count for the kind and step of the named run. The publication entry's rerun option also
+  permits one more fix round.
+- **Explicit holds** persist while another entry is open. A release clears the explicit hold in `apply`;
+  scheduling still uses the current stage and its existing limits.
 - **`remove_dependency` waives exactly the dropped dependencies its `blocked` entry names** (`dependency_ids`,
   stored with the entry and fixed; `dependency_waive` sets `card_dependency.waived_at` once). A dependency dropped
   later, also in the same millisecond or after the clock went back, is not named and opens a new entry (second
@@ -121,8 +117,8 @@ Code: `src/engine/` (entry points in `src/engine/index.ts`, shapes in `src/engin
   `ready_to_merge` again (review finding H1).
 - **E5 excludes the server of the latest `work` or `fix` run with a server, whatever its outcome.**
 - **Error classes:** `refused_transient`, `refused_permanent`, `not_found`, `errored`, `gone`, `no_report`,
-  `not_sent` (a reserved run that timed out), `pr_conflict`; on succeeded runs that did not move the card, keeping
-  the step's budget of tries: `stale_commit`, `same_head`, `stage_moved`.
+  `not_sent` (a reserved run that timed out), and `pr_conflict`. Succeeded runs that did not move the card retain
+  their step through `stale_commit`, `stage_moved`, `same_head` or `fix_unverified`.
 
 ## Tests
 

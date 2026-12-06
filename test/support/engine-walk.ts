@@ -112,7 +112,7 @@ function key(w: World, dependency: boolean): string {
     const held = needs.some((n) => n.resolved_at !== null && (n.resolution === "hold" || n.resolution === "cancel_hold")) ? 1 : 0;
     const grants = needs.filter((n) => n.resolved_at !== null && GRANTING.has(`${n.kind}:${n.resolution}`) && n.kind !== "fix_rounds_used").length;
     const fixGrants = needs.filter((n) => n.resolved_at !== null && n.kind === "fix_rounds_used" && n.resolution === "one_more").length;
-    const head = `${c.pr_number === null ? 0 : 1}${c.head_sha === null ? 0 : 1}`;
+    const head = `${c.pr_number === null ? 0 : 1}${c.head_sha === null ? 0 : 1}${c.task_pull_request === JSON.stringify([c.pr_number, "open", c.head_sha]) ? 1 : 0}${c.fix_publication_run_id == null ? 0 : c.fix_publication_deadline_at == null ? 1 : 2}`;
     const kind = c.stage === "review" ? "review" : c.stage === "fix" ? "fix" : c.stage === "merge" ? "" : "work";
     // Tries and owner grants of the current step, as the engine counts them (E14).
     const view = { runs, needs } as unknown as View;
@@ -205,6 +205,13 @@ function moves(w: World, opts: WalkOptions): Move[] {
     const head = c.head_sha ?? HEADS[0]!;
     out.push({ fact: { type: "PullRequestObserved", card_id: c.id, number: prNumber, state: "merged", head_sha: head } });
     out.push({ fact: { type: "TaskChanged", card_id: c.id, closed: true } });
+    if (c.stage === "review" && c.pr_number !== null && c.task_pull_request !== JSON.stringify([c.pr_number, "open", head])) {
+      out.push({ fact: { type: "PullRequestObserved", card_id: c.id, number: prNumber, state: "open", head_sha: head } });
+    }
+    if (c.fix_publication_run_id != null && c.fix_publication_deadline_at != null) {
+      const pending = w.runs.get(c.fix_publication_run_id)!;
+      out.push({ fact: { type: "PullRequestObserved", card_id: c.id, number: prNumber, state: "open", head_sha: pending.head_sha! } });
+    }
     if (c.stage === "merge" && c.pr_number !== null) {
       out.push({ fact: { type: "PullRequestObserved", card_id: c.id, number: prNumber, state: "open", head_sha: other(c.head_sha) } });
       // Closed at a new head: the approval is void (E17).

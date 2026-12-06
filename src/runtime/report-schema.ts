@@ -15,6 +15,7 @@ interface ReportEnvelope {
   readonly launch_key: string;
 }
 
+/** A work or fix report names the pushed head. The task source supplies independent publication evidence. */
 export type AgentReport = ReportEnvelope & (
   | { readonly role: "work"; readonly status: "done"; readonly result: WorkResult }
   | { readonly role: "review"; readonly status: "done"; readonly result: ReviewResult }

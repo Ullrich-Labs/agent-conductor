@@ -416,6 +416,9 @@ test("E20: full card lifecycle (work -> review changes -> fix -> review approve 
       "work-reported",
     );
 
+    runStepWithDb(world, dbCtx, { kind: "card", id: 1 },
+      { kind: "PullRequestObserved", cardId: 1, prNumber: 12, state: "open", headSha: "sha-1" }, 2_050, policy, "work-observed");
+
     // 2. Grant review & request changes
     runPassWithDb(world, dbCtx, 2_100, policy, "review1-grant");
     const r2 = world.runs.get(2)!;
@@ -449,6 +452,9 @@ test("E20: full card lifecycle (work -> review changes -> fix -> review approve 
       policy,
       "fix-reported",
     );
+
+    runStepWithDb(world, dbCtx, { kind: "card", id: 1 },
+      { kind: "PullRequestObserved", cardId: 1, prNumber: 12, state: "open", headSha: "sha-2" }, 4_050, policy, "fix-observed");
 
     // 4. Grant review #2 & approve sha-2 -> merge
     runPassWithDb(world, dbCtx, 4_100, policy, "review2-grant");

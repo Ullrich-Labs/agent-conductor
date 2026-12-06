@@ -90,6 +90,8 @@ export interface Waiting {
 
 export type WaitReason =
   | "none"
+  | "fix_publication"
+  | "pr_unobserved"
   | "agent_working"
   | "run_starting"
   | "run_unclear"
@@ -161,7 +163,7 @@ export interface Finding {
 }
 
 export interface CardAction {
-  kind: "open_issue" | "open_pr" | "open_agent" | "remove_from_batch";
+  kind: "open_issue" | "open_pr" | "open_agent" | "remove_from_batch" | "release_hold";
   label: string;
   href: string | null;
   enabled: boolean;
@@ -170,7 +172,7 @@ export interface CardAction {
 
 export type NeedKind =
   | "ready_to_merge" | "run_overdue" | "start_unclear" | "cancel_unclear" | "run_failed"
-  | "attempts_used" | "fix_rounds_used" | "pr_closed" | "blocked" | "cannot_place" | "batch_stuck"
+  | "fix_not_published" | "attempts_used" | "fix_rounds_used" | "pr_closed" | "blocked" | "cannot_place" | "batch_stuck"
   | "awaiting_pr" | "task_closed" | "task_issue_access" | "delivery_unclear" | "label_delivery_unclear"
   | "report_application_failed" | "processing_failed";
 

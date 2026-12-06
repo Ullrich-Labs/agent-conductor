@@ -123,6 +123,11 @@ in-memory transport exercises the adapter. A live transport needs to provide the
 
 ## Engine and HTTP wiring
 
+A work run pushes its commit to the work branch used for the pull request. A fix run pushes its
+commit to the head branch of the card's pull request. Both report the full pushed commit SHA as
+`head_sha` and report blocked if they cannot publish. The report records what the worker claims.
+The task source confirms the PR head independently before review can start.
+
 Mount `createAgentReports(...).route` as the `bearerPost` option of the authenticated HTTP
 listener. The sample server serves sample app data. The runtime's result reader can use
 `createAgentReports(...).result` directly.

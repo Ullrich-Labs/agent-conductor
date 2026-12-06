@@ -6,11 +6,15 @@ import test, { type TestContext } from "node:test";
 import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
 import {
   acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getNeedsOwner, getOpenRun, getRun, getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listOpenNeedsOwner, listOutboxInState,
-  listOwnerActions, moveOutbox, openDatabase, putSecret, readTransaction, reserveRun, setCardWaitingOn, transitionRun, writeSettingValue, type Db,
+  listCardRuns, listOwnerActions, moveOutbox, openDatabase, openNeedsOwner, putSecret, readTransaction, recordEvent, reserveRun, setCardHold,
+  setCardPullRequest, setCardStage, setCardWaitingOn, transitionRun, writeSettingValue, type Db,
 } from "../src/db/index.ts";
+import { updateCardTaskPullRequest } from "../src/db/task-source.ts";
 import { acquireLoopOwner } from "../src/db/loop-owner.ts";
 import { createConfiguredApp } from "../src/index.ts";
 import { createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, type RuntimeStart } from "../src/runtime/index.ts";
+import { applyFact } from "../src/loop/facts.ts";
+import { defaultPolicy } from "../src/engine/index.ts";
 import { applyOps } from "../src/now/apply.ts";
 import type { NowSnapshot, StreamMessage } from "../src/now/contract.ts";
 import { checkSnapshot } from "./fixtures/now/rules.ts";
@@ -765,6 +769,67 @@ test("enabling the only worker in Settings clears cannot_place and starts the ca
   assert.equal(getOpenRun(f.db, f.card)?.state, "running");
 });
 
+test("E22: release a legacy attempt-limit hold after the fix is published by hand", async (t) => {
+  const f = engineServer(t);
+  const legacyHead = "1".repeat(40);
+  const fixHead = "2".repeat(40);
+  const cardId = f.card;
+  const path = `/api/cards/${cardId}/command`;
+  const url = "/api/now";
+  const operator = session(f.db, "test-operator", "operator", FIXED_CLOCK);
+  const viewer = session(f.db, "test-viewer", "viewer", FIXED_CLOCK);
+  const command = { command: "release_hold" };
+  f.app.write(() => {
+    setCardPullRequest(f.db, cardId, { pr_number: 1, head_sha: fixHead });
+    updateCardTaskPullRequest(f.db, cardId, JSON.stringify([1, "open", legacyHead]));
+    const fix = reserveRun(f.db, { card_id: cardId, kind: "fix", base_sha: legacyHead, deadline_at: FIXED_CLOCK }, FIXED_CLOCK);
+    transitionRun(f.db, fix.id, "starting", FIXED_CLOCK, "test");
+    transitionRun(f.db, fix.id, "succeeded", FIXED_CLOCK, "test", { head_sha: fixHead, result: { head_sha: fixHead, addressed: [] } });
+    setCardStage(f.db, cardId, { stage: "review", waiting_on: "owner", at: FIXED_CLOCK, actor: "test" });
+    setCardHold(f.db, cardId, { hold: "owner", reason: "attempts_used", at: FIXED_CLOCK, actor: "test" });
+    for (let i = 0; i < 4; i++) {
+      const run = reserveRun(f.db, { card_id: cardId, kind: "review", base_sha: fixHead, deadline_at: FIXED_CLOCK }, FIXED_CLOCK);
+      transitionRun(f.db, run.id, "starting", FIXED_CLOCK, "test");
+      transitionRun(f.db, run.id, "succeeded", FIXED_CLOCK, "test", { head_sha: legacyHead, error_class: "stale_commit" });
+    }
+  });
+  const cause = recordEvent(f.db, { at: FIXED_CLOCK, kind: "need.opened", card_id: cardId, actor: "test" });
+  const entry = openNeedsOwner(f.db, {
+    card_id: cardId, kind: "attempts_used", reason: "Review attempts used up", cause_event_id: cause, options: ["one_more", "hold", "drop"],
+  }, FIXED_CLOCK);
+  const snapshot = async (actor: typeof operator) => (await dispatch(f.app.handler, url, actor)).json<NowSnapshot>();
+  assert.match((await snapshot(operator)).needs.find((need) => need.id === entry)!.summary, /Release hold/);
+  assert.equal((await f.post(path, command)).statusCode, 409, "an open entry must be decided first");
+  assert.equal((await f.post(`/api/needs/${entry}/decide`, { optionId: "hold" })).statusCode, 202);
+  assert.equal((await f.post(`/api/batches/${f.batch}/command`, { command: "start" })).statusCode, 202);
+  await f.app.start();
+  const observePublishedFix = () => f.app.write(() => { applyFact(f.db, {
+    type: "PullRequestObserved", card_id: cardId, number: 1, state: "open", head_sha: fixHead,
+  }, FIXED_CLOCK, defaultPolicy("test"), "github"); });
+  observePublishedFix();
+  await f.settle();
+  assert.equal(getOpenRun(f.db, cardId), undefined);
+  const releaseAction = (s: NowSnapshot) => s.cards.find((card) => card.id === cardId)?.detail.actions.find((a) => a.kind === "release_hold");
+  assert.equal(releaseAction(await snapshot(operator))?.enabled, true);
+  assert.equal(releaseAction(await snapshot(viewer))?.enabled, false);
+  assert.equal((await dispatch(f.app.handler, path, { ...viewer, method: "POST", body: command })).statusCode, 403);
+  assert.equal((await dispatch(f.app.handler, path, { ...operator, method: "POST", body: command, headers: { origin: "null" } })).statusCode, 403);
+  assert.equal((await dispatch(f.app.handler, path, { ...operator, method: "POST", body: command })).statusCode, 202);
+  observePublishedFix();
+  await f.settle();
+  assert.equal((await f.post(path, command)).statusCode, 409);
+  assert.equal(getCard(f.db, cardId)?.hold, "none");
+  assert.equal(getOpenRun(f.db, cardId)?.base_sha, fixHead);
+  const runs = listCardRuns(f.db, cardId);
+  assert.equal(runs.filter((run) => run.kind === "fix").length, 1);
+  assert.equal(runs.filter((run) => run.kind === "review").length, 5);
+  assert.equal(releaseAction(await snapshot(operator)), undefined);
+  const action = listOwnerActions(f.db, cardId).find(({ kind }) => kind === "card.hold_released")!;
+  assert.equal(action.user_id, operator.id);
+  assert.match(action.detail!, /resume.*existing limits/);
+  assert.equal(getNeedsOwner(f.db, entry)?.resolution, "hold");
+});
+
 test("the live scheduler requires owner approval for a project's first fix when its limit is zero", async (t) => {
   const f = engineServer(t);
   writeSettingValue(f.db, `project.${f.project}.rules`, {
@@ -775,6 +840,10 @@ test("the live scheduler requires owner approval for a project's first fix when 
   await f.settle();
   const sha = "4".repeat(40);
   await f.report({ pr_number: 4, head_sha: sha, summary: "Ready for review" });
+  f.app.write(() => { applyFact(f.db, {
+    type: "PullRequestObserved", card_id: f.card, number: 4, state: "open", head_sha: sha,
+  }, FIXED_CLOCK, { ...defaultPolicy("test"), max_fix_rounds: 0 }, "github"); });
+  await f.settle();
   assert.equal(getOpenRun(f.db, f.card)?.kind, "review");
   await f.report({ verdict: "changes", reviewed_sha: sha, findings: [{ severity: "major", title: "Fix this" }] });
   const need = listOpenNeedsOwner(f.db).find((entry) => entry.kind === "fix_rounds_used")!;

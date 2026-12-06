@@ -1,5 +1,5 @@
 import { getNeedsOwner, recordEvent, recordOwnerAction, type Db } from "../db/index.ts";
-import { apply, LINK_OPTIONS, type BatchCommand, type OwnerDecision } from "../engine/index.ts";
+import { apply, LINK_OPTIONS, type BatchCommand, type OwnerDecision, type ReleaseHold } from "../engine/index.ts";
 import { readBoardRows } from "./board-rows.ts";
 import { isId, refuse } from "./command-error.ts";
 import { notifyDependents } from "../loop/facts.ts";
@@ -38,7 +38,12 @@ export function batchCommand(db: Db, id: number, body: Body, userId: number, at:
   applyCommand(db, fact, cardId, id, userId, at);
 }
 
-function applyCommand(db: Db, fact: BatchCommand | OwnerDecision, cardId: number | undefined,
+export function cardCommand(db: Db, id: number, body: Body, userId: number, at: number): void {
+  if (body.command !== "release_hold") refuse(400, "Unknown card command.", "command");
+  applyCommand(db, { type: "ReleaseHold", card_id: id, user_id: userId }, id, undefined, userId, at);
+}
+
+function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold, cardId: number | undefined,
   batchId: number | undefined, userId: number, at: number): void {
   const rows = readBoardRows(db);
   const view = rows.view(cardId, batchId);
@@ -54,8 +59,10 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision, cardId: number
   const decision = fact.type === "OwnerDecision";
   const kind = decision
     ? (result.changes.some((change) => change.type === "cancel_retry") ? "need.retry_requested" : "need.resolved")
-    : `batch.${fact.command}`;
-  const detail = decision ? { option: fact.option } : { batch_id: fact.batch_id };
+    : fact.type === "ReleaseHold" ? "card.hold_released" : `batch.${fact.command}`;
+  const detail = decision ? { option: fact.option }
+    : fact.type === "ReleaseHold" ? { reason: "Owner requested to resume the card within its existing limits." }
+      : { batch_id: fact.batch_id };
   recordOwnerAction(db, { user_id: userId, kind, card_id: cardId,
     needs_owner_id: decision ? fact.need_id : null, at, detail });
   recordEvent(db, { at, kind, card_id: cardId, actor, data: detail });

@@ -2,11 +2,11 @@ import { JSON_BODY_LIMIT } from "../auth/index.ts";
 import { REPORT_ITEM_LIMIT, REPORT_VERSION, type AgentReportRole } from "./report-schema.ts";
 
 const DONE_RESULT = {
-  work: "Set result to pr_number (positive integer), head_sha (full commit hash), and summary (up to 2048 UTF-8 bytes).",
+  work: "After pushing the commit to the work branch used by the pull request, set result to pr_number (positive integer), head_sha (full pushed commit hash), and summary (up to 2048 UTF-8 bytes). Report blocked if you cannot publish.",
   review: `Set result to verdict (approve or changes), reviewed_sha (full commit hash), and findings
 (an array of up to ${REPORT_ITEM_LIMIT} items with severity blocker, major, minor, or nit, a title, and optional location).
 Each title or location is at most 512 UTF-8 bytes.`,
-  fix: `Set result to head_sha (full commit hash) and addressed (up to ${REPORT_ITEM_LIMIT} distinct finding IDs supplied in the task).`,
+  fix: `After pushing the commit to the head branch of the card’s pull request, set result to head_sha (full pushed commit hash) and addressed (up to ${REPORT_ITEM_LIMIT} distinct finding IDs supplied in the task). Report blocked if you cannot publish.`,
 } satisfies Record<AgentReportRole, string>;
 
 export const REPORT_COMMAND = `import {readFileSync} from "node:fs";

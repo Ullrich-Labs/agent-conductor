@@ -471,6 +471,7 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
           externalRef: change.externalRef !== undefined ? change.externalRef : existing.externalRef,
           headSha: change.headSha !== undefined ? change.headSha : existing.headSha,
           errorClass: change.errorClass !== undefined ? change.errorClass : existing.errorClass,
+          result: change.result,
           slotId: closing ? null : existing.slotId,
         };
         world.runs.set(existing.id, next);
@@ -493,6 +494,7 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
           cancelRequestedAt:
             change.cancelRequestedAt !== undefined ? change.cancelRequestedAt : existing.cancelRequestedAt,
           externalRef: change.externalRef !== undefined ? change.externalRef : existing.externalRef,
+          errorClass: change.errorClass !== undefined ? change.errorClass : existing.errorClass,
           nudges: nudged ? existing.nudges + 1 : existing.nudges,
           lastObservationId: nudged ? change.nudgeObservationId! : existing.lastObservationId,
         });
@@ -512,6 +514,7 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
         world.cards.set(existing.id, {
           ...existing,
           hold: change.hold,
+          ownerHeld: change.ownerHeld ?? existing.ownerHeld,
           holdReason: change.hold === "none" ? null : change.reason,
         });
         break;
@@ -524,6 +527,16 @@ export function foldChanges(world: World, changes: readonly Change[], now: numbe
           prNumber: change.prNumber,
           headSha: change.headSha,
         });
+        break;
+      }
+      case "observe_pull_request": {
+        const existing = world.cards.get(change.cardId)!;
+        world.cards.set(existing.id, { ...existing, observedPr: change.observedPr });
+        break;
+      }
+      case "set_fix_publication": {
+        const existing = world.cards.get(change.cardId)!;
+        world.cards.set(existing.id, { ...existing, fixPublication: change.fixPublication });
         break;
       }
       case "set_card_dependencies": {
@@ -947,8 +960,14 @@ export function assertE12NoSilentStall(
     const hasOpenNeedsOwner =
       openNeedsOwnerForBatch(world, batch.id).length > 0 ||
       unfinished.some((m) => openNeedsOwnerForCard(world, m.cardId).length > 0);
+    const waitingForSource = unfinished.some(({ cardId }) => {
+      const card = world.cards.get(cardId)!;
+      return card.fixPublication?.deadlineAt != null ||
+        (card.stage === "review" && (card.observedPr?.[1] !== "open" ||
+          card.observedPr?.[0] !== card.prNumber || card.observedPr?.[2] !== card.headSha));
+    });
     assert.ok(
-      hasOpenRunWithDeadline || hadGrant || hasOpenNeedsOwner,
+      hasOpenRunWithDeadline || hadGrant || hasOpenNeedsOwner || waitingForSource,
       `E12 (${context}): running batch ${batch.id} silently stalled (unfinished=${unfinished.length}, openRuns=${openRuns.length}, needsOwner=0, grants=0)`,
     );
   }
@@ -1015,9 +1034,14 @@ export function assertE13StageTransition(
       assert.ok(policy.gateEnabled, `E13 (${context}): gate->merge while gateEnabled=false`);
       return;
     case "fix->review":
-      assert.equal(fact.kind, "RunReported", `E13 (${context}): fix->review on ${fact.kind}`);
-      assert.equal(fact.result.kind, "fix");
-      assert.ok(fact.result.headSha !== "" && fact.result.headSha !== cardBefore.headSha);
+      if (fact.kind === "RunReported") {
+        assert.equal(fact.result.kind, "fix");
+        assert.deepEqual(cardBefore.observedPr, [cardBefore.prNumber, "open", fact.result.headSha]);
+      } else {
+        assert.equal(fact.kind, "PullRequestObserved", `E13 (${context}): fix->review on ${fact.kind}`);
+        assert.ok(fact.state === "open" || fact.state === "closed");
+        assert.ok(cardBefore.fixPublication);
+      }
       return;
     // Allowed backward transitions (exactly three!)
     case "review->fix": {
@@ -1058,13 +1082,13 @@ export function assertE14Limits(world: World, policy: Policy, context = ""): voi
     for (const kind of ["work", "review", "fix"] as const) {
       let streak = 0;
       for (const r of cardRuns) {
-        if (r.kind !== kind) continue;
+        if (r.kind !== kind || (kind === "review" && (r.errorClass === "stale_commit" || r.errorClass === "stage_moved"))) continue;
         streak++;
         assert.ok(
           streak <= policy.maxAttempts,
           `E14 (${context}): card ${card.id} had ${streak} attempts of ${kind} in one step > maxAttempts (${policy.maxAttempts})`,
         );
-        if (r.state === "succeeded") streak = 0;
+        if (r.state === "succeeded" && r.errorClass == null) streak = 0;
       }
     }
   }

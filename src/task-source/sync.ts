@@ -92,8 +92,8 @@ export async function syncProjectTasks(
     }
     const observePull = (card: CardRow, pull: TaskPullRequest) => {
       const observation = JSON.stringify([pull.number, pull.state, pull.headSha]);
-      if (card.task_pull_request === observation) return;
-      updateCardTaskPullRequest(db, card.id, observation);
+      if (card.task_pull_request === observation && (applyFact === undefined || card.head_sha === pull.headSha)) return;
+      if (applyFact === undefined) updateCardTaskPullRequest(db, card.id, observation);
       report({ kind: "PullRequestObserved", cardId: card.id, ...pull });
     };
     for (const pull of batch.pullRequests) {

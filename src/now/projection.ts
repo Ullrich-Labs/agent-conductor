@@ -50,6 +50,7 @@ export interface WCard {
   stage: Stage;
   hold: Hold;
   holdReason: string | null;
+  canReleaseHold?: boolean;
   reason: WaitReason;
   waitingOn?: WaitingOn;
   stageSince?: Ms;
@@ -120,6 +121,7 @@ export interface NowFacts {
 
 const WAITING_ON: Record<WaitReason, WaitingOn> = {
   owner_decision: "owner", held: "owner",
+  fix_publication: "merge", pr_unobserved: "merge",
   cancel_pending: "agent", run_unclear: "agent", run_starting: "agent", agent_working: "agent",
   dependency_open: "dependency",
   not_in_batch: "slot", batch_draft: "slot", batch_paused: "slot", batch_limit: "slot",
@@ -133,6 +135,8 @@ export function waitingOnFor(reason: WaitReason): WaitingOn {
 
 function defaultWaitText(card: WCard, run: WRun | null): string {
   switch (card.reason) {
+    case "fix_publication": return "Waiting for the pull request to show the reported fix commit.";
+    case "pr_unobserved": return "Waiting to confirm the pull request head before review.";
     case "agent_working":
       return run?.kind === "review" ? "A second agent is reviewing the pull request."
         : run?.kind === "fix" ? "The agent is fixing the review findings."
@@ -181,6 +185,7 @@ const NEED_OPTIONS: Record<NeedKind, string[]> = {
   run_overdue: ["wait_longer", "cancel_retry", "cancel_hold"],
   start_unclear: ["look_again", "confirm_missing", "hold"],
   cancel_unclear: ["look_again", "treat_as_gone"],
+  fix_not_published: ["check_publication", "rerun_fix", "hold"],
   run_failed: ["retry", "hold", "drop"],
   attempts_used: ["one_more", "hold", "drop"],
   fix_rounds_used: ["one_more", "hold", "drop"],
@@ -213,9 +218,11 @@ function optionLabel(kind: NeedKind, id: string): string {
     case "cancel_hold": return "Cancel and hold";
     case "look_again": return "Look again";
     case "confirm_missing": return "It did not start: start again";
-    case "hold": return "Hold the card";
+    case "hold": return kind === "fix_not_published" ? "Hold" : "Hold the card";
     case "treat_as_gone": return "Release after you confirm the worker stopped";
     case "retry": return "Retry";
+    case "check_publication": return "I published it, check again";
+    case "rerun_fix": return "Run the fix again";
     case "drop": return "Drop the card";
     case "one_more": return kind === "fix_rounds_used" ? "Allow one more fix round" : "Allow one more attempt";
     case "continue_new_pr": return "Continue with a new pull request";
@@ -359,6 +366,9 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
       actions.push({ kind: "remove_from_batch", label: "Remove from batch", href: null, enabled: viewerMayAct,
         disabledText: deniedText });
     }
+    if (card.canReleaseHold && needIds.length === 0) {
+      actions.push({ kind: "release_hold", label: "Release hold", href: null, enabled: viewerMayAct, disabledText: deniedText });
+    }
     cards.push({
       id: card.id, projectId: card.projectId, key: keyOf(card), title: card.title, url: issueUrl(card),
       externalUrl: card.externalUrl, size: card.size, risk: card.risk, lane, stage: card.stage,
@@ -455,7 +465,10 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
     return {
       id: n.id, kind: n.kind, cardId: n.cardId, batchId: n.batchId, openedAt: n.openedAt,
       title: card ? `${keyOf(card)} ${card.title}` : batchById(n.batchId!).name,
-      summary: n.summary, options, stuck,
+      summary: (n.kind === "attempts_used" || n.kind === "fix_rounds_used") && !n.summary.includes("Release hold")
+        ? `${n.summary.replace(/\.$/, "")}. If you choose Hold, use Release hold on the card to resume within the existing limits.`
+        : n.summary,
+      options, stuck,
     };
   });
 

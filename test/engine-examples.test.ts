@@ -49,6 +49,8 @@ function mkCard(overrides: Partial<CardInfo> = {}): CardInfo {
     head_sha: null,
     order_key: 0,
     waiting_on: "agent",
+    task_pull_request: overrides.pr_number == null || overrides.head_sha == null ? null
+      : JSON.stringify([overrides.pr_number, "open", overrides.head_sha]),
     ...overrides,
   };
 }
@@ -485,10 +487,13 @@ test("section 5: fix targets worker agent with open findings; new head moves to 
   assert.ok(sameHead.changes.some((c) => c.type === "run_state" && c.to === "succeeded"));
   assert.ok(!sameHead.changes.some((c) => c.type === "card_stage"));
 
-  // New head commit marks findings fixed, updates PR head, and moves to review
-  const newHead = apply(vFix, reportFact(fixRun, { head_sha: SHA2, addressed: [30] }), T0, POLICY);
+  const pending = apply(vFix, reportFact(fixRun, { head_sha: SHA2, addressed: [30] }), T0, POLICY);
+  assert.ok(pending.changes.some((c) => c.type === "fix_publication" && c.run_id === fixRun.id));
+  assert.ok(!pending.changes.some((c) => c.type === "card_stage" || c.type === "finding_fixed"));
+
+  const observed = mkView({ ...vFix, card: mkCard({ stage: "fix", pr_number: 77, head_sha: SHA2 }) });
+  const newHead = apply(observed, reportFact(fixRun, { head_sha: SHA2, addressed: [30] }), T0, POLICY);
   assert.ok(newHead.changes.some((c) => c.type === "finding_fixed" && c.finding_id === 30 && c.fix_run_id === fixRun.id));
-  assert.ok(newHead.changes.some((c) => c.type === "card_pr" && c.head_sha === SHA2));
   assert.ok(newHead.changes.some((c) => c.type === "card_stage" && c.from === "fix" && c.to === "review"));
 });
 
@@ -652,7 +657,7 @@ test("section 5: every 'needs you' entry kind opens with recommended option firs
   assert.ok(stuck.changes.some((c) => c.type === "need_open" && c.kind === "batch_stuck" && c.batch_id === 1 && c.card_id === null));
 
   // Deduplication: a second cause of the same open entry kind adds nothing
-  const dup = apply(vPrClosed, { type: "PullRequestObserved", card_id: 1, number: 77, state: "closed", head_sha: SHA1 }, T0, POLICY);
+  const dup = apply({ ...vPrClosed, card: { ...vPrClosed.card!, task_pull_request: JSON.stringify([77, "closed", SHA1]), waiting_on: "owner" } }, { type: "PullRequestObserved", card_id: 1, number: 77, state: "closed", head_sha: SHA1 }, T0, POLICY);
   assert.equal(dup.changes.length, 0);
 });
 

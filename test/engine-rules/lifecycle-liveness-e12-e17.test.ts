@@ -161,6 +161,9 @@ test("E13: happy forward path and all three allowed backward moves (review->fix,
   );
   assert.equal(world.cards.get(1)!.stage, "review");
 
+  applyFactToWorld(world, { kind: "card", id: 1 },
+    { kind: "PullRequestObserved", cardId: 1, prNumber: 7, state: "open", headSha: "sha-1" }, 2_000, DEFAULT_POLICY);
+
   // review -> fix (verdict changes)
   runSchedulerPass(world, 2_100, DEFAULT_POLICY);
   const r2 = world.runs.get(2)!;
@@ -196,6 +199,9 @@ test("E13: happy forward path and all three allowed backward moves (review->fix,
     4_000,
     DEFAULT_POLICY,
   );
+  assert.equal(world.cards.get(1)!.stage, "fix");
+  applyFactToWorld(world, { kind: "card", id: 1 },
+    { kind: "PullRequestObserved", cardId: 1, prNumber: 7, state: "open", headSha: "sha-2" }, 4_050, DEFAULT_POLICY);
   assert.equal(world.cards.get(1)!.stage, "review");
 
   // review -> merge (approve for current head sha-2)
@@ -418,6 +424,9 @@ test("E14: without owner decision a card never exceeds max_fix_rounds and opens 
     policy,
   );
 
+  applyFactToWorld(world, { kind: "card", id: 1 },
+    { kind: "PullRequestObserved", cardId: 1, prNumber: 5, state: "open", headSha: "sha-0" }, now, policy);
+
   // Run maxFixRounds (2) full review(changes) -> fix cycles
   for (let round = 1; round <= 2; round++) {
     runSchedulerPass(world, (now += 100), policy);
@@ -455,6 +464,9 @@ test("E14: without owner decision a card never exceeds max_fix_rounds and opens 
       (now += 100),
       policy,
     );
+    assert.equal(world.cards.get(1)!.stage, "fix");
+    applyFactToWorld(world, { kind: "card", id: 1 },
+      { kind: "PullRequestObserved", cardId: 1, prNumber: 5, state: "open", headSha: `sha-${round}` }, now, policy);
     assert.equal(world.cards.get(1)!.stage, "review");
   }
 
@@ -934,6 +946,8 @@ test("E17: head commit updated mid-review prevents the in-flight approval for th
     DEFAULT_POLICY,
   );
 
+  applyFactToWorld(world, { kind: "card", id: 1 },
+    { kind: "PullRequestObserved", cardId: 1, prNumber: 7, state: "open", headSha: "sha-1" }, 1_500, DEFAULT_POLICY);
   // Start review on sha-1
   runSchedulerPass(world, 2_000, DEFAULT_POLICY);
   const rev1 = world.runs.get(2)!;

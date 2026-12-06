@@ -251,9 +251,13 @@ export class EngineLoop {
 
       for (const lane of LANES) this.#startSender(lane, at);
       const open = db.listOpenRuns(this.#db);
-      const openIds = new Set(open.map((run) => run.id));
+      const publication = db.listFixPublicationDeadlines(this.#db);
+      const openIds = new Set([...open.map((run) => run.id), ...publication.map((wait) => wait.run_id)]);
       for (const id of this.#failedDeadlines.keys()) if (!openIds.has(id)) this.#failedDeadlines.delete(id);
-      const deadline = open.reduce((first, run) => Math.min(first, this.#deadlineWake(run)), Infinity);
+      const deadline = Math.min(
+        ...open.map((run) => this.#deadlineWake(run)),
+        ...publication.map((wait) => this.#deadlineRetryAt(wait.run_id, wait.deadline_at)),
+      );
       const nextSend = Math.min(...LANES.map((lane) => {
         const { pending, retryAt } = this.#lanes[lane];
         return pending === undefined
@@ -327,19 +331,26 @@ export class EngineLoop {
     if (run.cancel_requested_at !== null && run.state === "running" &&
       db.listOpenNeedsOwnerFor(this.#db, { card_id: run.card_id }).some((need) =>
         need.kind === "cancel_unclear" && (need.run_id === null || need.run_id === run.id))) return Infinity;
-    const failed = this.#failedDeadlines.get(run.id);
-    if (failed !== undefined && failed.deadline === run.deadline_at) return failed.retryAt;
-    return run.deadline_at ?? Infinity;
+    return this.#deadlineRetryAt(run.id, run.deadline_at);
+  }
+
+  #deadlineRetryAt(runId: number, deadline: number | null): number {
+    const failed = this.#failedDeadlines.get(runId);
+    return failed !== undefined && failed.deadline === deadline ? failed.retryAt : deadline ?? Infinity;
+  }
+
+  #applyDeadline(fact: Extract<Fact, { type: "DeadlinePassed" | "FixPublicationDeadlinePassed" }>, cardId: number, at: number): void {
+    const ok = this.#tryItem({ type: "ProcessingFailed", item: "deadline", card_id: cardId }, at,
+      () => { this.#apply(fact, at, "timer"); });
+    if (ok) this.#failedDeadlines.delete(fact.run_id);
+    else this.#failedDeadlines.set(fact.run_id, { deadline: fact.deadline_at, retryAt: at + this.#safetyInterval });
   }
 
   #processDeadlines(runs: readonly db.RunRow[], at: number): void {
     const dueRuns = new Map(runs.filter((run) => this.#deadlineWake(run) <= at).map((run) => [run.id, run]));
     for (const fact of due([...dueRuns.values()], at)) {
       const run = dueRuns.get(fact.run_id)!;
-      const ok = this.#tryItem({ type: "ProcessingFailed", item: "deadline", card_id: run.card_id }, at,
-        () => { this.#apply(fact, at, "timer"); });
-      if (ok) this.#failedDeadlines.delete(run.id);
-      else this.#failedDeadlines.set(run.id, { deadline: fact.deadline_at, retryAt: at + this.#safetyInterval });
+      this.#applyDeadline(fact, run.card_id, at);
     }
   }
 
@@ -348,6 +359,11 @@ export class EngineLoop {
     db.transaction(this.#db, () => {
       this.#assertOwner();
       this.#processDeadlines(db.listOpenRuns(this.#db), at);
+      for (const wait of db.listFixPublicationDeadlines(this.#db)) {
+        if (this.#deadlineRetryAt(wait.run_id, wait.deadline_at) <= at) {
+          this.#applyDeadline({ type: "FixPublicationDeadlinePassed", ...wait }, wait.card_id, at);
+        }
+      }
       for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at);
       this.#outbox.reviewFailedLabels(at);
       const { views, slots, loads } = buildSchedule(this.#db);

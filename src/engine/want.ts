@@ -3,6 +3,7 @@
 import { ATTEMPT_GRANTS, launchKey } from "./policy.ts";
 import type {
   AgentKind,
+  CardInfo,
   CardStage,
   FindingInfo,
   Id,
@@ -94,11 +95,10 @@ function countResolved(needs: readonly NeedInfo[], pairs: readonly (readonly [st
 }
 
 /**
- * Error classes of a succeeded run whose report did not move the card: a verdict for an older commit, a fix with
- * the same head, or a report that arrived after the card left the run's stage. Such a run is a try of its step,
- * not the end of it (E14).
+ * Error classes of succeeded runs that did not end their step (E14). Unverified fixes still use their
+ * fix attempt and round. A stale review verdict uses neither an attempt nor a step boundary.
  */
-export const NOT_COUNTED: readonly string[] = ["stale_commit", "same_head", "stage_moved"];
+export const NOT_COUNTED: readonly string[] = ["stale_commit", "same_head", "stage_moved", "fix_unverified"];
 
 /** The id of the card's latest succeeded run that moved it, or 0: the current step began after it. */
 export function stepStart(runs: readonly RunInfo[]): Id {
@@ -111,7 +111,8 @@ export function stepStart(runs: readonly RunInfo[]): Id {
 /** Tries of a kind in the current step: since the card's latest succeeded run that moved it. */
 export function triesInRound(runs: readonly RunInfo[], kind: RunKind): number {
   const start = stepStart(runs);
-  return runs.filter((r) => r.kind === kind && r.id > start).length;
+  return runs.filter((r) => r.kind === kind && r.id > start &&
+    !(kind === "review" && (r.error_class === "stale_commit" || r.error_class === "stage_moved"))).length;
 }
 
 /**
@@ -135,7 +136,7 @@ export function allowedTries(view: View, kind: AgentKind, policy: Policy): numbe
 }
 
 export function allowedFixRounds(view: View, policy: Policy): number {
-  return policy.max_fix_rounds + countResolved(view.needs, [["fix_rounds_used", "one_more"]]);
+  return policy.max_fix_rounds + countResolved(view.needs, [["fix_rounds_used", "one_more"], ["fix_not_published", "rerun_fix"]]);
 }
 
 /** The entry a want of `kind` needs before another try: rounds or tries used up. */
@@ -168,6 +169,17 @@ function blockedWant(base: Omit<Want, "blocked" | "on">, blocked: WaitReason, on
 }
 
 /** want() on a view that is already canonical. */
+export function isObservedHead(card: CardInfo, head: string | null, state: "open" | "closed" = "open"): boolean {
+  return card.pr_number !== null && head !== null &&
+    card.task_pull_request === JSON.stringify([card.pr_number, state, head]);
+}
+
+/** An explicit hold can be released when there is no entry to decide. */
+export function canReleaseHold(card: CardInfo, hasOpenNeed: boolean): boolean {
+  return !isFinalStage(card.stage) && !hasOpenNeed &&
+    (card.hold === "owner" || (card.hold === "blocked" && (card.owner_held === 1 || card.hold_reason === "held by the owner")));
+}
+
 export function wantOf(view: View, policy: Policy): Want {
   const card = view.card;
   const membership = view.membership;
@@ -195,6 +207,8 @@ export function wantOf(view: View, policy: Policy): Want {
     if (open.state === "running") return blockedWant(base, "agent_working", "agent");
     return blockedWant(base, "run_starting", "agent");
   }
+  if (need === "fix" && card.fix_publication_run_id != null) return blockedWant(base, "fix_publication", "merge");
+  if (need === "review" && !isObservedHead(card, card.head_sha)) return blockedWant(base, "pr_unobserved", "merge");
   if (need === "owner") return blockedWant(base, "owner_decision", "owner");
   if (need === "nothing") return blockedWant(base, "none", "nothing");
   if (exhaustion(view, need, policy) !== null) return blockedWant(base, "owner_decision", "owner");

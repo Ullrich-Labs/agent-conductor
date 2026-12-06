@@ -3,6 +3,7 @@
 // will write it: with its log rows, the cause event of each new entry and its alert outbox row. Not a test file.
 
 import assert from "node:assert/strict";
+import { updateCardTaskPullRequest } from "../../src/db/task-source.ts";
 import * as db from "../../src/db/index.ts";
 import type { BatchRunInfo, CardInfo, Change, Id, MemberInfo, NeedInfo, NeedKind, View } from "../../src/engine/index.ts";
 import type { BatchRec, DepRec, HostRec, Mirror, SlotRec, World } from "./engine-world.ts";
@@ -115,10 +116,16 @@ export class DbMirror implements Mirror {
             db.setCardWaitingOn(conn, c.card_id, c.waiting_on, c.at);
             break;
           case "card_hold":
-            db.setCardHold(conn, c.card_id, { hold: c.hold, reason: c.reason, at: c.at, actor: "engine" });
+            db.setCardHold(conn, c.card_id, { hold: c.hold, reason: c.reason, owner_held: c.owner_held, at: c.at, actor: "engine" });
             break;
           case "card_pr":
             db.setCardPullRequest(conn, c.card_id, { pr_number: c.pr_number, head_sha: c.head_sha });
+            break;
+          case "card_pr_observed":
+            updateCardTaskPullRequest(conn, c.card_id, c.observation);
+            break;
+          case "fix_publication":
+            db.setFixPublication(conn, c.card_id, c.run_id, c.deadline_at);
             break;
           case "dependency_add":
             db.addDependency(conn, c.card_id, c.depends_on_card_id, c.at);
@@ -237,6 +244,10 @@ export function cardViewFromDb(conn: db.Db, cardId: Id): View {
     hold_reason: row.hold_reason,
     pr_number: row.pr_number,
     head_sha: row.head_sha,
+    task_pull_request: row.task_pull_request,
+    fix_publication_run_id: row.fix_publication_run_id,
+    fix_publication_deadline_at: row.fix_publication_deadline_at,
+    owner_held: row.owner_held,
     order_key,
     waiting_on: db.getOpenStageInterval(conn, cardId)?.waiting_on ?? null,
   };

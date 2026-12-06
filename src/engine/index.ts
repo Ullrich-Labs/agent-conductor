@@ -57,5 +57,5 @@ export function due(openRuns: readonly (DueRun | C.DueRun)[], now: number): Retu
   return first !== undefined && "runId" in first ? contract.due(openRuns as C.DueRun[], now) : dueEngine(openRuns as DueRun[], now);
 }
 
-export { ATTEMPT_GRANTS, defaultPolicy, HOLD_RESOLUTIONS, launchKey, LINK_OPTIONS, NEED_OPTIONS } from "./policy.ts";
+export { ATTEMPT_GRANTS, defaultPolicy, launchKey, LINK_OPTIONS, NEED_OPTIONS } from "./policy.ts";
 export type * from "./types.ts";

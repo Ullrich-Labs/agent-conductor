@@ -1,6 +1,7 @@
 import { cardLinkHref } from "../card-link.ts";
 import { isOpenRunState, listActivity, type CardSize, type Db, type EventRow, type RunRow } from "../db/index.ts";
 import { assign, NEED_OPTIONS, want, type NeedInfo, type WaitReason } from "../engine/index.ts";
+import { allowedFixRounds, canReleaseHold } from "../engine/want.ts";
 import { ACTIVITY_LIMIT } from "../now/apply.ts";
 import type { LiveStatus, NowSnapshot, RunView } from "../now/contract.ts";
 import { assembleNeutral, type WCard, type WRun } from "../now/projection.ts";
@@ -31,7 +32,7 @@ export function dayStartAt(at: number, timezone: string): number {
 const SIZES: Record<CardSize, NonNullable<WCard["size"]>> = { xs: "S", s: "S", m: "M", l: "L", xl: "L" };
 
 const EVENT_TEXT = new Map([
-  ["card.created", "Added to Up next."], ["card.stage", "Moved to another stage."], ["card.hold", "Hold changed."],
+  ["card.created", "Added to Up next."], ["card.stage", "Moved to another stage."], ["card.hold", "Hold changed."], ["card.hold_released", "Hold released."],
   ["need.opened", "Needs a decision."], ["need.resolved", "Decision recorded."],
   ["TaskChanged", "Issue updated."], ["PullRequestObserved", "Pull request updated."],
   ["batch.start", "Batch started."], ["batch.pause", "Batch paused."], ["batch.resume", "Batch resumed."],
@@ -147,7 +148,8 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
         closedAt: card.closed_at,
         deps: view.dependencies.filter((d) => !d.waived || d.stage !== "dropped").map((d) => d.card_id),
         maxFixRounds: policyFor(card.project_id).max_fix_rounds,
-        grantedFix: view.needs.filter((n) => n.kind === "fix_rounds_used" && n.resolved_at !== null && n.resolution === "one_more").length,
+        grantedFix: allowedFixRounds(view, policyFor(card.project_id)) - policyFor(card.project_id).max_fix_rounds,
+        canReleaseHold: canReleaseHold(view.card!, view.needs.some((need) => need.resolved_at === null)),
         // Offset signed SQLite order keys so the browser's plain string comparison preserves numeric order.
         orderKey: (BigInt(card.order_key) - BigInt(Number.MIN_SAFE_INTEGER)).toString().padStart(17, "0"),
       } satisfies WCard;

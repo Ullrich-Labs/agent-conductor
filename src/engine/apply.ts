@@ -6,12 +6,14 @@
 // up tries or fix rounds, the end of the membership and of the batch, the hold that mirrors the open entries
 // (E16), and the stage move with its `waiting_on`. A fact that changes nothing returns no change and a reason.
 
-import { HOLD_RESOLUTIONS, LINK_OPTIONS, NEED_OPTIONS } from "./policy.ts";
+import { LINK_OPTIONS, NEED_OPTIONS } from "./policy.ts";
 import {
+  canReleaseHold,
   canonical,
   exhaustion,
   isFinalStage,
   isOpen,
+  isObservedHead,
   needOfStage,
   openFindingsOf,
   openNeedsOf,
@@ -32,6 +34,7 @@ import type {
   Fact,
   FindingInfo,
   FindingSeverity,
+  Id,
   FixResult,
   Granted,
   MemberInfo,
@@ -97,7 +100,8 @@ class Draft {
   stage: CardStage | null;
   /** Another card of the project that already has the pull request number of the fact. */
   readonly prOwner: number | null;
-  holdChosen = false;
+  ownerHeld: boolean;
+  holdReleased = false;
   private nextRef = -1;
 
   constructor(view: View, fact: Fact, now: Ms, policy: Policy) {
@@ -114,6 +118,7 @@ class Draft {
     this.originalStage = view.card?.stage ?? null;
     this.stage = this.originalStage;
     this.prOwner = view.pr_owner_card_id ?? null;
+    this.ownerHeld = this.card?.owner_held === 1 || this.card?.hold_reason === "held by the owner";
   }
 
   view(): View {
@@ -284,7 +289,7 @@ class Draft {
 
   // Entries ---------------------------------------------------------------------------------------------------------
 
-  openNeed(kind: NeedKind, reason: string, scope: NeedScope = {}): boolean {
+  openNeed(kind: NeedKind, reason: string, scope: NeedScope = {}, at = this.now): boolean {
     if (this.card === null) return false;
     const exists = kind === "report_application_failed"
       ? this.needs.some((n) => n.kind === kind && n.run_id === scope.run_id)
@@ -294,8 +299,8 @@ class Draft {
     if (kind === "ready_to_merge" && this.card.pr_number === null) return false;
     const ref = this.newRef();
     const options = [...NEED_OPTIONS[kind]];
-    this.needs.push({ id: ref, card_id: this.card.id, batch_id: null, kind, options, resolved_at: null, resolution: null, ...scope });
-    this.changes.push({ type: "need_open", ref, card_id: this.card.id, batch_id: null, kind, reason, options, ...scope, at: this.now });
+    this.needs.push({ id: ref, card_id: this.card.id, batch_id: null, kind, options, opened_at: at, resolved_at: null, resolution: null, ...scope });
+    this.changes.push({ type: "need_open", ref, card_id: this.card.id, batch_id: null, kind, reason, options, ...scope, at });
     return true;
   }
 
@@ -348,9 +353,42 @@ class Draft {
     }
   }
 
+  setFixPublication(runId: Id | null, deadline: Ms | null): void {
+    const card = this.card!;
+    if ((card.fix_publication_run_id ?? null) === runId && (card.fix_publication_deadline_at ?? null) === deadline) return;
+    this.changes.push({ type: "fix_publication", card_id: card.id, run_id: runId, deadline_at: deadline });
+    card.fix_publication_run_id = runId;
+    card.fix_publication_deadline_at = deadline;
+  }
+
+  waitForFixPublication(runId: Id): void {
+    const last = this.needs.filter((need) => need.kind === "fix_not_published" && need.run_id === runId).at(-1)?.opened_at;
+    this.setFixPublication(runId, Math.max(this.now, last ?? this.now) + Math.max(1, this.policy.deadlines.unknown));
+  }
+
+  markAddressed(run: RunInfo, result: FixResult): void {
+    const addressed = new Set(result.addressed);
+    for (const f of openFindingsOf(this)) {
+      if (!addressed.has(f.id)) continue;
+      this.changes.push({ type: "finding_fixed", finding_id: f.id, fix_run_id: run.id });
+      f.fixed_by_run_id = run.id;
+    }
+  }
+
+  acceptPublishedFix(run: RunInfo, result: FixResult): void {
+    this.markAddressed(run, result);
+    if (run.error_class === "fix_unverified") this.runSet(run, { error_class: null });
+    this.setFixPublication(null, null);
+    for (const need of openNeedsOf(this.needs)) {
+      if (need.kind === "fix_not_published") this.resolveNeed(need, "published", null);
+    }
+    this.stage = "review";
+  }
+
   /** The card ends (done or dropped): open runs get a cancel request, entries about its progress close. */
   end(stage: "done" | "dropped", resolution: string): void {
     this.stage = stage;
+    this.setFixPublication(null, null);
     const open = openRunOf(this.runs);
     if (open !== undefined) this.cancelRun(open);
     for (const n of openNeedsOf(this.needs)) if (!KEEP_ON_END.includes(n.kind)) this.resolveNeed(n, resolution, null);
@@ -410,10 +448,6 @@ class Draft {
     }
   }
 
-  heldByDecision(): boolean {
-    return this.needs.some((n) => n.resolved_at !== null && n.resolution !== null && HOLD_RESOLUTIONS.includes(n.resolution));
-  }
-
   finish(): void {
     const card = this.card;
     if (card === null) return;
@@ -429,19 +463,20 @@ class Draft {
     }
 
     // Tries or fix rounds used up: the owner decides before another run.
-    const willHold = this.holdChosen || card.hold === "blocked" || (card.hold === "owner" && this.heldByDecision());
+    const willHold = this.ownerHeld || (!this.holdReleased && card.hold === "blocked");
     const need = needOfStage(stage);
     if (
       !isFinalStage(stage) &&
       openRunOf(this.runs) === undefined &&
       openNeedsOf(this.needs).length === 0 &&
       !willHold &&
+      card.fix_publication_run_id == null &&
       (need === "work" || need === "review" || need === "fix")
     ) {
       const used = exhaustion(this.view(), need, this.policy);
       if (used !== null) {
         const lastTry = this.runs.reduce<RunInfo | undefined>((found, r) => (r.kind === need && r.id > (found?.id ?? 0) ? r : found), undefined);
-        this.openNeed(used, `${need}: ${used === "fix_rounds_used" ? "fix rounds" : "attempts"} used up`,
+        this.openNeed(used, `${need}: ${used === "fix_rounds_used" ? "fix rounds" : "attempts"} used up. If you choose Hold, use Release hold on the card to resume within the existing limits.`,
           lastTry === undefined ? {} : runScope(lastTry));
       }
     }
@@ -462,18 +497,19 @@ class Draft {
     if (open.length > 0) {
       hold = "owner";
       reason = [...new Set(open.map((n) => n.kind))].sort().join(", ");
-    } else if (card.hold === "owner") {
-      const held = this.heldByDecision();
-      hold = held ? "blocked" : "none";
-      reason = held ? "held by the owner" : null;
-    } else if (this.holdChosen) {
+    } else if (this.ownerHeld) {
       hold = "blocked";
       reason = "held by the owner";
+    } else if (card.hold === "owner" || this.holdReleased) {
+      hold = "none";
+      reason = null;
     }
-    if (hold !== card.hold || reason !== card.hold_reason) {
-      this.changes.push({ type: "card_hold", card_id: card.id, hold, reason, at: this.now });
+    const owner_held = this.ownerHeld ? 1 : 0;
+    if (hold !== card.hold || reason !== card.hold_reason || owner_held !== (card.owner_held ?? 0)) {
+      this.changes.push({ type: "card_hold", card_id: card.id, hold, reason, owner_held, at: this.now });
       card.hold = hold;
       card.hold_reason = reason;
+      card.owner_held = owner_held;
     }
 
     // The stage move, or a new `waiting_on` within the stage.
@@ -504,7 +540,7 @@ export function apply(view: View, fact: Fact, now: Ms, policy: Policy): ApplyRes
   const d = new Draft(canonical(view), fact, now, policy);
   const outcome = handle(d, fact);
   if (outcome !== null) return { changes: [], reason: outcome };
-  if (d.changes.length === 0 && d.stage === d.originalStage) return { changes: [], reason: "unchanged" };
+  if (d.changes.length === 0 && d.stage === d.originalStage && !d.holdReleased) return { changes: [], reason: "unchanged" };
   d.finish();
   return { changes: d.changes, reason: d.changes.length > 0 ? "applied" : "unchanged" };
 }
@@ -527,6 +563,31 @@ function handle(d: Draft, fact: Fact): Outcome {
       return report(d, fact);
     case "PullRequestObserved":
       return pullRequest(d, fact);
+    case "FixPublicationDeadlinePassed": {
+      const card = d.card;
+      if (card === null) return "no_card";
+      if (fact.card_id !== card.id) return "wrong_card";
+      if (d.stage !== "fix" || card.fix_publication_run_id !== fact.run_id ||
+          card.fix_publication_deadline_at !== fact.deadline_at) return "superseded";
+      const run = d.runs.find((candidate) => candidate.id === fact.run_id);
+      if (run === undefined || !isSha(run.head_sha)) return "unknown_run";
+      d.setFixPublication(run.id, null);
+      d.openNeed("fix_not_published", `The pull request has not been observed at reported fix commit ${run.head_sha}.`, runScope(run), Math.max(d.now, fact.deadline_at));
+      return null;
+    }
+    case "ReleaseHold": {
+      const card = d.card;
+      if (card === null) return "no_card";
+      if (fact.card_id !== card.id) return "wrong_card";
+      if (!isId(fact.user_id)) return "invalid";
+      if (!canReleaseHold(card, openNeedsOf(d.needs).length > 0)) return "wrong_state";
+      d.ownerHeld = false;
+      d.holdReleased = true;
+      if (card.fix_publication_run_id != null && card.fix_publication_deadline_at == null) {
+        d.waitForFixPublication(card.fix_publication_run_id);
+      }
+      return null;
+    }
     case "TaskChanged":
       return taskChanged(d, fact);
     case "TaskIssueAccessChanged": {
@@ -635,6 +696,10 @@ function runFact(d: Draft, fact: RunFact): Outcome {
   switch (fact.type) {
     case "StartSending":
       if (run.state !== "reserved") return run.state === "starting" ? "duplicate" : "wrong_state";
+      if (run.kind === "review" && (run.base_sha !== d.card.head_sha || !isObservedHead(d.card, run.base_sha))) {
+        d.runState(run, "cancelled", { error_class: "stale_commit" });
+        return null;
+      }
       d.runState(run, "starting", { deadline_at: d.now + policy.deadlines.starting });
       return null;
     case "StartConfirmed":
@@ -804,13 +869,15 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
     }
     d.runState(run, "succeeded", { ...handle, result, head_sha: result.head_sha, ...(moves ? {} : { error_class: "stage_moved" }) });
     if (moves) {
-      d.setPr(result.pr_number, result.head_sha);
+      // An earlier observation of this PR may already have supplied a newer head than the worker reported.
+      d.setPr(result.pr_number, card.pr_number === result.pr_number && card.task_pull_request != null
+        ? card.head_sha : result.head_sha);
       d.stage = "review";
     }
   } else if (run.kind === "review") {
     if (!validReview(result)) return "invalid";
     // A verdict counts only for the card's current head (E17).
-    const counts = d.stage === "review" && result.reviewed_sha === card.head_sha;
+    const counts = d.stage === "review" && result.reviewed_sha === card.head_sha && isObservedHead(card, result.reviewed_sha);
     const notCounted = d.stage === "review" ? "stale_commit" : "stage_moved";
     d.runState(run, "succeeded", { ...handle, result, head_sha: result.reviewed_sha, ...(counts ? {} : { error_class: notCounted }) });
     if (counts) {
@@ -829,21 +896,14 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
   } else if (run.kind === "fix") {
     if (!validFix(result)) return "invalid";
     const inFix = d.stage === "fix";
-    const moves = inFix && result.head_sha !== run.base_sha;
-    d.runState(run, "succeeded", { ...handle, result, head_sha: result.head_sha, ...(moves ? {} : { error_class: inFix ? "same_head" : "stage_moved" }) });
-    if (inFix) {
-      const addressed = new Set(result.addressed);
-      for (const f of openFindingsOf(d)) {
-        if (addressed.has(f.id)) {
-          d.changes.push({ type: "finding_fixed", finding_id: f.id, fix_run_id: run.id });
-          f.fixed_by_run_id = run.id;
-        }
-      }
-      if (moves) {
-        d.setPr(card.pr_number, result.head_sha);
-        d.stage = "review";
-      }
-    }
+    const newHead = inFix && result.head_sha !== run.base_sha;
+    const published = newHead && result.head_sha === card.head_sha &&
+      (isObservedHead(card, result.head_sha) || isObservedHead(card, result.head_sha, "closed"));
+    const error_class = published ? null : newHead ? "fix_unverified" : inFix ? "same_head" : "stage_moved";
+    d.runState(run, "succeeded", { ...handle, result, head_sha: result.head_sha, error_class });
+    if (published) d.acceptPublishedFix(run, result);
+    else if (newHead) d.waitForFixPublication(run.id);
+    else if (inFix) d.markAddressed(run, result);
   } else {
     return "invalid";
   }
@@ -859,8 +919,14 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
   // Another card of the project already has this number: storing it would break the database's one card per
   // number. Nothing changes; the task source must settle which card the pull request belongs to.
   if (d.prTaken()) return "pr_conflict";
+  if (card.pr_number !== null && card.pr_number !== fact.number) return "invalid";
   const headChanged = card.head_sha !== fact.head_sha;
   d.setPr(fact.number, fact.head_sha);
+  const observation = JSON.stringify([fact.number, fact.state, fact.head_sha]);
+  if (card.task_pull_request !== observation) {
+    d.changes.push({ type: "card_pr_observed", card_id: card.id, observation });
+    card.task_pull_request = observation;
+  }
   if (fact.state === "merged") {
     d.end("done", "merged");
     return null;
@@ -869,6 +935,10 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
     // A new head voids the approval, also when the pull request is closed at it (E17).
     for (const n of openNeedsOf(d.needs)) if (n.kind === "ready_to_merge") d.resolveNeed(n, "head_changed", null);
     d.stage = "review";
+  }
+  if (d.stage === "fix" && card.fix_publication_run_id != null) {
+    const run = d.runs.find((candidate) => candidate.id === card.fix_publication_run_id);
+    if (run !== undefined && validFix(run.result) && run.result.head_sha === fact.head_sha) d.acceptPublishedFix(run, run.result);
   }
   if (fact.state === "open") {
     for (const n of openNeedsOf(d.needs)) if (n.kind === "pr_closed") d.resolveNeed(n, "pr_reopened", null);
@@ -942,6 +1012,14 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
   }
   d.resolveNeed(need, option, by);
   switch (need.kind) {
+    case "fix_not_published": {
+      const runId = d.card?.fix_publication_run_id;
+      if (runId == null || need.run_id !== runId || d.stage !== "fix") return "wrong_state";
+      if (option === "check_publication") d.waitForFixPublication(runId);
+      if (option === "rerun_fix") d.setFixPublication(null, null);
+      if (option === "hold") d.ownerHeld = true;
+      break;
+    }
     case "ready_to_merge": {
       // send_back: the note becomes a finding of the latest review, and the card goes to fix.
       const review = [...d.runs].reverse().find((r) => r.kind === "review" && r.id > 0) ?? [...d.runs].reverse().find((r) => r.id > 0);
@@ -957,12 +1035,12 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
         if (option === "wait_longer") d.extendDeadline(open, d.runningTimeout(open.kind));
         else d.cancelRun(open);
       }
-      if (option === "cancel_hold") d.holdChosen = true;
+      if (option === "cancel_hold") d.ownerHeld = true;
       break;
     case "start_unclear":
       if (option === "look_again" && open?.state === "unknown") d.extendDeadline(open, d.policy.deadlines.unknown);
       if (option === "confirm_missing" && (open?.state === "unknown" || open?.state === "starting")) d.failRun(open, "not_found", false);
-      if (option === "hold") d.holdChosen = true;
+      if (option === "hold") d.ownerHeld = true;
       break;
     case "pr_closed":
       // A new pull request from the same branch replaces the closed one: the number is freed, head and stage stay
@@ -975,7 +1053,7 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
       if (option === "remove_dependency") d.waiveDropped(need);
       break;
     default:
-      if (option === "hold") d.holdChosen = true;
+      if (option === "hold") d.ownerHeld = true;
   }
   if (option === "drop" && d.card !== null && !isFinalStage(d.stage!)) d.end("dropped", "dropped");
   return null;

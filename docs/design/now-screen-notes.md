@@ -59,6 +59,7 @@ One line each, with the reason.
 16. Redraws preserve scroll positions, the open activity log, focus and unsent notes.
 17. Task 13 moves scenario types into tests because only fixtures use them. The snapshot, stream and command formats stay the same.
 18. A signed-out browser can return to its screen through `/sign-in`. Empty states tell non-admins who can finish setup.
+19. Card actions add `release_hold` via `POST /api/cards/{id}/command` so an operator can resume a held card without spending or granting another attempt.
 
 ## Server configuration
 

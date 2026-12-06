@@ -313,12 +313,137 @@ test("event and deadline wakes run before the safety interval, which recovers a 
   clock.advance(50);
   await drain();
   assert.equal(db.getRun(conn, work.id)?.state, "succeeded");
+  assert.equal(db.getOpenRun(conn, first), undefined);
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 2, state: "open", head_sha: SHA1 });
+  await drain();
   assert.equal(db.getOpenRun(conn, first)?.kind, "review");
   assert.equal(db.listOpenNeedsOwner(conn).length, 0);
   assert.deepEqual(errors, []);
   await loop.stop();
   assert.equal(clock.timers.size, 0);
   conn.close();
+});
+
+test("E21: a fix closes and waits for the published head, with all three owner choices", async (t) => {
+  for (const option of ["check_publication", "rerun_fix", "hold"] as const) {
+    await t.test(option, async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:", { now: clock.now });
+      const { batchId, first } = fixture(conn, clock);
+      const runtime = new FakeRuntime();
+      const prompts = new Map<string, string>();
+      runtime.onStart = (request, key) => {
+        prompts.set(key, request.prompt);
+        return runtime.create(key, request.resume?.reference);
+      };
+      const policy = (id: string) => ({
+        ...defaultPolicy(id), max_fix_rounds: 1, max_attempts: { work: 1, review: 1, fix: 1 },
+        deadlines: { ...defaultPolicy(id).deadlines, unknown: 30 },
+      });
+      const { loop, errors, taskSource } = setup(conn, clock, runtime, { policy, safetyIntervalMs: 40 });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      startBatch(loop, batchId);
+      await drain();
+      const work = running(conn, first);
+      assert.match(prompts.get(work.launch_key)!, /Push your commit to your work branch.*full pushed head/);
+      report(loop, work, { pr_number: 1, head_sha: SHA1, summary: "Initial work" });
+      await drain();
+      assert.equal(db.getOpenRun(conn, first), undefined, "the work report is not a PR observation");
+      loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA1 });
+      await drain();
+      const review = running(conn, first);
+      persistReport(conn, review, { verdict: "changes", reviewed_sha: SHA1, findings: [{ severity: "major", title: "Handle empty input" }] });
+      // Simulate the recorded finding that normally comes from report intake.
+      const findingId = db.addFinding(conn, { run_id: review.id, severity: "major", title: "Handle empty input" }, clock.now());
+      loop.wake();
+      await drain();
+      const fix = running(conn, first);
+      assert.match(prompts.get(fix.launch_key)!, /Pull request: #1/);
+      assert.match(prompts.get(fix.launch_key)!, /Push your fix commit to that branch before reporting.*full pushed head/);
+      report(loop, fix, { head_sha: SHA2, addressed: [findingId] });
+      await drain();
+      assert.equal(db.getRun(conn, fix.id)?.state, "succeeded");
+      assert.equal(db.getOpenLease(conn, fix.id), undefined);
+      assert.equal(db.getCard(conn, first)?.stage, "fix");
+      assert.equal(db.getCard(conn, first)?.head_sha, SHA1);
+      assert.equal(db.listFindings(conn, review.id)[0]?.fixed_by_run_id, null);
+      assert.equal(db.getOpenRun(conn, first), undefined);
+      assert.equal(db.listOpenNeedsOwner(conn).length, 0);
+      const otherHead = "3".repeat(40);
+      loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: otherHead });
+      await drain();
+      assert.equal(db.getOpenRun(conn, first), undefined);
+      assert.equal(db.getCard(conn, first)?.head_sha, otherHead);
+
+      clock.advance(29);
+      await drain();
+      assert.equal(db.listOpenNeedsOwner(conn).length, 0);
+      clock.advance(1);
+      await drain();
+      const need = db.listOpenNeedsOwner(conn)[0]!;
+      assert.equal(need?.kind, "fix_not_published");
+      assert.equal(need.run_id, fix.id);
+      assert.ok(need.reason.includes(SHA2));
+      assert.deepEqual(JSON.parse(need.options!), ["check_publication", "rerun_fix", "hold"]);
+      assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option, user_id: null }).reason, "applied");
+      await drain();
+
+      if (option === "rerun_fix") {
+        assert.equal(running(conn, first).kind, "fix");
+        assert.equal(running(conn, first).attempt, 2);
+      } else {
+        assert.equal(db.getOpenRun(conn, first), undefined);
+        if (option === "check_publication") {
+          assert.equal(db.getCard(conn, first)?.fix_publication_deadline_at, clock.now() + 30);
+          // The ordinary source poll supplies the matching observation after the owner asks to check again.
+          taskSource.readChanges = async () => ({
+            ...emptyTasks(), pullRequests: [{ number: 1, state: "open", headSha: SHA2 }],
+          });
+          clock.advance(10);
+          await drain();
+        } else {
+          assert.equal(db.getCard(conn, first)?.hold, "blocked");
+          loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA2 });
+          await drain();
+          assert.equal(db.getOpenRun(conn, first), undefined);
+          const owner = db.insertUser(conn, "operator", clock.now());
+          loop.accept({ type: "ReleaseHold", card_id: first, user_id: owner });
+          await drain();
+        }
+        assert.equal(running(conn, first).base_sha, SHA2);
+        assert.equal(db.listFindings(conn, review.id)[0]?.fixed_by_run_id, fix.id);
+      }
+      assert.deepEqual(errors, []);
+    });
+  }
+});
+
+test("E17: a queued review is cancelled before dispatch when the observed head changes", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let previous: db.RunRow | undefined;
+  const { loop, errors } = setup(conn, clock, runtime, {
+    checkpoint: (point, row) => {
+      if (point !== "before_claim" || row.run_id === null || previous !== undefined) return;
+      const run = db.getRun(conn, row.run_id)!;
+      if (run.kind !== "review") return;
+      previous = run;
+      loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA2 });
+    },
+  });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  report(loop, running(conn, first), { pr_number: 1, head_sha: SHA1, summary: "Initial work" });
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA1 });
+  await drain();
+  assert.equal(previous?.base_sha, SHA1);
+  assert.equal(db.getRun(conn, previous!.id)?.error_class, "stale_commit");
+  assert.equal(runtime.agents.has(previous!.launch_key), false);
+  assert.equal(running(conn, first).base_sha, SHA2);
+  assert.deepEqual(errors, []);
 });
 
 test("a fix round takes the last place before a new card; batch completion waits for the last run to close", async () => {
@@ -330,6 +455,7 @@ test("a fix round takes the last place before a new card; batch completion waits
   startBatch(loop, batchId);
   await drain();
   report(loop, running(conn, first), { pr_number: 1, head_sha: SHA1, summary: "First version" });
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA1 });
   await drain();
   const review = running(conn, first);
   assert.equal(review.kind, "review");
@@ -349,6 +475,7 @@ test("a fix round takes the last place before a new card; batch completion waits
   assert.equal(db.listOpenLeases(conn).length, 1);
 
   report(loop, fix, { head_sha: SHA2, addressed: [db.listFindings(conn, review.id)[0]!.id] });
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA2 });
   await drain();
   report(loop, running(conn, first), { reviewed_sha: SHA2, verdict: "approve", findings: [] });
   await drain();
@@ -468,6 +595,7 @@ test("the task-source safety check supplies the awaiting-PR hook and commits its
   startBatch(loop, batchId);
   await drain();
   report(loop, running(conn, first), { pr_number: 1, head_sha: SHA1, summary: "Work finished" });
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA1 });
   await drain();
   report(loop, running(conn, first), { reviewed_sha: SHA1, verdict: "approve", findings: [] });
   loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "closed", head_sha: SHA1 });
@@ -756,7 +884,8 @@ test("start reconciliation applies a persisted report even if an observation alr
   assert.equal(work.external_ref, "agent-1");
   assert.equal(db.getOpenLease(conn, work.id), undefined);
   assert.equal(db.getOutboxByKey(conn, `launch:${work.launch_key}`)?.state, "sent");
-  assert.equal(db.getOpenRun(conn, first)?.kind, "review");
+  assert.equal(db.getOpenRun(conn, first), undefined);
+  assert.equal(db.getCard(conn, first)?.stage, "review");
   await loop.stop();
   conn.close();
 });
@@ -781,7 +910,8 @@ test("the inbox applies reports from unknown runs even when runtime lookup is un
   await drain();
   assert.equal(db.getRun(conn, work.id)?.state, "succeeded");
   assert.equal(db.getOpenLease(conn, work.id), undefined);
-  assert.equal(db.getOpenRun(conn, first)?.kind, "review");
+  assert.equal(db.getOpenRun(conn, first), undefined);
+  assert.equal(db.getCard(conn, first)?.stage, "review");
   await loop.stop();
   conn.close();
 });

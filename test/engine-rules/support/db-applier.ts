@@ -242,10 +242,12 @@ export function commitChangesToDb(
             deadline_at?: number | null;
             cancel_requested_at?: number | null;
             external_ref?: string | null;
+            error_class?: string | null;
           } = {};
           if (change.deadlineAt !== undefined) patch.deadline_at = change.deadlineAt;
           if (change.cancelRequestedAt !== undefined) patch.cancel_requested_at = change.cancelRequestedAt;
           if (change.externalRef !== undefined) patch.external_ref = change.externalRef;
+          if (change.errorClass !== undefined) patch.error_class = change.errorClass;
           updateRun(ctx.db, dbRunId, patch);
           break;
         }
@@ -265,6 +267,7 @@ export function commitChangesToDb(
           setCardHold(ctx.db, dbCardId, {
             hold: change.hold,
             reason: change.reason,
+            owner_held: change.ownerHeld,
             at: change.at,
             actor: "engine",
           });
@@ -278,6 +281,18 @@ export function commitChangesToDb(
           });
           break;
         }
+        case "observe_pull_request":
+          sqlRun(ctx.db, "UPDATE card SET task_pull_request = :observation WHERE id = :id", {
+            id: ctx.cardIds.get(change.cardId)!, observation: JSON.stringify(change.observedPr),
+          });
+          break;
+        case "set_fix_publication":
+          sqlRun(ctx.db, "UPDATE card SET fix_publication_run_id = :run, fix_publication_deadline_at = :deadline WHERE id = :id", {
+            id: ctx.cardIds.get(change.cardId)!,
+            run: change.fixPublication == null ? null : ctx.runIds.get(change.fixPublication.runId)!,
+            deadline: change.fixPublication?.deadlineAt ?? null,
+          });
+          break;
         case "set_card_dependencies": {
           const dbCardId = ctx.cardIds.get(change.cardId)!;
           for (const dep of change.add ?? []) {

@@ -61,6 +61,7 @@ export type NeedKind =
   | "run_overdue"
   | "start_unclear"
   | "cancel_unclear"
+  | "fix_not_published"
   | "run_failed"
   | "attempts_used"
   | "fix_rounds_used"
@@ -86,6 +87,12 @@ export interface CardInfo {
   hold_reason: string | null;
   pr_number: number | null;
   head_sha: string | null;
+  /** Task source observation encoded as [PR number, state, head]. */
+  task_pull_request?: string | null;
+  fix_publication_run_id?: Id | null;
+  fix_publication_deadline_at?: Ms | null;
+  /** Explicit owner hold, retained while a needs-you entry takes precedence. */
+  owner_held?: 0 | 1;
   order_key: number;
   /** `waiting_on` of the card's open stage interval. */
   waiting_on: WaitingOn | null;
@@ -140,6 +147,7 @@ export interface NeedInfo {
   kind: NeedKind;
   /** Option ids, recommended first. */
   options: readonly string[];
+  opened_at?: Ms;
   resolved_at: Ms | null;
   resolution: string | null;
   /**
@@ -287,6 +295,11 @@ export interface PullRequestObserved {
   state: "open" | "merged" | "closed";
   head_sha: string;
 }
+export interface FixPublicationDeadlinePassed {
+  type: "FixPublicationDeadlinePassed"; card_id: Id; run_id: Id; deadline_at: Ms;
+}
+export interface ReleaseHold { type: "ReleaseHold"; card_id: Id; user_id: Id }
+
 export interface TaskChanged {
   type: "TaskChanged";
   card_id: Id;
@@ -365,6 +378,8 @@ export type Fact =
   | OutboxLookupExhausted
   | DeadlinePassed
   | PullRequestObserved
+  | FixPublicationDeadlinePassed
+  | ReleaseHold
   | TaskChanged
   | TaskIssueAccessChanged
   | OwnerDecision
@@ -427,8 +442,10 @@ export type Change =
   | { type: "cancel_retry"; run_id: Id }
   | { type: "card_stage"; card_id: Id; from: CardStage; to: CardStage; waiting_on: WaitingOn; at: Ms; cause: string }
   | { type: "card_waiting"; card_id: Id; waiting_on: WaitingOn; at: Ms }
-  | { type: "card_hold"; card_id: Id; hold: CardHold; reason: string | null; at: Ms }
+  | { type: "card_hold"; card_id: Id; hold: CardHold; reason: string | null; owner_held?: 0 | 1; at: Ms }
   | { type: "card_pr"; card_id: Id; pr_number: number | null; head_sha: string | null }
+  | { type: "card_pr_observed"; card_id: Id; observation: string }
+  | { type: "fix_publication"; card_id: Id; run_id: Id | null; deadline_at: Ms | null }
   | { type: "dependency_add"; card_id: Id; depends_on_card_id: Id; at: Ms }
   /** Sets `card_dependency.waived_at` (rule 21): the owner removed a dropped dependency. */
   | { type: "dependency_waive"; card_id: Id; depends_on_card_id: Id; at: Ms }
@@ -510,6 +527,8 @@ export interface ApplyResult {
 /** Why a card waits; the list of docs/design/now-screen-data.md section 2.1. */
 export type WaitReason =
   | "none"
+  | "fix_publication"
+  | "pr_unobserved"
   | "agent_working"
   | "run_starting"
   | "run_unclear"

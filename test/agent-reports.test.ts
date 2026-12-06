@@ -1,3 +1,4 @@
+import { updateCardTaskPullRequest } from "../src/db/task-source.ts";
 import assert from "node:assert/strict";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -218,6 +219,7 @@ test("report text rejects lone surrogates, controls, and bidirectional overrides
 test("accepted review reports store the result and findings once and feed the engine and adapter", async (t) => {
   const { db, reports, request, signingKey, reviewToken, second } = fixture(t);
   setCardPullRequest(db, second.card_id, { pr_number: 7, head_sha: HEAD });
+  updateCardTaskPullRequest(db, second.card_id, JSON.stringify([7, "open", HEAD]));
   setCardStage(db, second.card_id, { stage: "review", waiting_on: "agent", at: 20, actor: "test" });
   transitionRun(db, second.id, "unknown", 21, "test");
   const report = reviewReport(second);

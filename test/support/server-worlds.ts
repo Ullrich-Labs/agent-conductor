@@ -41,6 +41,7 @@ export function seedNow(db: Db, w: World): void {
       url: `${w.projects.find((p) => p.id === c.projectId)!.url}/issues/${c.number}`, external_url: c.externalUrl,
       size: c.size?.toLowerCase() ?? null, risk: c.risk, order_key: orderKey, stage: c.stage, stage_since: entered,
       hold: c.hold, hold_reason: c.holdReason, pr_number: c.pr?.number ?? null, head_sha: c.pr?.headSha.padStart(40, "0") ?? null,
+      task_pull_request: c.pr === null ? null : json([c.pr.number, "open", c.pr.headSha.padStart(40, "0")]),
       closed_at: c.closedAt, created_at,
     });
     for (const [index, [stage, waiting_on, entered_at]] of starts.entries()) {

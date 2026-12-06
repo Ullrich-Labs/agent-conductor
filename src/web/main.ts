@@ -214,6 +214,11 @@ root.addEventListener("click", (event) => {
       void post(actionKey.command(batchId, d.command!), `/api/batches/${batchId}/command`, { command: d.command });
       return;
     }
+    case "release-hold": {
+      const cardId = Number(d.card);
+      void post(actionKey.releaseHold(cardId), `/api/cards/${cardId}/command`, { command: "release_hold" });
+      return;
+    }
     case "remove": {
       const batchId = Number(d.batch);
       const cardId = Number(d.card);

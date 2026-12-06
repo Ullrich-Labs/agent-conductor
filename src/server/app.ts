@@ -9,7 +9,7 @@ import { readPolicy } from "./board-rows.ts";
 import { CommandRefusal } from "./command-error.ts";
 import { BEAT_MS } from "./feed.ts";
 import { createLiveData } from "./live-data.ts";
-import { batchCommand, decide } from "./now-commands.ts";
+import { batchCommand, cardCommand, decide } from "./now-commands.ts";
 import type { AgentLink } from "./now-view.ts";
 import { finishSettingsTest, settingsCommand, settingsCommandId } from "./settings-commands.ts";
 import type { SettingsChecks } from "./settings-checks.ts";
@@ -18,7 +18,7 @@ import { storedTaskSource } from "./task-source.ts";
 import { createSettingsWorker } from "./settings-worker.ts";
 
 const SETTINGS_COMMAND = "/api/settings/command";
-const NOW_COMMAND = /^\/api\/(needs|batches)\/([1-9][0-9]*)\/(decide|command)$/;
+const NOW_COMMAND = /^\/api\/(needs|batches|cards)\/([1-9][0-9]*)\/(decide|command)$/;
 const TEST_TIMEOUT_MS = 60_000;
 const STARTUP_WAIT_MS = 35_000;
 
@@ -86,7 +86,8 @@ export function createApp(db: Db, options: AppOptions) {
 
     const match = NOW_COMMAND.exec(path);
     const nowCommand = match?.[1] === "needs" && match[3] === "decide" ? decide
-      : match?.[1] === "batches" && match[3] === "command" ? batchCommand : null;
+      : match?.[1] === "batches" && match[3] === "command" ? batchCommand
+        : match?.[1] === "cards" && match[3] === "command" ? cardCommand : null;
     if (path === SETTINGS_COMMAND || (match && nowCommand)) {
       if (context.method !== "POST") return end(res, 405);
       return commandReply(req, res, (body) => {

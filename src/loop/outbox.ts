@@ -108,6 +108,11 @@ function readAction(conn: db.Db, row: db.OutboxRow, run: db.RunRow | undefined):
         ...(card.pr_number === null ? [] : [`Pull request: #${card.pr_number}`]),
         ...(run.base_sha === null ? [] : [`Base commit: ${run.base_sha}`]),
         ...(findings.length === 0 ? [] : [`Review findings: ${JSON.stringify(findings)}`]),
+        ...(run.kind === "fix" ? [
+          "Use the head branch and remote repository of the card's pull request. Push your fix commit to that branch before reporting, and report the full pushed head.",
+        ] : run.kind === "work" ? [
+          "Push your commit to your work branch and use that branch for the pull request. Report the pull request number and the full pushed head.",
+        ] : []),
         reportInstructions({ run_id: run.id, card_id: card.id, launch_key, role: run.kind }),
       ];
       const [provider, name] = run.model?.split("/", 2) ?? [];
@@ -218,7 +223,8 @@ export class Outbox {
         db.moveOutbox(conn, row.id, "sending", "cancelled", { attempts: current.attempts, last_error: "superseded" });
         return;
       }
-      if (!stillNeeded(run, action) || (isStart(action) && !apply({ type: "StartSending", run_id: run!.id }, at))) {
+      if (!stillNeeded(run, action) || (isStart(action) && (!apply({ type: "StartSending", run_id: action.run.id }, at) ||
+          db.getRun(conn, action.run.id)?.state !== "starting"))) {
         db.moveOutbox(conn, row.id, "sending", "cancelled", { attempts: current.attempts });
         return;
       }
