@@ -1,12 +1,12 @@
 // Sample facts and scripted changes for the clickable UI.
-import type { Id, Ms, NowSnapshot, PolicyView, RunKind, RunState, StreamMessage } from "../contract.ts";
+import type { Id, Ms, NowSnapshot, PolicyView, RunKind, RunState, StreamMessage } from "../../../src/now/contract.ts";
 import {
   assembleNeutral as projectNow, diffSnapshots, personalizeOps, personalizeSnapshot,
   type NowFacts, type WCard, type WRun,
-} from "../projection.ts";
+} from "../../../src/now/projection.ts";
 
-export { diffSnapshots, needOptionIds, personalizeOps, personalizeSnapshot, waitingOnFor } from "../projection.ts";
-export type { Membership, WBatch, WCard, WNeed, WRun, WServer } from "../projection.ts";
+export { diffSnapshots, needOptionIds, personalizeOps, personalizeSnapshot, waitingOnFor } from "../../../src/now/projection.ts";
+export type { Membership, WBatch, WCard, WNeed, WRun, WServer } from "../../../src/now/projection.ts";
 export const MINUTE = 60_000;
 export const DAY = 86_400_000;
 

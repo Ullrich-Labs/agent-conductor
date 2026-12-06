@@ -12,15 +12,13 @@ import { PostTracker } from "./posts.ts";
 import {
   formKey, pendingKey, renderSettingsPage, SECTIONS, settingsLiveText, type Form, type Section, type SettingsModel,
 } from "./settings-view.ts";
-import { browserTransport, sampleMode, urlBuilder } from "./transport.ts";
+import { browserTransport } from "./transport.ts";
 
 const root = document.getElementById("app")!;
 const brand = document.querySelector(`meta[name="app-name"]`)?.getAttribute("content") ?? "";
-const sample = sampleMode();
-const apiUrl = urlBuilder(sample);
 
 const client: LiveClient<SettingsSnapshot, SettingsOp> = new LiveClient<SettingsSnapshot, SettingsOp>(
-  browserTransport(() => client, { snapshot: "/api/settings", stream: "/api/settings/stream", url: apiUrl }),
+  browserTransport(() => client, { snapshot: "/api/settings", stream: "/api/settings/stream" }),
   () => Date.now(), applySettingsOps);
 
 // ---- Screen-local state ---------------------------------------------------------------------------
@@ -70,7 +68,7 @@ async function post(key: string, command: SettingsCommand): Promise<void> {
   const commandId = posts.begin(key);
   render();
   try {
-    const response = await fetch(apiUrl("/api/settings/command"), {
+    const response = await fetch("/api/settings/command", {
       method: "POST", credentials: "same-origin",
       headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify({ ...command, commandId }),
     });
@@ -117,7 +115,7 @@ function render(): void {
 
   const model: SettingsModel = {
     view: client.view, state: client.state, connection: client.connection, now: client.serverNow(), clockOffset: client.clockOffset,
-    section, form, pending, brand, sample,
+    section, form, pending, brand,
   };
   root.innerHTML = renderSettingsPage(model);
 
@@ -263,11 +261,6 @@ root.addEventListener("click", (event) => {
 root.addEventListener("submit", (event) => {
   event.preventDefault();
   submitForm(event.target as HTMLFormElement);
-});
-
-root.addEventListener("change", (event) => {
-  const target = event.target as HTMLSelectElement;
-  if (target.dataset.act === "scenario") location.search = `?scenario=${encodeURIComponent(target.value)}`;
 });
 
 window.addEventListener("hashchange", () => {

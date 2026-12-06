@@ -1,8 +1,8 @@
 import { isOpenRunState, json, type Db, type Params } from "../../src/db/index.ts";
 import { NEED_OPTIONS } from "../../src/engine/index.ts";
-import type { World } from "../../src/now/sample/world.ts";
+import type { World } from "../fixtures/now/world.ts";
 import { waitingOnFor } from "../../src/now/projection.ts";
-import type { SettingsWorld } from "../../src/settings/sample/world.ts";
+import type { SettingsWorld } from "../fixtures/settings/world.ts";
 import { SLOT_ROLES, type TestTarget, type TestView } from "../../src/settings/contract.ts";
 import { CONNECTIONS, projectRulesKey } from "../../src/server/settings-data.ts";
 

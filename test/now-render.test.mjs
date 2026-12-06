@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { SCENARIOS } from "../src/now/sample/scenarios.ts";
-import { assemble } from "../src/now/sample/world.ts";
+import { SCENARIOS } from "./fixtures/now/scenarios.ts";
+import { assemble } from "./fixtures/now/world.ts";
 import { actionKey, liveText, noteDraftKey, renderPage, safeHref } from "../src/web/view.ts";
 
 const snapshots = Object.fromEntries(Object.entries(SCENARIOS).map(([name, make]) => [name, assemble(make())]));
@@ -11,7 +11,7 @@ const snapshots = Object.fromEntries(Object.entries(SCENARIOS).map(([name, make]
 function model(state, extra = {}) {
   return {
     view: "board", state, connection: { kind: "live" }, now: state?.serverTime ?? 0, clockOffset: 0, openCardId: null,
-    pending: new Map(), noteFor: null, drafts: new Map(), activityOpen: false, brand: "Brand", sample: { scenario: "edges", scenarios: Object.keys(SCENARIOS) }, ...extra,
+    pending: new Map(), noteFor: null, drafts: new Map(), activityOpen: false, brand: "Brand", ...extra,
   };
 }
 
@@ -25,7 +25,7 @@ test("every scenario renders every card, entry and lane", () => {
     for (const c of s.cards) assert.ok(html.includes(`data-card="${c.id}"`), `${name}: card ${c.key}`);
     assert.equal(count(html, /class="need[ "]/g), s.needs.length, `${name}: one row per entry`);
     for (const srv of s.servers) assert.ok(html.includes(`>${srv.name}<`), `${name}: server ${srv.name}`);
-    assert.ok(html.includes("Sample data"), `${name}: sample mode is labelled`);
+    assert.ok(!html.includes("Sample data"), `${name}: no scenario picker`);
   }
 });
 

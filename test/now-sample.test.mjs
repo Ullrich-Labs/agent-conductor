@@ -2,11 +2,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { applyOps } from "../src/now/apply.ts";
-import { streamFixtures } from "../src/now/sample/fixtures.ts";
-import { checkSnapshot } from "../src/now/sample/rules.ts";
-import { edgesWorld, normalWorld, SCENARIOS } from "../src/now/sample/scenarios.ts";
-import { commandReply, LIVE_SCRIPT } from "../src/now/sample/live.ts";
-import { assemble, assembleNeutral, cloneWorld, ScriptedServer } from "../src/now/sample/world.ts";
+import { streamFixtures } from "./fixtures/now/fixtures.ts";
+import { checkSnapshot } from "./fixtures/now/rules.ts";
+import { edgesWorld, normalWorld, SCENARIOS } from "./fixtures/now/scenarios.ts";
+import { commandReply, LIVE_SCRIPT } from "./fixtures/now/live.ts";
+import { assemble, assembleNeutral, cloneWorld, ScriptedServer } from "./fixtures/now/world.ts";
 import { NowClient } from "../src/web/client.ts";
 
 const snapshots = Object.fromEntries(Object.entries(SCENARIOS).map(([name, make]) => [name, assemble(make())]));

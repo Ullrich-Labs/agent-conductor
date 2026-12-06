@@ -6,8 +6,6 @@ import type { LiveClient, LiveMessage, LiveSnapshot, StreamParams, Transport } f
 export interface Endpoints {
   snapshot: string;
   stream: string;
-  /** Builds a same-origin URL with query parameters (and the sample scenario, in sample mode). */
-  url: (path: string, params?: Record<string, string>) => string;
 }
 
 export function browserTransport<S extends LiveSnapshot, O>(client: () => LiveClient<S, O>, endpoints: Endpoints): Transport {
@@ -15,7 +13,7 @@ export function browserTransport<S extends LiveSnapshot, O>(client: () => LiveCl
   let failures = 0;
   return {
     requestSnapshot() {
-      fetch(endpoints.url(endpoints.snapshot), { credentials: "same-origin", headers: { accept: "application/json" } })
+      fetch(endpoints.snapshot, { credentials: "same-origin", headers: { accept: "application/json" } })
         .then(async (response) => {
           if (response.status === 401) return client().snapshotRefused();
           if (!response.ok) return client().snapshotFailed();
@@ -28,9 +26,8 @@ export function browserTransport<S extends LiveSnapshot, O>(client: () => LiveCl
       streams.set(no, entry);
       const connect = () => {
         entry.timer = null;
-        const source = new EventSource(endpoints.url(endpoints.stream, {
-          boot: params.boot, after: String(params.after), access: params.access,
-        }));
+        const cursor = new URLSearchParams({ boot: params.boot, after: String(params.after), access: params.access });
+        const source = new EventSource(`${endpoints.stream}?${cursor}`);
         entry.source = source;
         source.onopen = () => { failures = 0; client().streamOpened(no); };
         source.onmessage = (event) => {
@@ -64,23 +61,5 @@ export function browserTransport<S extends LiveSnapshot, O>(client: () => LiveCl
       entry.source?.close();
       streams.delete(no);
     },
-  };
-}
-
-/** Sample mode: the page's scenario list and the scenario asked for in the address. */
-export function sampleMode(): { scenario: string; scenarios: string[] } | null {
-  const list = document.querySelector(`meta[name="app-sample-scenarios"]`)?.getAttribute("content");
-  if (!list) return null;
-  const scenarios = list.split(",");
-  const asked = new URLSearchParams(location.search).get("scenario");
-  return { scenario: asked && scenarios.includes(asked) ? asked : scenarios[0], scenarios };
-}
-
-export function urlBuilder(sample: { scenario: string } | null) {
-  return (path: string, params: Record<string, string> = {}): string => {
-    const url = new URL(path, location.origin);
-    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-    if (sample) url.searchParams.set("scenario", sample.scenario);
-    return url.pathname + url.search;
   };
 }

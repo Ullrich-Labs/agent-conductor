@@ -3,14 +3,14 @@ import {
   AUDIT_LIMIT, PROJECT_TEST_PASSED, ROLE_COMMANDS, ROLE_DENIED, SLOT_ROLES, type Choices, type CommandName,
   type Role, type RulesDefaults, type SettingsCommand, type SettingsMessage, type SettingsSnapshot, type SlotCounts,
   type SlotRole, type TestTarget,
-} from "../contract.ts";
+} from "../../../src/settings/contract.ts";
 import {
   assembleNeutral as projectSettings, connectionState, diffSettings, personalizeOps, personalizeSnapshot,
   type ConnectionFact as Connection, type ProjectFact as Project, type ServerFact, type SettingsFacts,
-} from "../projection.ts";
+} from "../../../src/settings/projection.ts";
 
-export { connectionState, diffSettings, personalizeCommand, personalizeOps, personalizeSnapshot, projectName } from "../projection.ts";
-export type { ServerFact } from "../projection.ts";
+export { connectionState, diffSettings, personalizeCommand, personalizeOps, personalizeSnapshot, projectName } from "../../../src/settings/projection.ts";
+export type { ServerFact } from "../../../src/settings/projection.ts";
 export interface ConnectionFact extends Connection {
   failText: string | null;
   passText: string;

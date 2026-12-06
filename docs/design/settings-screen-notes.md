@@ -1,21 +1,18 @@
-# Settings screens on sample data: notes
+# Settings screen notes
 
-Task 11 (slice 1). Built to [settings-screen-data.md](settings-screen-data.md). "The app" means this project.
+Tasks 9, 11 and 13 (slice 1). Built to [settings-screen-data.md](settings-screen-data.md).
 
 ## Run it
 
-```sh
-npm ci
-npm run dev:sample          # builds, then serves the app on 127.0.0.1, port 4317
-```
+Start the app and sign in using the [startup steps](now-screen-notes.md#run-it). Open `/settings` or
+click **Settings** on Now. Signing in from Settings returns to Settings. Sections use
+`#connections`, `#projects`, `#servers` and `#audit`.
 
-- Open `/settings`, or click **Settings** on the Now screen. Sections: `#connections`, `#projects`, `#servers`, `#audit`.
-- Scenarios in the yellow **Sample data** picker: `normal` (admin, a short live loop every 9 s), `edges` (admin,
-  every edge state), `operator`, `viewer`, `empty`. Or open `/settings?scenario=edges`.
-- Buttons post to the sample server. Malformed or not-allowed posts are answered at once. Otherwise it waits about
-  0.6 s, checks the post again against the state of that moment, publishes the change and answers in the same step
-  (so of two identical posts whose first write makes the second invalid, such as adding the same server twice, the second gets the conflict answer; two identical key replacements are both accepted and audited); a test reports its result about 2 s after the
-  post. Replies are scripted, not task 9's code.
+The screen loads the SQLite snapshot from `/api/settings` and follows `/api/settings/stream`. Forms
+post to `/api/settings/command` and settle when the matching change arrives. Start a fresh setup
+in Connections, then add a GitHub repository under Projects and separate worker and reviewer servers
+under Servers.
+
 - Keyboard: Tab through links and buttons, Enter submits a form, Esc closes it and returns focus to its button.
 - Narrow screens: under 1000 px the section links sit on top; under 700 px rows stack and the audit log becomes a list.
 
@@ -24,7 +21,7 @@ npm run dev:sample          # builds, then serves the app on 127.0.0.1, port 431
 | Path | What |
 |---|---|
 | `src/settings/contract.ts`, `src/settings/apply.ts` | The contract types and applying changes (sections 2 to 5) |
-| `src/settings/sample/` | Sample world, commands and roles, scenarios, the sample routes |
+| `test/fixtures/settings/` | Scripted scenarios and HTTP command fixtures for tests |
 | `src/web/settings-view.ts`, `src/web/settings-main.ts` | Rendering and browser glue |
 | `src/web/client.ts`, `src/web/transport.ts`, `src/web/chrome.ts` | Now shared by both screens: stream logic, browser transport, header |
 | `test/settings-sample.test.mjs`, `test/settings-render.test.mjs` | Sample rules, commands, roles, keys, stream logic, rendering |
@@ -38,11 +35,8 @@ npm run dev:sample          # builds, then serves the app on 127.0.0.1, port 431
    its reason is the role's.
 5. Not-allowed buttons use `aria-disabled` instead of `disabled`, so they stay focusable and their reason is read.
 6. On phones, test sentences and audit details wrap instead of clipping, since tooltips do not exist there.
-
-## Not checked
-
-- The browser glue has no automated test; the post bookkeeping it uses (`src/web/posts.ts`) has. It was checked by hand in a browser at desktop and phone width, light and
-  dark: forms keep their values, focus and caret across live changes; a sent key leaves no trace in the page.
+7. Task 13 keeps scripted scenarios in tests and leaves the snapshot, stream and command formats intact.
+8. Empty Projects and Servers sections tell readers without setup access that an administrator can finish setup.
 
 ## Real database server (task 9)
 
