@@ -116,6 +116,26 @@ The bridge stub covers these paths locally. Repeat them on an isolated T3 Code i
    Select **Retry** and confirm that the new worker receives the findings and starts from the
    current pull request head in a fresh worktree.
 
+### Fix-round trial on `a989b2a`
+
+T3 Code 0.1.14 and the installed Codex app server ran in disposable home directories with
+an empty Git project and a local scripted Responses endpoint. The provider created real local
+shell workers. The endpoint supplied deterministic model responses with synthetic credentials.
+The trial covers the orchestration, worktree, relay, and process behavior of this setup.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Queued visibility and deadline | PASS | The fix appeared as queued under its message ID before a provider attempt started. The isolated engine opened an overdue entry while the turn was still queued. |
+| Lost replies and pre-dispatch recovery | PASS | Both the initial launch and the queued fix recovered after their successful replies were dropped. The fix had one matching native run and one dispatch. A separate attempt recorded zero sends before interruption and one send with the original command ID after recovery. |
+| Queued cancellation and slot | PASS | The targeted queued run became cancelled and the first turn's heartbeat advanced. Thread-level evidence returned unchecked. The isolated engine kept the slot and opened a cancellation entry. |
+| Executing fix cancellation | PASS | T3 Code marked the exact native run and its linked provider turn interrupted. The stop probe matched both thread and run, the worker PID exited, and its heartbeat stopped. An unrelated turn on the same isolated server kept writing. |
+| Busy model and provider changes | OBSERVED | A dispatch with a different model or an enabled alternate provider returned success and queued. An explicit provider switch returned `OrchestrationV2DispatchCommandError` citing the active turn. Dispatch to a disabled provider returned that error citing the disabled provider, and the bridge classified it as permanent. |
+| Fix after worker completion | PASS | The worker reached completed and its relay retired. The fix ran in the same worktree, with the existing branch and marker file. The worktree HEAD reflog showed zero checkout transitions. |
+| Report credentials and relay isolation | PASS | The worker and two fixes submitted scoped reports with HTTP 204. The queued fix socket returned HTTP 403 for the worker's report. For all three synthetic report bearers, the live reporter arguments, prompts, projected history, saved history, state, logs, and temporary files contained zero matches. The fix scans covered 18 history files, 358 state files, and over 5,900 temporary files. The harness saved the counts before evaluating them. |
+| Relay restart | PASS | The active fix socket returned `ENOENT` during an injected 503. Recovery retried and the original socket returned HTTP 204. When the fix finished while the bridge was down, restart recorded it as idle and the retired socket still returned `ENOENT`. |
+| Acknowledged but invisible fix | PASS | T3 Code acknowledged one dispatch. Hiding its run from the bridge through the start deadline produced a start-unclear entry. Revealing it recovered the same queued run, cleared the start issue, and let the run deadline produce the overdue entry. |
+| Thread deletion and Retry | PASS | Deleting the active target returned success and reads returned 404. The bridge reported gone and refused a subsequent resume as unavailable. The engine stub test verified that owner Retry launched from the current pull request head with the original findings. |
+
 ### Second disposable run
 
 On fixed head `4a716bf`, one new isolated T3 Code 0.1.14 thread submitted a synthetic report
