@@ -165,16 +165,17 @@ function backupBeforeMigration(file: string, keep: number): void {
   const timestamp = new Date().toISOString().replaceAll(":", "-");
   const stem = `${backupPrefix(file)}${timestamp}-${randomUUID()}`;
   const staged = join(directory, stem + ".pending.db");
-  const snapshot = join(directory, stem + ".db");
+  const snapshotName = stem + ".db";
+  const snapshot = join(directory, snapshotName);
   let stagedCreated = false;
   let snapshotLinked = false;
   try {
-    if (lstatSync(directory, { throwIfNoEntry: false }) === undefined) {
+    const existing = lstatSync(directory, { throwIfNoEntry: false });
+    if (existing === undefined) {
       mkdirSync(directory, { mode: 0o700 });
+    } else if (!existing.isDirectory()) {
+      throw new Error("The migration backup path must be a directory.");
     }
-    const previous = backupEntries(file)
-      .filter((entry) => entry.isFile() && backupKind(file, entry.name) === "retained")
-      .map((entry) => entry.name).sort();
     // VACUUM cannot run inside the migration transaction. WAL lets this reader see
     // the committed database while the other connection holds the migration write lock.
     const source = new DatabaseSync(file, { readOnly: true });
@@ -196,9 +197,6 @@ function backupBeforeMigration(file: string, keep: number): void {
     // Persist both the snapshot link and its containing directory before pruning or migrating.
     syncDirectory(directory);
     syncDirectory(dirname(file));
-    for (const name of previous.slice(0, Math.max(0, previous.length - keep + 1))) {
-      unlinkSync(join(directory, name));
-    }
   } catch (error) {
     if (snapshotLinked) removeAttemptFile(snapshot);
     throw new MigrationBackupError(
@@ -207,6 +205,17 @@ function backupBeforeMigration(file: string, keep: number): void {
     );
   } finally {
     if (stagedCreated) removeAttemptFile(staged);
+  }
+
+  try {
+    const previous = backupEntries(file)
+      .filter((entry) => entry.isFile() && entry.name !== snapshotName && backupKind(file, entry.name) === "retained")
+      .map((entry) => entry.name).sort();
+    for (const name of previous.slice(0, Math.max(0, previous.length - keep + 1))) {
+      unlinkSync(join(directory, name));
+    }
+  } catch {
+    console.warn("Migration backup retention could not be enforced.");
   }
 }
 

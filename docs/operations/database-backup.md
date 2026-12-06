@@ -9,13 +9,15 @@ signing key and the matching bridge stores and report directory.
 ## Take a backup
 
 Before applying pending migrations, startup writes one consistent SQLite snapshot in
-the `<database>.migration-backups` directory beside `APP_DB_FILE`. Its name ends in `.pre-migration-<UTC timestamp>-<id>.db` and its mode
-is `0600`. Startup retains three automatic snapshots. Set
+the `<database>.migration-backups` directory beside `APP_DB_FILE`. Its name ends in
+`.pre-migration-<UTC timestamp>-<id>.db` and its mode is `0600`. Startup retains three automatic snapshots. Set
 `APP_DB_MIGRATION_BACKUP_KEEP` to a positive integer to change the count. A start with
 no pending migration leaves snapshots alone. If the snapshot cannot be written, startup
-stops before applying any migration. The pending migrations commit together. Check permissions and free space in the database
-directory before retrying. Startup logs a warning when it encounters legacy staging
-directories or unrecognized files in the backup directory. Those files are preserved.
+stops before applying any migration. The pending migrations commit together. Check
+permissions and free space in the database directory before retrying. If pruning old
+snapshots fails, startup logs a warning and applies the migration with the new snapshot intact.
+Startup also logs a warning when it encounters legacy staging directories or
+unrecognized files in the backup directory. Those files are preserved.
 
 For a regular backup, set `DB_FILE` to the database file and `SNAPSHOT` to a new path
 in a private backup directory. Run the command as the app's OS user. SQLite includes

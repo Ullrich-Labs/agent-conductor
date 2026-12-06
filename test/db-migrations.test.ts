@@ -350,16 +350,20 @@ test("directory sync failure stops migration before pruning any earlier snapshot
   assert.ok(earlier);
   const sync = fs.fsyncSync;
   const failure = new Error("injected directory sync failure");
+  let failOnDirectorySync = 1;
+  let directorySyncs = 0;
   const mock = t.mock.method(fs, "fsyncSync", (fd: number) => {
     if (!fstatSync(fd).isDirectory()) return sync(fd);
     const names = backups(dir, "app.db");
     assert.equal(names.length, 2, "the new snapshot must be linked before syncing");
     assert.ok(names.includes(earlier), "the earlier snapshot must survive until syncing succeeds");
-    throw failure;
+    if (++directorySyncs === failOnDirectorySync) throw failure;
+    sync(fd);
   });
   syncBuiltinESMExports();
   try {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (failOnDirectorySync of [1, 2]) {
+      directorySyncs = 0;
       assert.throws(() => openDatabase(file, { migrationBackupKeep: 1 }), {
         message: /pre-migration database backup failed/,
         cause: failure,
@@ -376,6 +380,55 @@ test("directory sync failure stops migration before pruning any earlier snapshot
     assert.ok(existsSync(join(backupDir(dir, "app.db"), earlier)));
   } finally {
     unchanged.close();
+  }
+});
+
+test("a second prune deletion failure preserves the new snapshot and allows migration", (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, "app.db");
+  openDatabase(file, { migrations: MIGRATIONS.slice(0, 1) }).close();
+  openDatabase(file, { migrations: MIGRATIONS.slice(0, 2) }).close();
+  const previous = backups(dir, "app.db");
+  assert.equal(previous.length, 2);
+  const location = backupDir(dir, "app.db");
+  const olderPaths = previous.map((name) => join(location, name));
+  const attempted: string[] = [];
+  const unlink = fs.unlinkSync;
+  const warn = t.mock.method(console, "warn", () => {});
+  const mock = t.mock.method(fs, "unlinkSync", (path: Parameters<typeof unlink>[0]) => {
+    if (typeof path === "string" && olderPaths.includes(path)) {
+      attempted.push(path);
+      if (attempted.length === 2) throw Object.assign(new Error("injected prune failure"), { code: "EIO" });
+    }
+    unlink(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    const migrated = openDatabase(file, { migrationBackupKeep: 1 });
+    try {
+      assert.deepEqual(rows(migrated, "SELECT version FROM schema_migration"),
+        MIGRATIONS.map(({ version }) => ({ version })));
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  assert.deepEqual(attempted, olderPaths);
+  assert.equal(existsSync(olderPaths[0]!), false);
+  assert.ok(existsSync(olderPaths[1]!));
+  assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [
+    ["Migration backup retention could not be enforced."],
+  ]);
+  const added = backups(dir, "app.db").filter((name) => !previous.includes(name));
+  assert.equal(added.length, 1);
+  const snapshot = new DatabaseSync(join(location, added[0]!), { readOnly: true });
+  try {
+    assert.deepEqual(rows(snapshot, "SELECT MAX(version) AS version FROM schema_migration"), [{ version: 2 }]);
+  } finally {
+    snapshot.close();
   }
 });
 
