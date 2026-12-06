@@ -13,13 +13,13 @@ import { createConfiguredApp } from "../src/index.ts";
 import { createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, type RuntimeStart } from "../src/runtime/index.ts";
 import { applyOps } from "../src/now/apply.ts";
 import type { NowSnapshot, StreamMessage } from "../src/now/contract.ts";
-import { checkSnapshot } from "../src/now/sample/rules.ts";
-import { FIXED_CLOCK, SCENARIOS } from "../src/now/sample/scenarios.ts";
-import { assemble as sampleNow } from "../src/now/sample/world.ts";
+import { checkSnapshot } from "./fixtures/now/rules.ts";
+import { FIXED_CLOCK, SCENARIOS } from "./fixtures/now/scenarios.ts";
+import { assemble as sampleNow } from "./fixtures/now/world.ts";
 import { applySettingsOps } from "../src/settings/apply.ts";
 import type { SettingsMessage, SettingsSnapshot } from "../src/settings/contract.ts";
-import { SETTINGS_SCENARIOS } from "../src/settings/sample/scenarios.ts";
-import { assemble as sampleSettings, CHOICES } from "../src/settings/sample/world.ts";
+import { SETTINGS_SCENARIOS } from "./fixtures/settings/scenarios.ts";
+import { assemble as sampleSettings, CHOICES } from "./fixtures/settings/world.ts";
 import { CONNECTIONS } from "../src/server/settings-data.ts";
 import { stopServing } from "../src/server/shutdown.ts";
 import { storedTaskSource } from "../src/server/task-source.ts";
@@ -601,7 +601,7 @@ test("a project check verifies issue reads and displays that scope on the Projec
   assert.equal(s.projects[0].test?.state, "passed");
   const html = renderSettingsPage({
     view: "board", state: s, connection: { kind: "live" }, now: FIXED_CLOCK, clockOffset: 0, section: "projects",
-    form: null, pending: new Map(), brand: "", sample: null,
+    form: null, pending: new Map(), brand: "",
   });
   assert.match(html, /Can read issues in this repository/i);
   assert.match(html, /Test issue read access for work/);

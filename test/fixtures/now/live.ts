@@ -1,7 +1,7 @@
 // Scripted behaviour of the sample server, kept apart from HTTP so tests can drive it: the live day
 // of the scenario "normal", and the replies to posts. These are sample scripts, not engine rules.
 
-import { OPEN_RUN_STATES, type WaitReason } from "../contract.ts";
+import { OPEN_RUN_STATES, type WaitReason } from "../../../src/now/contract.ts";
 import { healthDegraded, runOverdue, waitLonger, workFinishes } from "./fixtures.ts";
 import { addActivity, waitingOnFor, type WBatch, type WCard, type World } from "./world.ts";
 

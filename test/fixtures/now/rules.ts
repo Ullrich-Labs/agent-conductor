@@ -2,7 +2,7 @@
 // (rules 4 to 7) and the derivations of sections 4 and 5 that a snapshot alone can show.
 // Returns a list of problems; an empty list means the snapshot follows the contract.
 
-import { LANE_ORDER, OPEN_RUN_STATES, type Card, type Lane, type NowSnapshot, type Stage } from "../contract.ts";
+import { LANE_ORDER, OPEN_RUN_STATES, type Card, type Lane, type NowSnapshot, type Stage } from "../../../src/now/contract.ts";
 import { needOptionIds, waitingOnFor } from "./world.ts";
 
 const LANE_OF_STAGE: Record<Stage, Lane> = {

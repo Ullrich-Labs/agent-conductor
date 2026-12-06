@@ -1,4 +1,4 @@
-// Project stored facts onto the Settings contract. Shared by the database and sample adapters.
+// Project stored facts onto the Settings contract. Shared by the database and test fixtures.
 
 import {
   AUDIT_LIMIT, ROLE_COMMANDS, ROLE_DENIED, SLOT_ROLES, type AuditEntry, type ChecklistItem, type Choices, type CommandName,

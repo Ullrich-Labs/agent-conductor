@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%APP_TITLE%</title>
+<link rel="stylesheet" href="/static/styles.css">
+<script type="module" src="/app/web/sign-in.js"></script>
+</head>
+<body>
+<main class="signin panel" aria-labelledby="signin-title">
+  <h1 id="signin-title">Sign in</h1>
+  <form id="sign-in-form" method="post" action="/api/auth/session">
+    <label class="field" for="login-name"><span>Login name</span>
+      <input id="login-name" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+    </label>
+    <label class="field" for="login-password"><span>Password</span>
+      <input type="password" id="login-password" name="password" autocomplete="current-password" required>
+    </label>
+    <p class="err" id="sign-in-error" role="alert"></p>
+    <button class="btn pri" id="sign-in-submit" type="submit" disabled>Sign in</button>
+  </form>
+  <noscript>Enable JavaScript to sign in.</noscript>
+</main>
+</body>
+</html>

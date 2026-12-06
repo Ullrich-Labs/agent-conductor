@@ -264,21 +264,6 @@ export type Op =
   | { op: "day.put"; dayStart: Ms }
   | { op: "activity.add"; item: ActivityItem };
 
-export interface StreamFixture {
-  name: string;
-  steps: StreamFixtureStep[];
-}
-
-export type StreamFixtureStep =
-  | { step: "snapshot"; snapshot: NowSnapshot }
-  | { step: "expect_open"; boot: string; after: number; access: string }
-  | { step: "message"; message: StreamMessage }
-  | { step: "close"; cause: "network" | "server" }
-  | { step: "refuse"; status: 401 }
-  | { step: "silence"; ms: number }
-  | { step: "expect_state"; snapshot: NowSnapshot }
-  | { step: "expect_sign_in" };
-
 /** Lanes in board order (section 2.3: always five). */
 export const LANE_ORDER: readonly Lane[] = ["up_next", "working", "review_fix", "gate_merge", "done_today"];
 
