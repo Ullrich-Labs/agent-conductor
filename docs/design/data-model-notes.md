@@ -34,8 +34,9 @@ section 7. Code: `src/db/` (migrations in `src/db/migrations/`). Tests: `test/db
 - **`transaction()` is synchronous.** Its type refuses an async callback. At run time a returned promise rolls
   back and throws, because writes after an `await` would land outside the transaction. The callback runs in a
   scope (`AsyncLocalStorage`) that ends with the transaction. A connection from `openDatabase` and every
-  statement and iterator it hands out refuse SQL from code still in an ended scope (after an `await`, or in a
-  timer started inside the callback).
+  statement, iterator and session it hands out refuse every method call from code still in an ended scope (after
+  an `await`, or in a timer started inside the callback), `close()` included. A returned thenable's own `then` is
+  never called. Binary results such as a changeset are returned untouched.
 - **An exported copy is made with `VACUUM INTO`** (`exportDatabase`). The copy opens with the same code.
 - **Rule 3 is two-way: a closed run has no deadline** (engine.md section 4). Closing a run clears it.
 - **Rule 20: "finished batch" means `done` or `stopped`.** The trigger refuses any insert into such a batch and

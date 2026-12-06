@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import test from "node:test";
+import { types } from "node:util";
 import * as db from "../src/db/index.ts";
 import { memoryDb } from "./support/db.ts";
 
@@ -322,6 +323,70 @@ test("code that runs on after its transaction ended cannot write: not after an a
   // Code outside any transaction scope keeps working after all this.
   db.recordEvent(conn, { at: 4, kind: "later", card_id: card, actor: "test" });
   assert.equal(conn.isTransaction, false);
+});
+
+test("a thenable returned by a transaction callback is never called", async () => {
+  const { conn, card } = setup();
+  let called = false;
+  const thenable = {
+    then(_resolve: unknown, reject: (error: Error) => void) {
+      called = true;
+      db.recordEvent(conn, { at: 9, kind: "from-then", card_id: card, actor: "test" });
+      reject(new Error("rejected"));
+    },
+  };
+  assert.throws(() => db.transaction(conn, () => thenable as never), /must be synchronous/);
+  db.transaction(conn, () => {
+    assert.throws(() => db.transaction(conn, () => thenable as never), /must be synchronous/);
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(called, false);
+  assert.deepEqual(db.listCardHistory(conn, card).map((e) => e.kind), ["card.created"]);
+});
+
+test("a timer started inside a transaction cannot close the connection or use its other methods", async () => {
+  const { conn } = setup();
+  const refused: string[] = [];
+  let finished!: () => void;
+  const done = new Promise<void>((resolve) => (finished = resolve));
+  db.transaction(conn, () => {
+    setTimeout(() => {
+      const calls: [string, () => unknown][] = [
+        ["close", () => conn.close()],
+        ["exec", () => conn.exec("SELECT 1")],
+        ["prepare", () => conn.prepare("SELECT 1")],
+        ["function", () => conn.function("later", () => 1)],
+        ["location", () => conn.location()],
+        ["createSession", () => conn.createSession()],
+      ];
+      for (const [name, call] of calls) {
+        try {
+          call();
+        } catch (error) {
+          if ((error as Error).message.includes("after its transaction ended")) refused.push(name);
+        }
+      }
+      finished();
+    }, 5);
+  });
+  await done;
+  assert.deepEqual(refused, ["close", "exec", "prepare", "function", "location", "createSession"]);
+  assert.equal(conn.isOpen, true);
+  assert.equal(db.listProjects(conn).length, 1);
+});
+
+test("binary results such as a changeset are returned as they are", () => {
+  const source = memoryDb();
+  const target = memoryDb();
+  const session = source.createSession({ table: "project" });
+  db.insertProject(source, { name: "one", repo: "acme/one" }, 1);
+  const changeset = session.changeset();
+  assert.ok(changeset instanceof Uint8Array);
+  assert.equal(types.isProxy(changeset), false);
+  assert.equal(types.isProxy(session), true); // the session itself can run SQL, so it is guarded
+  assert.equal(target.applyChangeset(changeset), true);
+  assert.deepEqual(db.listProjects(target).map((p) => p.repo), ["acme/one"]);
 });
 
 test("acceptance check 4: only the two history lists read event or run_transition", () => {

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { types } from "node:util";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { migrate } from "./migrate.ts";
 import { MIGRATIONS, type Migration } from "./migrations/index.ts";
@@ -96,8 +97,8 @@ export function transaction<T>(db: Db, fn: () => Synchronous<T>): Synchronous<T>
       scope.ended = true;
     }
     if (isThenable(result)) {
-      // Keep the rejection from going unhandled; the caller gets the TypeError below instead.
-      Promise.resolve(result).catch(() => undefined);
+      // The result's own then() is never called: it could run code outside the scope.
+      silenceNativeRejection(result);
       throw new TypeError("transaction callback returned a promise; it must be synchronous");
     }
     db.exec(nested ? `RELEASE ${name}` : "COMMIT");
@@ -121,6 +122,22 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
+/**
+ * An async callback returns a plain native promise; if it rejects later, that rejection would go unhandled and end
+ * the process. Attach a no-op handler with the built-in then, which runs no code of the promise. Other thenables
+ * are left alone.
+ */
+function silenceNativeRejection(value: PromiseLike<unknown>): void {
+  if (
+    types.isPromise(value) &&
+    Object.getPrototypeOf(value) === Promise.prototype &&
+    !Object.hasOwn(value, "then") &&
+    !Object.hasOwn(value, "constructor")
+  ) {
+    Promise.prototype.then.call(value, undefined, () => undefined);
+  }
+}
+
 let savepointCounter = 0;
 
 interface Scope {
@@ -137,17 +154,16 @@ function checkScope(): void {
 }
 
 /**
- * Wraps a connection so that every method call, every statement it prepares and every iterator those return
- * first checks the transaction scope. Getters (isTransaction, isOpen) and close() pass through unchecked.
+ * Wraps a connection so that every method call (close() and the other lifecycle methods included), every
+ * statement it prepares and every iterator or session those return first checks the transaction scope. Getters
+ * (isTransaction, isOpen) pass through.
  */
 function guarded<T extends object>(target: T): T {
   const wrappers = new Map<PropertyKey, unknown>();
   const proxy: T = new Proxy(target, {
     get(object, property) {
       const value: unknown = Reflect.get(object, property, object);
-      if (typeof value !== "function" || property === "close") {
-        return typeof value === "function" ? value.bind(object) : value;
-      }
+      if (typeof value !== "function") return value;
       let wrapper = wrappers.get(property);
       if (wrapper === undefined) {
         wrapper = (...args: unknown[]) => {
@@ -164,9 +180,13 @@ function guarded<T extends object>(target: T): T {
   return proxy;
 }
 
-/** Statements, iterators and other handles (class instances) can run SQL later; rows and plain results cannot. */
+/**
+ * Statements, iterators, sessions and other handles (class instances) can run SQL later. Rows, plain results and
+ * binary values (a changeset, a blob) cannot, and are returned untouched.
+ */
 function needsGuard(value: unknown): value is object {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  if (ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value)) return false;
   const prototype: unknown = Object.getPrototypeOf(value);
   return prototype !== null && prototype !== Object.prototype;
 }
