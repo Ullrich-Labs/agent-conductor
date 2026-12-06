@@ -22,6 +22,13 @@ export function createSettingsWorker(db: Db, options: {
 
   async function check(request: TestRequest): Promise<TestOutcome> {
     const { target, id } = request;
+    if (request.pairing && target === "server" && typeof id === "number") {
+      try {
+        return await checks.pairEnvironment?.(id) ? "passed" : "pairing_failed";
+      } catch {
+        return "pairing_failed";
+      }
+    }
     let check: KeyProbe | undefined;
     let name: string;
     if (target === "connection" && id === "github") {

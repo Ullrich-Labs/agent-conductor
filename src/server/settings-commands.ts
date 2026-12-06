@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { createKeyStore, RequestContext } from "../auth/index.ts";
 import {
   addHostWithSlots, editHostSlots, editProject, enqueueOutbox, getHost, getOutbox, getProject, getSecretRevision, insertProject,
-  listActiveSlots, listHosts, listOpenLeases, listProjects, moveOutbox, recordEvent, setHostEnabled,
+  listActiveSlots, listHosts, listOpenLeases, listProjects, moveOutbox, recordAudit, recordEvent, setHostEnabled,
   setHostRuntimeHealth, writeSettingValue, type Db,
 } from "../db/index.ts";
 import { SLOT_ROLES, ROLE_COMMANDS, ROLE_DENIED, type Choices, type CommandName, type RulesDefaults, type SlotRole } from "../settings/contract.ts";
@@ -95,7 +95,7 @@ function availableProjectName(repo: string, used: ReadonlySet<string>): string {
   return `${repo} (${suffix})`;
 }
 
-function startTest(db: Db, body: Body, at: number, commandId: string | undefined): void {
+function startTest(db: Db, body: Body, at: number, commandId: string | undefined, pairing?: TestRequest["pairing"]): void {
   const { target, id } = body;
   let keyRevision: number | null = null;
   if (target === "connection") {
@@ -113,7 +113,7 @@ function startTest(db: Db, body: Body, at: number, commandId: string | undefined
   }
   const latest = readSettingsTests(db)(target, id as string | number)?.latest;
   if (latest && latest.sent_at === null) refuse(409, "A test is running.");
-  const request: TestRequest = { target, id: id as string | number, keyRevision, commandId };
+  const request: TestRequest = { target, id: id as string | number, keyRevision, commandId, ...(pairing && { pairing }) };
   enqueueOutbox(db, { kind: "settings_test", dedupe_key: `settings-test:${randomUUID()}`, payload: request }, at);
 }
 
@@ -121,7 +121,7 @@ function startTest(db: Db, body: Body, at: number, commandId: string | undefined
 export function settingsCommand(db: Db, context: RequestContext, body: Body, current: {
   projects: { id: number; rules: RulesDefaults }[];
 }, choices: Choices, keyStore: ReturnType<typeof createKeyStore> | undefined, at: number,
-commandId: string | undefined, hostChanged?: (id: number, enabled: boolean) => void): void {
+commandId: string | undefined, hostChanged?: (id: number, enabled: boolean) => void, pairingConfigured = false): void {
   const actor = context.require("viewer");
   const name = body.command as CommandName;
   if (typeof name !== "string" || !COMMAND_NAMES.has(name)) refuse(400, "Unknown command.");
@@ -131,6 +131,15 @@ commandId: string | undefined, hostChanged?: (id: number, enabled: boolean) => v
   const by = actor.userId;
   switch (name) {
     case "test": startTest(db, body, at, commandId); return;
+    case "server.pair": {
+      const host = isId(body.id) ? getHost(db, body.id) : undefined;
+      if (!host) refuse(400, "No server with that id.");
+      if (!pairingConfigured) refuse(409, "Configure a runtime before pairing this server.");
+      const reason = host.runtime_identity_state && host.runtime_identity_state !== "unpaired" ? "replace_identity" : "initial_pairing";
+      startTest(db, { target: "server", id: host.id }, at, commandId, { by, reason });
+      recordAudit(db, { at, user_id: by, action: "host.pair_requested", target: `host:${host.id}`, detail: { reason } });
+      return;
+    }
     case "key.replace": {
       const connection = CONNECTIONS.find((c) => c.id === body.connectionId && body.key === "token");
       if (!connection) refuse(400, "No such key.");
@@ -222,7 +231,14 @@ export function finishSettingsTest(db: Db, id: number, outcome: TestOutcome, at:
     sent_at: finishedAt, last_error: passed ? null : outcome,
   })) return;
   if ((passed || outcome === "unreachable") && request.target === "server" && typeof request.id === "number") {
-    setHostRuntimeHealth(db, request.id, passed ? "online" : "offline", finishedAt);
+    const paired = passed && request.pairing !== undefined;
+    const mismatch = getHost(db, request.id)?.runtime_identity_state === "mismatch";
+    setHostRuntimeHealth(db, request.id, passed && (paired || !mismatch) ? "online" : "offline", finishedAt, undefined,
+      paired ? "paired" : undefined);
+  }
+  if (request.pairing) {
+    recordAudit(db, { at: finishedAt, user_id: request.pairing.by, action: passed ? "host.paired" : "host.pair_failed",
+      target: `host:${request.id}`, detail: { reason: request.pairing.reason } });
   }
   return request.commandId;
 }

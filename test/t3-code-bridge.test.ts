@@ -161,9 +161,9 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
             return;
           }
         } else {
-          assert.equal(payload.type, "queued-run.cancel");
-          assert.equal(payload.runId, runs[1]!.id);
-          Object.assign(runs[1]!, { status: "cancelled", completedAt: "later" });
+          const target = runs.find((run) => run.id === payload.runId)!;
+          assert.equal(payload.type, target.status === "queued" ? "queued-run.cancel" : "run.interrupt");
+          Object.assign(target, { status: "cancelled", completedAt: "later" });
         }
       }
       this.dispatchEvent(new MessageEvent("message", {
@@ -178,6 +178,7 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   t.after(() => Object.defineProperty(globalThis, "WebSocket", webSocket));
 
   const runtime = new T3CodeRuntime(bridge, () => undefined);
+  assert.equal(await bridge.pairEnvironment(), true);
   const next = new T3CodeRuntime(restarted, () => undefined);
   const parent = await runtime.start({ launchKey: "work", project: "project", prompt: "Implement the task.",
     model: { provider: "codex", name: "example-model" }, reporting: { url: reportUrl, token: workerToken } });
@@ -306,7 +307,6 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
 
   const before = await next.status(parent);
   assert.equal(before.status, "idle");
-  assert.deepEqual(await next.cancel(parent), { workerProcess: "stopped", backgroundProcesses: "unchecked" });
   const [secondFix] = await next.list("fix-two");
   assert.ok(secondFix);
   threadOnly = true;
@@ -317,7 +317,6 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   assert.deepEqual(await next.cancel(recovered.handle), { workerProcess: "stopped", backgroundProcesses: "unchecked" });
   assert.deepEqual(await next.status(parent), before);
   assert.deepEqual(stops, [
-    { threadId, runId: runs[0]!.id },
     { threadId, runId: runs[1]!.id },
     { threadId, runId: runs[1]!.id },
   ]);
@@ -420,7 +419,7 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
     loseReply = false;
     await assert.rejects(next.wasSent(parent, "reminder-1"), unclear, "an invisible turn has an unknown outcome");
     assert.equal((await next.status(parent)).status, "idle", "an unconfirmed reminder does not hide its parent");
-    assert.equal((await next.cancel(parent)).workerProcess, "stopped", "a missing reminder does not block stopping the parent");
+    assert.equal((await next.cancel(parent)).workerProcess, "unchecked", "a missing dispatched reminder may still run");
     await assert.rejects(next.send(parent, "Send the missing report.", "reminder-1", undefined, reporting), unclear);
     assert.equal(sends, beforeSend + 1);
     visibleRuns++;
@@ -434,17 +433,72 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
     assert.equal(received.at(-1), `Bearer ${workerToken}`);
 
     restarted.close();
-    const afterRestart = new T3CodeBridge({ ...options, store });
+    const afterRestart = new T3CodeBridge({ ...options, store,
+      async workerHasStopped(target) { return { ...target, stopped: true }; } });
     t.after(() => afterRestart.close());
     assert.deepEqual(await afterRestart.restoreReportRelays((key) => key === parent.launchKey ? reporting : undefined), []);
     assert.equal(await submit(nudgePath), 204);
     assert.equal(received.at(-1), `Bearer ${workerToken}`);
     await assert.rejects(submit(workPath!), { code: "ENOENT" });
+    assert.equal((await new T3CodeRuntime(afterRestart, () => undefined).cancel(parent)).workerProcess, "stopped");
+    assert.equal(runs.at(-1)?.status, "cancelled");
+    await assert.rejects(submit(nudgePath), { code: "ENOENT" });
 
     archivedAt = "earlier";
     await assert.rejects(next.send(parent, "Send the missing report.", "reminder-2", undefined, reporting), permanent);
     assert.equal(sends, beforeSend + 1);
   });
+});
+
+test("cancellation interrupts the parent and every visible reminder while holding for an invisible turn", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "cancel-reminders-"));
+  const store = new DatabaseSync(":memory:");
+  const bridge = new T3CodeBridge({ store, endpoint: new URL("https://api.github.com"), bearer: "synthetic-session",
+    installationId: "cancel-test", reportDirectory: directory,
+    async workerHasStopped(target) { return { ...target, stopped: true }; },
+  });
+  const socket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
+  t.after(() => { bridge.close(); store.close(); rmSync(directory, { recursive: true, force: true });
+    Object.defineProperty(globalThis, "WebSocket", socket); });
+  const threadId = "shared-thread";
+  const turns = ["parent", "queued", "running", "invisible"].map((reference) => ({
+    reference, id: `native-${reference}`, userMessageId: `bridge:message:${reference}`, threadId,
+    status: reference === "queued" ? "queued" : "running", completedAt: null as string | null,
+  }));
+  const insert = store.prepare(`INSERT INTO t3_bridge_launch
+    (launch_key, reference, project, thread_id, delivery, parent_ref, nudge) VALUES (?, ?, 'project', ?, ?, ?, ?)`);
+  for (const { reference } of turns) insert.run(reference, reference, threadId, reference === "invisible" ? "dispatching" : "accepted",
+    reference === "parent" ? null : "parent", reference === "parent" ? null : 1);
+  let reveal = false;
+  t.mock.method(globalThis, "fetch", (url: URL) => url.pathname.endsWith("/rpc") ? Response.json({ ticket: "stub" })
+    : Response.json({ projection: { thread: { id: threadId, projectId: "project" },
+        runs: turns.filter((turn) => turn.reference !== "invisible" || reveal) } }));
+  const stops = new Map<string, string>();
+  class StubSocket extends EventTarget {
+    constructor() {
+      super();
+      queueMicrotask(() => this.dispatchEvent(new Event("open")));
+    }
+    send(body: string) {
+      const { payload } = JSON.parse(body);
+      const turn = turns.find(({ id }) => id === payload.runId)!;
+      stops.set(turn.reference, payload.type);
+      Object.assign(turn, { status: "cancelled", completedAt: "later" });
+      this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ _tag: "Exit", requestId: "1", exit: { _tag: "Success" } }) }));
+    }
+    close() {}
+  }
+  Object.defineProperty(globalThis, "WebSocket", { ...socket, value: StubSocket });
+  const runtime = new T3CodeRuntime(bridge, () => undefined);
+  const handle = { launchKey: "parent", reference: "parent" };
+  assert.equal((await runtime.cancel(handle)).workerProcess, "unchecked");
+  assert.equal(stops.get("parent"), "run.interrupt");
+  assert.equal(stops.get("queued"), "queued-run.cancel");
+  assert.equal(stops.get("running"), "run.interrupt");
+  assert.equal(stops.has("invisible"), false);
+  reveal = true;
+  assert.equal((await runtime.cancel(handle)).workerProcess, "stopped");
+  assert.equal(stops.get("invisible"), "run.interrupt");
 });
 
 test("thread absence requires fresh status evidence, intervening health, and an isolated failure", async (t) => {
@@ -483,6 +537,7 @@ test("thread absence requires fresh status evidence, intervening health, and an 
       return Response.json({ projection: { thread: { id: threadId, projectId: "project", archivedAt: mode === "archived" ? "earlier" : null }, runs } });
     });
     t.after(() => { bridge.close(); store.close(); rmSync(directory, { recursive: true, force: true }); });
+    assert.equal(await bridge.pairEnvironment(), true);
     assert.equal((await next.status(first!)).status, "running");
     return { bridge, next, store, interval, modes, first: first!, same: same!, other: other!, health,
       changeIdentity() { environmentId = "other-environment"; },

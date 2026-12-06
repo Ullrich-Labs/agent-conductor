@@ -490,13 +490,13 @@ export class EngineLoop {
       if (!this.#active) return;
       if (!host.enabled) continue;
       await this.#tryRead(async () => {
-        const { available, cancelConfirmation, warning } = await this.#runtime.health(host.id);
+        const { available, cancelConfirmation, warning, identityState } = await this.#runtime.health(host.id);
         const state = available ? "online" : "offline";
         if (!this.#active) return;
         db.transaction(this.#db, () => {
           this.#assertOwner();
           const at = this.#clock.now();
-          db.setHostRuntimeHealth(this.#db, host.id, state, at, cancelConfirmation ?? null);
+          db.setHostRuntimeHealth(this.#db, host.id, state, at, cancelConfirmation ?? null, identityState);
           this.#recordHostWarning(host, available, warning, at);
         });
         this.wake();

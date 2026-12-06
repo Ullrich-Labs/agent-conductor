@@ -160,7 +160,7 @@ test("an issue lane checkpoints the next page without advancing its watermark pa
   assert.equal(listProjectCards(db, project).length, 5);
   assert.equal(JSON.parse(getProject(db, project)!.task_cursor!).since, null);
   await sync();
-  assert.deepEqual(pages, [1, 2, 3, 4, 5, 5, 6, 7, 8]);
+  assert.deepEqual(pages, [1, 2, 3, 4, 5, 5, 4, 5, 6, 7, 8]);
   assert.equal(listProjectCards(db, project).length, 8);
   const cursor = JSON.parse(getProject(db, project)!.task_cursor!);
   assert.equal(cursor.since, start);
@@ -196,6 +196,32 @@ for (const change of ["editing", "deleting"] as const) test(`${change} a scanned
   const rescanned = await source.readChanges(repo, remainder.cursor, noTargets, undefined, undefined, poll);
   if (change === "editing") assert.equal(rescanned.issues.find(({ number }) => number === 1)?.updatedAt, Date.parse(at(59)));
   else assert.equal(rescanned.issues[0]?.number, 2);
+});
+
+test("a deleted issue and reversed creation-time ties preserve unseen members of the checkpoint", async () => {
+  const sharedTime = new Date(start + 499_000).toISOString();
+  const rows = Array.from({ length: 700 }, (_, index) => issue(index + 1, {
+    created_at: index === 500 ? sharedTime : new Date(start + index * 1_000).toISOString(),
+  }));
+  const { source } = fakeGitHub((url) => {
+    const ordered = [...rows].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || Number(b.number) - Number(a.number));
+    const page = Number(url.searchParams.get("page") ?? 1);
+    const next = new URL(url);
+    next.searchParams.set("page", String(page + 1));
+    const headers = page * 100 < ordered.length ? { link: `<${next.href}>; rel="next"` } : undefined;
+    return Response.json(ordered.slice((page - 1) * 100, page * 100), { headers });
+  });
+  const lane = { lane: "issues", intervalMs: 30_000 } as const;
+  const first = await source.readChanges(repo, null, noTargets, undefined, undefined, lane);
+  assert.equal(first.issues.at(-1)?.number, 501);
+  assert.equal(first.cursor.since, null);
+  assert.deepEqual(first.cursor.issuePage?.boundary.numbers, [501]);
+  rows.shift();
+  const rest = await source.readChanges(repo, first.cursor, noTargets, undefined, undefined, lane);
+  assert.equal(rest.issues[0]?.number, 500);
+  assert.equal(rest.issues.some(({ number }) => number === 501), false);
+  assert.equal(new Set([...first.issues, ...rest.issues].map(({ number }) => number)).size, 700);
+  assert.equal(rest.cursor.issuePage, undefined);
 });
 
 test("posts comments, changes one label at a time, and writes issue state", async () => {

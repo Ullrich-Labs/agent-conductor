@@ -264,7 +264,7 @@ export class GitHubTaskSource implements TaskSource {
       listUrl.searchParams.set("since", new Date(since).toISOString().replace(".000Z", "Z"));
     }
 
-    const checkpoint = cursor?.issuePage?.first === listUrl.href && cursor.issuePage.boundary && cursor.issuePage.anchor
+    const checkpoint = cursor?.issuePage?.first === listUrl.href && Array.isArray(cursor.issuePage.boundary?.numbers) && cursor.issuePage.anchor
       ? cursor.issuePage : undefined;
     const issuePathPattern = /^\/repositories\/\d+\/issues$/;
     const startedAt = checkpoint?.startedAt ?? this.#now();
@@ -282,11 +282,15 @@ export class GitHubTaskSource implements TaskSource {
     const visited = new Set<string>();
     let latest = checkpoint?.latest ?? previousSince;
     let malformed = checkpoint?.malformed ?? false;
-    let boundary = checkpoint?.boundary;
+    const resumeBoundary = checkpoint?.boundary;
+    const resumedNumbers = new Set(resumeBoundary?.numbers);
+    let boundaryTime = resumeBoundary?.createdAt;
+    let boundaryNumbers = new Set(resumedNumbers);
     let anchor = checkpoint?.anchor ?? listUrl.href;
     let resolvingBoundary = checkpoint !== undefined;
     let page: URL | null = checkpoint ? paginationUrl(anchor, listUrl, issuePathPattern) : listUrl;
-    for (let readPages = 0; page !== null && (!bounded || readPages < ISSUE_PAGES_PER_POLL); readPages++) {
+    let processedPages = 0;
+    for (let readPages = 0; page !== null && (!bounded || processedPages < ISSUE_PAGES_PER_POLL); readPages++) {
       if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
       const etag = page === listUrl ? cursor?.validators[page.href] : undefined;
       const url = page;
@@ -316,11 +320,11 @@ export class GitHubTaskSource implements TaskSource {
           if (!next.searchParams.has(key)) next.searchParams.set(key, value);
         }
       }
-      const resumeBoundary = resolvingBoundary ? boundary : undefined;
-      if (resumeBoundary) {
+      if (resolvingBoundary && resumeBoundary) {
         const first = rows.map(issueBoundary).find((value) => value !== undefined);
         const pageNumber = Number(page.searchParams.get("page") ?? 1);
-        if ((!first || compareIssueBoundary(first, resumeBoundary) > 0) && pageNumber > 1) {
+        // Equal timestamps have no guaranteed secondary order. Start before the whole timestamp group.
+        if ((!first || first.createdAt >= resumeBoundary.createdAt) && pageNumber > 1) {
           page = new URL(page);
           page.searchParams.set("page", String(pageNumber - 1));
           anchor = page.href;
@@ -330,21 +334,30 @@ export class GitHubTaskSource implements TaskSource {
         visited.clear();
         visited.add(page.href);
       }
+      let progressed = false;
       for (const raw of rows) {
         const position = bounded ? issueBoundary(raw) : undefined;
-        if (position && resumeBoundary && compareIssueBoundary(position, resumeBoundary) <= 0) continue;
-        if (position && (!boundary || compareIssueBoundary(position, boundary) > 0)) boundary = position;
-        if (isRecord(raw) && Object.hasOwn(raw, "pull_request")) continue;
-        const issue = parseIssue(raw, repo);
-        if (issue === null) {
+        if (position && resumeBoundary && (position.createdAt < resumeBoundary.createdAt ||
+          (position.createdAt === resumeBoundary.createdAt && resumedNumbers.has(position.number)))) continue;
+        const isPull = isRecord(raw) && Object.hasOwn(raw, "pull_request");
+        const issue = isPull ? null : parseIssue(raw, repo);
+        if (!issue && !isPull) {
           malformed = true;
           continue;
         }
+        progressed = true;
+        if (position && (boundaryTime === undefined || position.createdAt > boundaryTime)) {
+          boundaryTime = position.createdAt;
+          boundaryNumbers = new Set();
+        }
+        if (position && position.createdAt === boundaryTime) boundaryNumbers.add(position.number);
+        if (!issue) continue;
         const earlier = issues.get(issue.number);
         if (earlier === undefined || issue.updatedAt >= earlier.updatedAt) issues.set(issue.number, issue);
         const observedAt = Math.min(issue.updatedAt, startedAt);
         latest = Math.max(latest ?? observedAt, observedAt);
       }
+      if (progressed) processedPages++;
       // A 304 can omit Link. Only cache a list confirmed to fit comfortably on one page.
       if (page === listUrl && next === null && rows.length < PAGE_SIZE && !malformed) {
         saveValidator(validators, page, response);
@@ -394,7 +407,9 @@ export class GitHubTaskSource implements TaskSource {
     }
 
     signal?.throwIfAborted();
-    const issuePage = page !== null && boundary ? { first: listUrl.href, anchor, boundary, latest, malformed, startedAt } : undefined;
+    const issuePage = page !== null && boundaryTime !== undefined ? {
+      first: listUrl.href, anchor, boundary: { createdAt: boundaryTime, numbers: [...boundaryNumbers] }, latest, malformed, startedAt,
+    } : undefined;
     const nextCursor = { ...cursor, since: page !== null || malformed ? previousSince : latest, validators, issuePage, nextIssue };
     return { cursor: nextCursor, issues: [...issues.values()], unavailable };
   }
@@ -677,10 +692,6 @@ function issueBoundary(value: unknown): { createdAt: number; number: number } | 
   if (!isRecord(value) || typeof value.created_at !== "string" || !isId(value.number)) return;
   const createdAt = Date.parse(value.created_at);
   if (Number.isFinite(createdAt)) return { createdAt, number: value.number };
-}
-
-function compareIssueBoundary(a: { createdAt: number; number: number }, b: { createdAt: number; number: number }): number {
-  return a.createdAt - b.createdAt || a.number - b.number;
 }
 
 function parseIssue(value: unknown, repo: string): TaskIssue | null {

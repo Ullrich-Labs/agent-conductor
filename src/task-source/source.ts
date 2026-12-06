@@ -7,7 +7,7 @@ export interface TaskCursor {
   missingPullRequests?: readonly number[];
   pullRequestMissesAt?: number;
   issuePage?: {
-    first: string; anchor: string; boundary: { createdAt: number; number: number };
+    first: string; anchor: string; boundary: { createdAt: number; numbers: number[] };
     latest: number | null; malformed: boolean; startedAt: number;
   };
   nextIssue?: number;

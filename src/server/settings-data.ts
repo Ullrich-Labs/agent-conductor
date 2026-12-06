@@ -41,6 +41,7 @@ export interface TestRequest {
   id: string | number;
   keyRevision: number | null;
   commandId?: string;
+  pairing?: { by: number; reason: "initial_pairing" | "replace_identity" };
 }
 
 const TEST_MESSAGES = {
@@ -54,6 +55,7 @@ const TEST_MESSAGES = {
   server_check_not_connected: "Configure the runtime’s server health endpoint to test this server.",
   key_unavailable: "The key required for this check is unavailable.",
   superseded: "The key changed before the check could run. Test again.",
+  pairing_failed: "Pairing failed. Check the server address and credentials, then try again.",
 } as const;
 
 export type TestOutcome = keyof typeof TEST_MESSAGES;

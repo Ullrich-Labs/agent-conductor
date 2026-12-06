@@ -9,6 +9,8 @@ const AUDIT_ACTIONS = new Map([
   ["secret.set", "Replaced key"], ["secret.rotate", "Rotated key encryption"], ["setting.set", "Changed a setting"],
   ["project.create", "Added project"], ["project.enabled", "Changed project"], ["project.edit", "Changed project"],
   ["host.create", "Added server"], ["host.enabled", "Changed server availability"], ["host.slots", "Changed slots"],
+  ["host.pair_requested", "Requested runtime pairing"], ["host.paired", "Paired runtime environment"],
+  ["host.pair_failed", "Runtime pairing failed"],
   ["slot.add", "Added slot"], ["slot.retire", "Retired slot"],
   ["user.create", "Added account"], ["user.role", "Changed role"], ["user.enabled", "Changed account availability"],
   ["user.password.change", "Changed password"], ["user.password.reset", "Reset password"],
@@ -17,7 +19,8 @@ const AUDIT_ACTIONS = new Map([
 
 function auditEntry(row: AuditRow, user: string, names: Map<string, string>): AuditEntry {
   const detail = row.detail === null ? null : JSON.parse(row.detail) as
-    Partial<{ enabled: boolean; from: string; to: string; slots: Partial<Record<keyof SlotCounts, number>> }> | null;
+    Partial<{ enabled: boolean; from: string; to: string; slots: Partial<Record<keyof SlotCounts, number>>;
+      reason: NonNullable<TestRequest["pairing"]>["reason"] }> | null;
   let action = AUDIT_ACTIONS.get(row.action) ?? "Recorded an account or settings change";
   if (row.action === "host.enabled" && typeof detail?.enabled === "boolean") {
     action = detail.enabled ? "Enabled server" : "Disabled server";
@@ -26,9 +29,11 @@ function auditEntry(row: AuditRow, user: string, names: Map<string, string>): Au
   const slotText = slots && (row.action === "host.slots" || row.action === "host.create")
     ? (["worker", "reviewer", "gate"] as const).filter((role) => Number.isSafeInteger(slots[role]))
       .map((role) => `${role} ${slots[role]}`).join(", ") : null;
+  const pairingReason = detail?.reason === "initial_pairing" ? "Initial environment pairing"
+    : detail?.reason === "replace_identity" ? "Replace the paired environment identity" : null;
   return {
     id: row.id, at: row.at, user, action, target: names.get(row.target) ?? "The app",
-    detail: slotText || null,
+    detail: slotText || pairingReason,
   };
 }
 
@@ -87,6 +92,7 @@ export function readSettings(
       return {
         id: h.id, name: h.name, enabled: Boolean(h.enabled), reachable: h.state === "online", cancelConfirmation: h.cancel_confirmation,
         reportRelayWarning: relayWarningHosts.has(h.id),
+        identityState: h.runtime_identity_state ?? undefined,
         checkedAt: h.health_checked_at, test: testView(history?.latest), slots: counts.get(h.id) ?? emptyCounts(),
       };
     }),

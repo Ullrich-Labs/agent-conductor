@@ -2550,7 +2550,7 @@ test("a bridge without a worker probe warns in Settings, retries unchecked stops
   const [need] = db.listOpenNeedsOwnerFor(conn, { card_id: first }).filter((entry) => entry.kind === "cancel_unclear");
   assert.equal(need?.run_id, run.id);
   assert.match(need!.reason, /worker may still be running/i);
-  assert.deepEqual(await runtime.health(), { available: true, cancelConfirmation: "unchecked" });
+  assert.deepEqual(await runtime.health(), { available: true, cancelConfirmation: "unchecked", identityState: "unpaired" });
   const settings = readSettings(conn, readBoardRows(conn), "UTC", DEFAULT_CHOICES);
   assert.match(settings.servers.find((host) => host.id === worker)!.line, /cancel cannot be confirmed automatically/i);
 });

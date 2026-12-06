@@ -31,7 +31,7 @@ export interface CreateCommands { project: CommandView; server: CommandView }
 export interface ChecklistItem { id: string; text: string; done: boolean }
 
 export type CommandName =
-  | "test" | "key.replace" | "project.add" | "project.edit" | "server.add" | "server.edit" | "server.set_enabled";
+  | "test" | "key.replace" | "project.add" | "project.edit" | "server.add" | "server.edit" | "server.set_enabled" | "server.pair";
 
 export interface CommandView {
   command: CommandName;
@@ -100,6 +100,7 @@ export interface SettingsServer {
   enabled: boolean;
   state: "ok" | "unreachable" | "disabled";
   checkedAt: Ms | null;
+  identityState?: "unpaired" | "paired" | "mismatch";
   slots: SlotCounts;
   line: string;
   test: TestView | null;
@@ -139,7 +140,8 @@ export type SettingsCommand = { commandId?: string } & (
   | { command: "project.edit"; id: Id; defaultBranch: string; enabled: boolean; rules: RulesDefaults }
   | { command: "server.add"; name: string; slots: Record<SlotRole, number> }
   | { command: "server.edit"; id: Id; slots: Record<SlotRole, number> }
-  | { command: "server.set_enabled"; id: Id; enabled: boolean });
+  | { command: "server.set_enabled"; id: Id; enabled: boolean }
+  | { command: "server.pair"; id: Id });
 
 /** The body of a 400, 403, 409 or 422 answer (section 4.2). */
 export interface CommandError { error: string; field: string | null }
@@ -147,8 +149,8 @@ export interface CommandError { error: string; field: string | null }
 /** Section 5: which commands each role may send. */
 export const ROLE_COMMANDS: Record<Role, ReadonlySet<CommandName>> = {
   viewer: new Set(),
-  operator: new Set(["test", "server.set_enabled"]),
-  admin: new Set(["test", "key.replace", "project.add", "project.edit", "server.add", "server.edit", "server.set_enabled"]),
+  operator: new Set(["test", "server.set_enabled", "server.pair"]),
+  admin: new Set(["test", "key.replace", "project.add", "project.edit", "server.add", "server.edit", "server.set_enabled", "server.pair"]),
 };
 
 export const ROLE_DENIED: Record<Exclude<Role, "admin">, string> = {

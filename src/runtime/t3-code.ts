@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import {
   RuntimeError, type AgentRuntime, type ReportReader, type RuntimeCancellation, type RuntimeHandle, type RuntimeObservation,
-  type RuntimeHealth, type RuntimeRun, type RuntimeStart, type RuntimeStatus, type RuntimeStatusCheck,
+  type RuntimeHealth, type RuntimeIdentityState, type RuntimeRun, type RuntimeStart, type RuntimeStatus, type RuntimeStatusCheck,
 } from "./runtime.ts";
 
 const STATUSES = {
@@ -64,9 +64,11 @@ export abstract class T3CodeTransport {
   abstract findRun(launchKey: string, signal?: AbortSignal): Promise<T3CodeRun | undefined>;
   abstract stopRun(reference: string, signal?: AbortSignal): Promise<T3CodeStop>;
   abstract checkHealth(signal?: AbortSignal): Promise<boolean>;
+  pairEnvironment?(signal?: AbortSignal): Promise<boolean>;
 
   get cancelConfirmation(): "configured" | "unchecked" { return "unchecked"; }
   get healthWarning(): RuntimeHealth["warning"] { return undefined; }
+  get identityState(): RuntimeIdentityState | undefined { return undefined; }
 
   /** Release or unreference sockets, timers, and other resources owned by this transport. */
   close(): void | Promise<void> {}
@@ -195,6 +197,8 @@ export class T3CodeRuntime implements AgentRuntime {
   async health(signal?: AbortSignal) {
     const { available } = await checkT3CodeHealth(this.#transport, signal);
     const warning = this.#transport.healthWarning;
-    return { available, cancelConfirmation: this.#transport.cancelConfirmation, ...(warning && { warning }) };
+    const identityState = this.#transport.identityState;
+    return { available, cancelConfirmation: this.#transport.cancelConfirmation, ...(warning && { warning }),
+      ...(identityState && { identityState }) };
   }
 }

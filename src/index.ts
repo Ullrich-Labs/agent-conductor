@@ -58,7 +58,8 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   });
   const app = createApp(db, {
     ...appOptions, engine: engine && { ...engine, reporting }, masterKeys, bearerPost: reports?.route,
-    settingsChecks: createSettingsChecks(env, fetcher, settingsHealthFetch), taskSourceFetch: fetcher,
+    settingsChecks: { ...createSettingsChecks(env, fetcher, settingsHealthFetch), pairEnvironment: bridge?.pairEnvironment },
+    taskSourceFetch: fetcher,
   });
   if (bridge === undefined) return app;
   let closing: Promise<void> | undefined;
@@ -104,6 +105,11 @@ function runtimeProvider(db: Db, createTransport: TransportFactory, reports: Ret
   }
   return {
     forHost: (hostId: number) => adapterForHost(hostId).runtime,
+    async pairEnvironment(hostId: number) {
+      const { transport } = adapterForHost(hostId);
+      if (!transport.pairEnvironment) return false;
+      return callPort(systemClock, 20_000, shutdown.signal, (signal) => transport.pairEnvironment!(signal));
+    },
     validateTransports() {
       for (const host of listHosts(db)) adapterForHost(host.id);
     },

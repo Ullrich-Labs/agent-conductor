@@ -7,6 +7,7 @@ export interface SettingsChecks {
   project: (repo: string) => KeyProbe;
   runtime?: KeyProbe;
   server?: (name: string) => KeyProbe;
+  pairEnvironment?: (id: number) => Promise<boolean>;
 }
 
 function configuredEndpoint(value: string | undefined): URL | undefined {

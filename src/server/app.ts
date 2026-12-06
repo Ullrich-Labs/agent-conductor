@@ -98,8 +98,9 @@ export function createApp(db: Db, options: AppOptions) {
         } else {
           const id = settingsCommandId(body);
           write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id,
-            loop && ((host_id, enabled) => { loop.accept({ type: "HostChanged", host_id, enabled }, "settings"); })), id);
-          if (body.command === "test") void worker?.wake();
+            loop && ((host_id, enabled) => { loop.accept({ type: "HostChanged", host_id, enabled }, "settings"); }),
+            options.settingsChecks?.pairEnvironment !== undefined), id);
+          if (body.command === "test" || body.command === "server.pair") void worker?.wake();
         }
       });
     }

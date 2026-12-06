@@ -8,6 +8,8 @@ Settings displays the result and timestamp from the same stored reachability obs
 and manual tests update them together when they establish reachability. The manual test row retains its
 own result and completion time, including credential errors and timeouts.
 
+Added environment identity status and the operator pairing action so background health probes cannot change which runtime the app trusts.
+
 ## Run it
 
 Start the app and sign in using the [startup steps](now-screen-notes.md#run-it). Open `/settings` or

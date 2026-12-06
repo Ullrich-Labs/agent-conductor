@@ -26,6 +26,7 @@ export interface RuntimeStart {
 }
 
 export type RuntimeStatus = "queued" | "running" | "idle" | "errored" | "gone";
+export type RuntimeIdentityState = "unpaired" | "paired" | "mismatch";
 
 export interface RuntimeObservation {
   /** Stable across reads of the same occurrence, distinct when a later occurrence returns to this status. */
@@ -50,6 +51,7 @@ export interface RuntimeHealth {
   /** Whether this runtime is configured to obtain worker-stop evidence. */
   readonly cancelConfirmation?: "configured" | "unchecked";
   readonly warning?: "missing_threads" | "identity_changed";
+  readonly identityState?: RuntimeIdentityState;
 }
 
 export type ReportReader = (launchKey: string) => AgentReport | undefined;

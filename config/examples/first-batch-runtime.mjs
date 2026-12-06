@@ -98,7 +98,9 @@ export function createTransport(host) {
     sendToRun: (...args) => withKey(() => bridge.sendToRun(...args)),
     wasSentToRun: (...args) => withKey(() => bridge.wasSentToRun(...args)),
     checkHealth: (...args) => withKey(() => bridge.checkHealth(...args)),
+    pairEnvironment: (...args) => withKey(() => bridge.pairEnvironment(...args)),
     get healthWarning() { return bridge?.healthWarning; },
+    get identityState() { return bridge?.identityState ?? "unpaired"; },
     cancelConfirmation: "unchecked",
     close() {
       closed = true;

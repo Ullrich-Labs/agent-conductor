@@ -41,6 +41,10 @@ export class T3ThreadEvidence {
       store.exec(`UPDATE t3_bridge_launch SET terminal_run = NULL, terminal_phase = NULL
         WHERE terminal_run = 'gone:' || reference`);
     }
+    if (!columns.some(({ name }) => name === "identity_confirmed")) {
+      store.exec(`ALTER TABLE t3_bridge_host_evidence ADD COLUMN identity_confirmed INTEGER NOT NULL DEFAULT 0;
+        UPDATE t3_bridge_host_evidence SET identity_confirmed = 1 WHERE identity IS NOT NULL`);
+    }
   }
 
   /** Called inside the same write transaction that will record the terminal run. */
@@ -82,7 +86,8 @@ export class T3ThreadEvidence {
   }
 
   get identity(): string | null {
-    return this.#store.prepare("SELECT identity FROM t3_bridge_host_evidence WHERE id = 1").get()!.identity as string | null;
+    const row = this.#store.prepare("SELECT identity FROM t3_bridge_host_evidence WHERE id = 1 AND identity_confirmed = 1").get();
+    return typeof row?.identity === "string" ? row.identity : null;
   }
 
   get warning(): RuntimeHealth["warning"] {
@@ -90,13 +95,9 @@ export class T3ThreadEvidence {
     return row.identity_changed ? "identity_changed" : row.warned ? "missing_threads" : undefined;
   }
 
-  verifyIdentity(identity: string, canPin: boolean): boolean {
+  verifyIdentity(identity: string): boolean {
     const { matches, changed } = transaction(this.#store, () => {
       const pinned = this.identity;
-      if (!pinned && canPin) {
-        this.#store.prepare("UPDATE t3_bridge_host_evidence SET identity = ? WHERE id = 1").run(identity);
-        return { matches: true, changed: false };
-      }
       if (pinned === null) return { matches: false, changed: false };
       const matches = pinned === identity;
       const changed = this.#store.prepare("UPDATE t3_bridge_host_evidence SET identity_changed = ? WHERE id = 1 AND identity_changed <> ?")
@@ -106,6 +107,19 @@ export class T3ThreadEvidence {
     });
     if (!matches && changed) console.error("T3 Code environment identity changed. Termination remains unconfirmed.");
     return matches;
+  }
+
+  pairIdentity(identity: string): void {
+    transaction(this.#store, () => {
+      if (this.identity !== identity) {
+        this.#invalidatePairs();
+        this.#store.exec(`DELETE FROM t3_bridge_thread_absence;
+          UPDATE t3_bridge_launch SET terminal_run = NULL, terminal_phase = NULL
+          WHERE terminal_run = 'gone:' || reference`);
+      }
+      this.#store.prepare(`UPDATE t3_bridge_host_evidence
+        SET identity = ?, identity_confirmed = 1, identity_changed = 0 WHERE id = 1`).run(identity);
+    });
   }
 
   healthyThread(threadId: string, now: number): void {

@@ -842,6 +842,89 @@ test("restarting with a new signing key warns in Settings and leaves the open re
   assert.deepEqual(readdirSync(reportDirectory), []);
 });
 
+test("Settings pairing ignores a misrouted first probe and audits a passing re-pair after restart", async (t) => {
+  const db = openDatabase(":memory:");
+  const directory = mkdtempSync(join(tmpdir(), "runtime-pair-"));
+  const file = join(directory, "bridge.db");
+  const host = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+  const operator = session(db, "engine-operator", "operator", FIXED_CLOCK);
+  const viewer = session(db, "engine-viewer", "viewer", FIXED_CLOCK);
+  const signing = Buffer.alloc(32, 2).toString("base64");
+  let environmentId = "misrouted";
+  let shellAvailable = true;
+  t.mock.method(globalThis, "fetch", (url: URL) => {
+    if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId });
+    assert.equal(url.pathname, "/api/orchestration/shell");
+    return shellAvailable ? Response.json({}) : new Response(null, { status: 503 });
+  });
+  t.mock.method(console, "error", () => {});
+  let store: DatabaseSync | undefined;
+  let app: ReturnType<typeof createConfiguredApp> | undefined;
+  async function close() {
+    await app?.close();
+    store?.close();
+    app = undefined;
+    store = undefined;
+  }
+  t.after(async () => { await close(); db.close(); rmSync(directory, { recursive: true, force: true }); });
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  async function start() {
+    store = new DatabaseSync(file);
+    const bridge = new T3CodeBridge({ store, installationId: "pairing-fixture", reportDirectory: directory,
+      endpoint: new URL("https://api.github.com"), bearer: "test-session" });
+    app = createConfiguredApp(db, { origins: [ORIGIN], now: () => FIXED_CLOCK, createTransport: () => bridge },
+      { APP_REPORT_SIGNING_KEY: signing });
+    await app.start();
+    await settle();
+  }
+  const post = (actor = operator, headers?: Record<string, string>) => dispatch(app!.handler, "/api/settings/command",
+    { ...actor, method: "POST", headers, body: { command: "server.pair", id: host } });
+  const snapshot = async () => (await dispatch(app!.handler, "/api/settings", operator)).json<SettingsSnapshot>();
+  const fingerprint = () => store!.prepare("SELECT identity FROM t3_bridge_host_evidence WHERE id = 1").get()?.identity;
+
+  await start();
+  assert.equal(fingerprint(), null, "background startup checks may never establish trust");
+  await close();
+  environmentId = "correct-first";
+  await start();
+  assert.equal((await snapshot()).servers[0]?.identityState, "unpaired");
+  assert.equal((await post(viewer)).statusCode, 403);
+  assert.equal((await post(operator, { origin: "https://github.com" })).statusCode, 403);
+  assert.equal(fingerprint(), null);
+  assert.equal((await post()).statusCode, 202);
+  await settle();
+  const first = createHash("sha256").update(environmentId).digest("hex");
+  assert.equal(fingerprint(), first);
+  assert.equal((await snapshot()).servers[0]?.identityState, "paired");
+
+  // Simulate a store from the prior bridge release, with a pin and no confirmation column.
+  await close();
+  const previous = new DatabaseSync(file);
+  previous.exec("ALTER TABLE t3_bridge_host_evidence DROP COLUMN identity_confirmed");
+  previous.close();
+  environmentId = "correct-replacement";
+  await start();
+  assert.equal(fingerprint(), first);
+  assert.equal(store!.prepare("SELECT identity_confirmed FROM t3_bridge_host_evidence").get()?.identity_confirmed, 1);
+  const mismatched = await snapshot();
+  assert.equal(mismatched.servers[0]?.identityState, "mismatch");
+  assert.equal(mismatched.servers[0]?.state, "unreachable");
+  assert.match(renderSettingsPage({ view: "board", state: mismatched, connection: { kind: "live" },
+    now: FIXED_CLOCK, clockOffset: 0, section: "servers", form: null, pending: new Map(), brand: "" }), /Pair again/);
+  shellAvailable = false;
+  assert.equal((await post()).statusCode, 202);
+  await settle();
+  assert.equal(fingerprint(), first);
+  shellAvailable = true;
+  assert.equal((await post()).statusCode, 202);
+  await settle();
+  assert.equal(fingerprint(), createHash("sha256").update(environmentId).digest("hex"));
+  assert.equal((await snapshot()).servers[0]?.identityState, "paired");
+  const entry = listAudit(db, 30).find((row) => row.action === "host.paired")!;
+  assert.equal(entry.user_id, operator.id);
+  assert.deepEqual(JSON.parse(entry.detail!), { reason: "replace_identity" });
+});
+
 for (const hook of ["restoreReportRelays", "recoverPendingStart"] as const) {
   test(`configured startup fails when the T3 Code transport is missing ${hook}`, async (t) => {
     const db = openDatabase(":memory:");
