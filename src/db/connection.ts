@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { closeSync, fchmodSync, fsyncSync, linkSync, mkdtempSync, openSync, readdirSync, rmSync, unlinkSync } from "node:fs";
+import {
+  closeSync, fchmodSync, fsyncSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, rmdirSync, rmSync, unlinkSync,
+} from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { types } from "node:util";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
@@ -30,19 +32,21 @@ export function openDatabase(file: string, options: OpenOptions = {}): Db {
   if (!Number.isSafeInteger(keep) || keep < 1) {
     throw new MigrationBackupError("Migration backup retention must be a positive integer.");
   }
+  const backupFile = onDisk ? resolve(file) : null;
   const db = new DatabaseSync(file, { enableForeignKeyConstraints: true });
   try {
     db.exec("PRAGMA foreign_keys = ON");
     // REPLACE deletes conflicting rows; with recursive triggers on, those deletes meet the delete guards.
     db.exec("PRAGMA recursive_triggers = ON");
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-    if (onDisk) {
+    if (backupFile !== null) {
       enableWal(db);
       // An outbox claim must survive loss of power before its outside action is sent.
       db.exec("PRAGMA synchronous = FULL");
+      reclaimInterruptedBackups(db, backupFile);
     }
     migrate(db, options.migrations ?? MIGRATIONS, options.now ?? Date.now,
-      onDisk ? () => backupBeforeMigration(resolve(file), keep) : undefined);
+      backupFile === null ? undefined : () => backupBeforeMigration(backupFile, keep));
     return guarded(db);
   } catch (error) {
     db.close();
@@ -85,13 +89,70 @@ export function exportDatabase(db: Db, target: string): void {
 
 export class MigrationBackupError extends Error {}
 
+const STAGING_PREFIX = ".migration-backup-";
+const TEMP_SUFFIX = /^[A-Za-z0-9]{6}$/;
+const SNAPSHOT_SUFFIX = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.db$/;
+const STAGED_FILES = new Set(["snapshot.db", "snapshot.db-journal", "snapshot.db-wal", "snapshot.db-shm"]);
+
+function snapshotNames(file: string): string[] {
+  const prefix = `${basename(file)}.pre-migration-`;
+  return readdirSync(dirname(file), { withFileTypes: true }).filter((entry) =>
+    entry.isFile() && entry.name.startsWith(prefix) && SNAPSHOT_SUFFIX.test(entry.name.slice(prefix.length)),
+  ).map((entry) => entry.name).sort();
+}
+
+function stagingPrefix(file: string): string {
+  return `${STAGING_PREFIX}${basename(file)}.`;
+}
+
+function reclaimInterruptedBackups(db: Db, file: string): void {
+  const directory = dirname(file);
+  const prefix = stagingPrefix(file);
+  const isScoped = (name: string) => name.startsWith(prefix) && TEMP_SUFFIX.test(name.slice(prefix.length));
+  const isLegacy = (name: string) => name.startsWith(STAGING_PREFIX) && TEMP_SUFFIX.test(name.slice(STAGING_PREFIX.length));
+  const stagingNames = () => readdirSync(directory, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && (isScoped(entry.name) || isLegacy(entry.name)))
+    .map((entry) => entry.name);
+
+  try {
+    if (stagingNames().length === 0) return;
+    // A writer may still be publishing this database's snapshot. Recheck its staging
+    // under the same SQLite write lock used for the backup.
+    transaction(db, () => {
+      const candidates = stagingNames();
+      // Older staging names did not identify the database. Only reclaim a legacy
+      // directory when its snapshot was hard-linked to a retained backup for this file.
+      const inode = (path: string) => {
+        const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+        return stat?.isFile() ? `${stat.dev}:${stat.ino}` : undefined;
+      };
+      const retained = new Set(candidates.some(isLegacy)
+        ? snapshotNames(file).map((name) => inode(join(directory, name)))
+        : []);
+      for (const name of candidates) {
+        const path = join(directory, name);
+        if (isLegacy(name)) {
+          const staged = inode(join(path, "snapshot.db"));
+          if (staged === undefined || !retained.has(staged)) continue;
+        }
+        const contents = readdirSync(path, { withFileTypes: true });
+        if (!contents.every((entry) => entry.isFile() && STAGED_FILES.has(entry.name))) continue;
+        for (const entry of contents) unlinkSync(join(path, entry.name));
+        rmdirSync(path);
+      }
+    });
+  } catch (error) {
+    throw new MigrationBackupError("Interrupted database backup cleanup failed. Check the database directory.", { cause: error });
+  }
+}
+
 function backupBeforeMigration(file: string, keep: number): void {
   const directory = dirname(file);
   const prefix = `${basename(file)}.pre-migration-`;
   const timestamp = new Date().toISOString().replaceAll(":", "-");
   const filename = `${prefix}${timestamp}-${randomUUID()}.db`;
   try {
-    const staging = mkdtempSync(join(directory, ".migration-backup-"));
+    const staging = mkdtempSync(join(directory, stagingPrefix(file)));
     try {
       // VACUUM cannot run inside the migration transaction. WAL lets this reader see
       // the committed database while the other connection holds the migration write lock.
@@ -107,16 +168,20 @@ function backupBeforeMigration(file: string, keep: number): void {
           closeSync(fd);
         }
         linkSync(target, join(directory, filename));
+        // Persist the new directory entry before pruning or committing the migration.
+        const parent = openSync(directory, "r");
+        try {
+          fsyncSync(parent);
+        } finally {
+          closeSync(parent);
+        }
       } finally {
         source.close();
       }
     } finally {
       rmSync(staging, { recursive: true, force: true });
     }
-    const previous = readdirSync(directory, { withFileTypes: true }).filter((entry) =>
-      entry.isFile() && entry.name !== filename && entry.name.startsWith(prefix) &&
-      /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z-[a-f0-9-]{36}\.db$/.test(entry.name.slice(prefix.length)),
-    ).map((entry) => entry.name).sort();
+    const previous = snapshotNames(file).filter((name) => name !== filename);
     for (const name of previous.slice(0, Math.max(0, previous.length - keep + 1))) {
       unlinkSync(join(directory, name));
     }

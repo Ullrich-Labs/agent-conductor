@@ -2,7 +2,8 @@
 // database, and opening a migrated database is fast.
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { existsSync, fstatSync, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -242,8 +243,13 @@ test("migration snapshots retain the default three or the configured count for t
   const unrelated = join(dir, "other.db");
   openDatabase(unrelated, { migrations: MIGRATIONS.slice(0, 1) }).close();
   const unrelatedBackups = backups(dir, "other.db");
-  writeFileSync(join(dir, "app.db.pre-migration-manual.db"), "");
-  const generated = () => backups(dir, "app.db").filter((name) => !name.includes("-manual."));
+  const manual = [
+    "app.db.pre-migration-manual.db",
+    `app.db.pre-migration-2000-01-01T00-00-00.000Z-${"a".repeat(36)}.db`,
+    "app.db.pre-migration-2000-01-01T00-00-00.000Z-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.db",
+  ];
+  for (const name of manual) writeFileSync(join(dir, name), "");
+  const generated = () => backups(dir, "app.db").filter((name) => !manual.includes(name));
   for (let version = 1; version <= 4; version++) {
     openDatabase(file, { migrations: MIGRATIONS.slice(0, version) }).close();
   }
@@ -257,7 +263,83 @@ test("migration snapshots retain the default three or the configured count for t
     latest.close();
   }
   assert.deepEqual(backups(dir, "other.db"), unrelatedBackups);
-  assert.ok(existsSync(join(dir, "app.db.pre-migration-manual.db")));
+  for (const name of manual) assert.ok(existsSync(join(dir, name)), name);
+});
+
+test("startup reclaims interrupted migration staging and keeps the retained snapshot and manual files", (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, "app.db");
+  openDatabase(file).close();
+  const retained = backups(dir, "app.db");
+  assert.equal(retained.length, 1);
+
+  // An interrupted start had already linked the snapshot into its final name.
+  const linked = join(dir, ".migration-backup-Ab1234");
+  mkdirSync(linked, 0o700);
+  linkSync(join(dir, retained[0]!), join(linked, "snapshot.db"));
+
+  // Another interruption left an unfinished snapshot before it was linked.
+  const partial = join(dir, ".migration-backup-app.db.Zt5678");
+  mkdirSync(partial, 0o700);
+  writeFileSync(join(partial, "snapshot.db"), "");
+
+  const otherDatabase = join(dir, ".migration-backup-other.db.Aa1234");
+  mkdirSync(otherDatabase, 0o700);
+  writeFileSync(join(otherDatabase, "snapshot.db"), "");
+
+  const manual = [
+    join(dir, ".migration-backup-Ab1234-extra"),
+    join(dir, ".migration-backup-app.db.Zt5678-extra"),
+    join(dir, ".migration-backup-app.db.Bb3456"),
+  ];
+  for (const folder of manual) {
+    mkdirSync(folder, 0o700);
+    writeFileSync(join(folder, "notes.txt"), "keep");
+  }
+  writeFileSync(join(manual[1]!, "snapshot.db"), "keep");
+
+  openDatabase(file).close();
+  assert.equal(existsSync(linked), false);
+  assert.equal(existsSync(partial), false);
+  assert.deepEqual(backups(dir, "app.db"), retained);
+  assert.equal(statSync(join(dir, retained[0]!)).nlink, 1);
+  assert.ok(existsSync(join(otherDatabase, "snapshot.db")));
+  assert.ok(existsSync(join(manual[1]!, "snapshot.db")));
+  for (const folder of manual) assert.ok(existsSync(join(folder, "notes.txt")));
+});
+
+test("directory sync failure stops migration before pruning any earlier snapshot", (t) => {
+  const dir = tempDir(t);
+  const file = join(dir, "app.db");
+  openDatabase(file, { migrations: MIGRATIONS.slice(0, 1) }).close();
+  const [earlier] = backups(dir, "app.db");
+  assert.ok(earlier);
+  const sync = fs.fsyncSync;
+  const failure = new Error("injected directory sync failure");
+  const mock = t.mock.method(fs, "fsyncSync", (fd: number) => {
+    if (!fstatSync(fd).isDirectory()) return sync(fd);
+    const names = backups(dir, "app.db");
+    assert.equal(names.length, 2, "the new snapshot must be linked before syncing");
+    assert.ok(names.includes(earlier), "the earlier snapshot must survive until syncing succeeds");
+    throw failure;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => openDatabase(file, { migrationBackupKeep: 1 }), {
+      message: /pre-migration database backup failed/,
+      cause: failure,
+    });
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const unchanged = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.deepEqual(rows(unchanged, "SELECT version FROM schema_migration"), [{ version: 1 }]);
+    assert.ok(existsSync(join(dir, earlier)));
+  } finally {
+    unchanged.close();
+  }
 });
 
 test("a snapshot write failure refuses the upgrade and leaves the existing database intact", (t) => {

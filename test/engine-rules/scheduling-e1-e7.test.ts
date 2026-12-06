@@ -682,6 +682,7 @@ test("E5: after fix succeeds on a different host (even with backwards clock), re
 });
 
 test("E5 (property): seeded random work/review/fix rounds with clock jumps never run review on latest work/fix host", () => {
+  let reviews = 0;
   runSeededProperty("E5", { baseSeed: 505, runs: 25 }, (rng) => {
     const policy = makePolicy({ maxFixRounds: 5, maxAttempts: 5 });
     const world = createWorld({
@@ -697,11 +698,24 @@ test("E5 (property): seeded random work/review/fix rounds with clock jumps never
       // Deliberately jump clocks forward and backward to test sequence-based ordering
       const now = rng.int(1_000, 1_000_000);
       const pass = runSchedulerPass(world, now, policy);
-      assertE5Grants(world, pass.assignResult.grants, policy, `step=${step}`);
+      const grants = pass.assignResult.grants.filter((grant) => grant.runKind === "review");
+      assertE5Grants(world, grants, policy, `step=${step}`);
+      reviews += grants.length;
       const { target, fact } = pickRandomTargetAndFact(world, rng, { allowHostToggle: true });
       applyFactToWorld(world, target, fact, now, policy);
+      if (target.kind !== "card" || fact.kind !== "RunReported" || fact.result.kind === "review") continue;
+      const card = world.cards.get(target.id)!;
+      // Publish the commit just reported by a work or fix run. Random PR events can
+      // still advance or close the PR once the engine has accepted that publication.
+      if (!card.publication || world.runs.get(card.publication.runId)?.launchKey !== fact.launchKey) continue;
+      const prNumber = fact.result.kind === "work" ? fact.result.prNumber : card.prNumber;
+      if (prNumber === null) continue;
+      applyFactToWorld(world, target, {
+        kind: "PullRequestObserved", cardId: card.id, prNumber, state: "open", headSha: fact.result.headSha,
+      }, now, policy);
     }
   });
+  assert.ok(reviews > 0, "E5 must check at least one review placement");
 });
 
 // E6: The open runs of a batch never exceed its parallel_limit ----------------------------------------------
