@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createServer, request, type IncomingMessage } from "node:http";
@@ -9,13 +10,16 @@ import test, { type TestContext } from "node:test";
 import {
   bootstrapAdmin, createAuthenticatedHandler, createKeyStore, loadMasterKeys, readJson, sendJson, type Role,
 } from "../src/auth/index.ts";
-import { SESSION_MS } from "../src/auth/session.ts";
+import { validPassword } from "../src/auth/password.ts";
+import { createSessions, SESSION_MS } from "../src/auth/session.ts";
+import { changeRole, setAccountEnabled } from "../src/db/auth.ts";
 import {
   MIGRATIONS, getUser, insertHost, insertProject, insertUser, listAudit, openDatabase, readSecretForUse,
   setHostEnabled, setProjectEnabled, setSetting,
 } from "../src/db/index.ts";
 
 const AUTH = "/api/auth/session";
+const PASSWORD_ROUTE = "/api/auth/password";
 const USERS = "/api/auth/users";
 const STREAM = "/api/now/stream";
 const KEYS = "/api/settings/keys";
@@ -30,6 +34,19 @@ const randomValue = () => randomBytes(24).toString("base64url");
 
 function expectBody(text: string, expected: object): void {
   assert.ok(text === JSON.stringify(expected), "unexpected response shape or value");
+}
+
+function duringNextHash(t: TestContext, act: () => void): void {
+  const hook = createHook({
+    init(_id, type) {
+      if (type !== "SCRYPTREQUEST") return;
+      hook.disable();
+      // The microtask runs after scrypt starts and before its completion callback.
+      queueMicrotask(act);
+    },
+  });
+  t.after(() => { hook.disable(); });
+  hook.enable();
 }
 
 async function fixture(t: TestContext, origin = ORIGIN) {
@@ -126,8 +143,12 @@ async function fixture(t: TestContext, origin = ORIGIN) {
     return { status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") };
   }
 
+  function signInResponse(name: string, password: string, cookie?: string) {
+    return response({ method: "POST", cookie, data: { name, password } });
+  }
+
   async function signIn(name: string, password: string, cookie?: string) {
-    const result = await response({ method: "POST", cookie, data: { name, password } });
+    const result = await signInResponse(name, password, cookie);
     assert.equal(result.status, 204);
     const line = result.headers["set-cookie"]?.[0];
     assert.ok(line);
@@ -145,7 +166,7 @@ async function fixture(t: TestContext, origin = ORIGIN) {
     const passphrase = randomValue();
     const result = await response({ path: USERS, method: "POST", cookie, data: { name, password: passphrase, role } });
     assert.equal(result.status, 201);
-    return { ...await signIn(name, passphrase), id: JSON.parse(result.text).id as number };
+    return { ...await signIn(name, passphrase), id: JSON.parse(result.text).id as number, name, password: passphrase };
   }
 
   async function stream(cookie: string, access: string) {
@@ -160,7 +181,7 @@ async function fixture(t: TestContext, origin = ORIGIN) {
   }
 
   return {
-    admin, user, signIn, response, stream, db, expected, replacement,
+    admin, user, signIn, signInResponse, response, stream, db, expected, replacement,
     dispatches: () => dispatches, checks: () => checks, advance: (ms: number) => { clock += ms; },
     beat: () => { for (const send of writers) send({ type: "beat" }); },
     rotatedStore: () => createKeyStore(db, { current: 2, versions: new Map([[1, salt], [2, randomBytes(32)]]) }, probes),
@@ -332,6 +353,184 @@ test("roles gate key replacement, key tests, user creation and role changes", as
   ]);
 });
 
+test("admin access is checked again after the account creation hash starts", async (t) => {
+  const f = await fixture(t);
+  const owner = await f.admin();
+  const peer = await f.user(owner.cookie, "admin");
+  let demotedDuringHash = false;
+  duringNextHash(t, () => {
+    demotedDuringHash = changeRole(f.db, owner.id, "viewer", 10_000, peer.id) === "changed";
+  });
+  const passphrase = randomValue();
+  const result = await f.response({
+    method: "POST", path: USERS, cookie: owner.cookie,
+    data: { name: "blocked", role: "viewer", password: passphrase },
+  });
+  assert.equal(demotedDuringHash, true);
+  assert.equal(result.status, 403);
+  assert.equal(f.db.prepare("SELECT id FROM user WHERE name = 'blocked'").get(), undefined);
+});
+
+test("sign-in and sign-out audit the actor and target", async (t) => {
+  const f = await fixture(t);
+  const owner = await f.admin();
+  assert.equal((await f.response({ method: "DELETE", cookie: owner.cookie })).status, 204);
+  assert.deepEqual(listAudit(f.db).filter((row) => row.action.startsWith("session."))
+    .reverse().map(({ user_id, at, action, target, detail }) => [user_id, at, action, target, detail]), [
+    [owner.id, 10_000, "session.start", `user:${owner.id}`, null],
+    [owner.id, 10_000, "session.end", `user:${owner.id}`, null],
+  ]);
+});
+
+test("an audit failure rolls back sign-in, including replacement of the prior session", async (t) => {
+  const f = await fixture(t);
+  const owner = await f.admin();
+  f.db.exec(`CREATE TRIGGER reject_sign_in BEFORE INSERT ON audit WHEN NEW.action = 'session.start'
+    BEGIN SELECT RAISE(ABORT, 'test audit failure'); END;`);
+  const before = listAudit(f.db);
+  const failed = await f.signInResponse(owner.name, owner.password, owner.cookie);
+  assert.equal(failed.status, 500);
+  assert.equal(failed.headers["set-cookie"], undefined);
+  assert.equal((await f.response({ cookie: owner.cookie })).status, 200);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM session").get()?.n, 1);
+  assert.deepEqual(listAudit(f.db), before);
+});
+
+test("an audit failure rolls back sign-out", async (t) => {
+  const f = await fixture(t);
+  const owner = await f.admin();
+  f.db.exec(`CREATE TRIGGER reject_sign_out BEFORE INSERT ON audit WHEN NEW.action = 'session.end'
+    BEGIN SELECT RAISE(ABORT, 'test audit failure'); END;`);
+  const failed = await f.response({ method: "DELETE", cookie: owner.cookie });
+  assert.equal(failed.status, 500);
+  assert.equal(failed.headers["set-cookie"], undefined);
+  assert.equal((await f.response({ cookie: owner.cookie })).status, 200);
+  assert.equal(listAudit(f.db).some(({ action }) => action === "session.end"), false);
+});
+
+test("changing your password requires the old password and ends only other sessions", async (t) => {
+  const f = await fixture(t);
+  const owner = await f.admin();
+  const second = await f.signIn(owner.name, owner.password);
+  const access = JSON.parse((await f.response({ cookie: second.cookie })).text).access as string;
+  const stream = await f.stream(second.cookie, access);
+  const next = randomValue();
+  const change = (oldPassword: string) => f.response({
+    method: "PUT", path: PASSWORD_ROUTE, cookie: owner.cookie, data: { oldPassword, password: next },
+  });
+  assert.equal((await change(randomValue())).status, 403);
+  assert.equal((await f.response({ cookie: second.cookie })).status, 200);
+  assert.equal(listAudit(f.db).some(({ action }) => action === "user.password.change"), false);
+  assert.equal((await change(owner.password)).status, 204);
+  await stream.ended;
+  assert.equal((await f.response({ cookie: owner.cookie })).status, 200);
+  assert.equal((await f.response({ cookie: second.cookie })).status, 401);
+  assert.equal((await f.signInResponse(owner.name, owner.password)).status, 401);
+  await f.signIn(owner.name, next);
+  const audit = listAudit(f.db).filter(({ action }) => action === "user.password.change");
+  assert.deepEqual(audit.map(({ user_id, target, detail }) => [user_id, target, detail]), [[owner.id, `user:${owner.id}`, null]]);
+});
+
+test("admin password reset revokes the target's sessions and replaces their password", async (t) => {
+  const f = await fixture(t);
+  const owner = await f.admin();
+  const worker = await f.user(owner.cookie, "operator");
+  const next = randomValue();
+  const reset = (cookie: string) => f.response({
+    method: "PUT", path: `${USERS}/${worker.id}/password`, cookie, data: { password: next },
+  });
+  assert.equal((await reset(worker.cookie)).status, 403);
+  const second = await f.signIn(worker.name, worker.password);
+  const access = JSON.parse((await f.response({ cookie: second.cookie })).text).access as string;
+  const stream = await f.stream(second.cookie, access);
+  assert.equal((await reset(owner.cookie)).status, 204);
+  await stream.ended;
+  for (const cookie of [worker.cookie, second.cookie]) assert.equal((await f.response({ cookie })).status, 401);
+  assert.equal((await f.signInResponse(worker.name, worker.password)).status, 401);
+  await f.signIn(worker.name, next);
+  const audit = listAudit(f.db).filter(({ action }) => action === "user.password.reset");
+  assert.deepEqual(audit.map(({ user_id, target, detail }) => [user_id, target, detail]), [[owner.id, `user:${worker.id}`, null]]);
+});
+
+test("admin disable closes sessions and streams immediately, and enable permits a fresh sign-in", async (t) => {
+  const f = await fixture(t);
+  const owner = await f.admin();
+  const worker = await f.user(owner.cookie, "operator");
+  const setEnabled = (cookie: string, enabled: boolean) => f.response({
+    method: "PUT", path: `${USERS}/${worker.id}/enabled`, cookie, data: { enabled },
+  });
+  assert.equal((await setEnabled(worker.cookie, false)).status, 403);
+  assert.equal((await f.response({ path: USERS, cookie: worker.cookie })).status, 403);
+  const access = JSON.parse((await f.response({ cookie: worker.cookie })).text).access as string;
+  const stream = await f.stream(worker.cookie, access);
+  assert.equal((await setEnabled(owner.cookie, false)).status, 204);
+  await stream.ended;
+  assert.equal((await f.response({ cookie: worker.cookie })).status, 401);
+  assert.equal((await f.signInResponse(worker.name, worker.password)).status, 401);
+  const users = await f.response({ path: USERS, cookie: owner.cookie });
+  assert.equal(users.status, 200);
+  assert.deepEqual(JSON.parse(users.text).users, [
+    { id: owner.id, name: owner.name, role: "admin", enabled: true },
+    { id: worker.id, name: worker.name, role: "operator", enabled: false },
+  ].sort((a, b) => a.name.localeCompare(b.name)));
+  assert.equal((await setEnabled(owner.cookie, true)).status, 204);
+  assert.equal((await f.response({ cookie: worker.cookie })).status, 401);
+  await f.signIn(worker.name, worker.password);
+  const audit = listAudit(f.db).filter(({ action }) => action === "user.enabled").reverse();
+  assert.deepEqual(audit.map(({ user_id, target, detail }) => [user_id, target, detail]), [
+    [owner.id, `user:${worker.id}`, '{"enabled":false}'], [owner.id, `user:${worker.id}`, '{"enabled":true}'],
+  ]);
+});
+
+test("a disabled admin cannot satisfy the last-enabled-admin guard", async (t) => {
+  const f = await fixture(t);
+  const owner = await f.admin();
+  const peer = await f.user(owner.cookie, "admin");
+  const manage = (id: number, action: string, data: object) => f.response({
+    method: "PUT", path: `${USERS}/${id}/${action}`, cookie: owner.cookie, data,
+  });
+  assert.equal((await manage(peer.id, "enabled", { enabled: false })).status, 204);
+  assert.equal((await manage(owner.id, "enabled", { enabled: false })).status, 409);
+  assert.equal((await manage(owner.id, "role", { role: "operator" })).status, 409);
+  assert.equal((await f.response({ method: "DELETE", path: `${USERS}/${owner.id}`, cookie: owner.cookie })).status, 404);
+  assert.equal(JSON.parse((await f.response({ cookie: owner.cookie })).text).role, "admin");
+  assert.deepEqual(listAudit(f.db).filter(({ action }) => action === "user.enabled" || action === "user.role")
+    .map(({ target }) => target), [`user:${peer.id}`]);
+});
+
+test("disabling an account while sign-in is hashing prevents a new session", async (t) => {
+  const f = await fixture(t);
+  const owner = await f.admin();
+  const worker = await f.user(owner.cookie, "operator");
+  let disabled = false;
+  duringNextHash(t, () => {
+    disabled = setAccountEnabled(f.db, worker.id, false, 10_000, owner.id) === "changed";
+  });
+  const result = await f.signInResponse(worker.name, worker.password);
+  assert.equal(disabled, true);
+  assert.equal(result.status, 401);
+  assert.equal(result.headers["set-cookie"], undefined);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM session WHERE user_id = ?").get(worker.id)?.n, 0);
+});
+
+test("admin sign-out everywhere ends all sessions for just the selected account", async (t) => {
+  const f = await fixture(t);
+  const owner = await f.admin();
+  const worker = await f.user(owner.cookie, "operator");
+  const second = await f.signIn(worker.name, worker.password);
+  const access = JSON.parse((await f.response({ cookie: second.cookie })).text).access as string;
+  const stream = await f.stream(second.cookie, access);
+  const revoke = (cookie: string) => f.response({ method: "DELETE", path: `${USERS}/${worker.id}/sessions`, cookie });
+  assert.equal((await revoke(worker.cookie)).status, 403);
+  assert.equal((await revoke(owner.cookie)).status, 204);
+  await stream.ended;
+  for (const cookie of [worker.cookie, second.cookie]) assert.equal((await f.response({ cookie })).status, 401);
+  assert.equal((await f.response({ cookie: owner.cookie })).status, 200);
+  await f.signIn(worker.name, worker.password);
+  const audit = listAudit(f.db).filter(({ action }) => action === "session.end_all");
+  assert.deepEqual(audit.map(({ user_id, target }) => [user_id, target]), [[owner.id, `user:${worker.id}`]]);
+});
+
 test("keys are write-only, use fresh authenticated encryption and never appear in output or audit", async (t) => {
   const f = await fixture(t);
   const owner = await f.admin();
@@ -440,8 +639,9 @@ test("sign-in attempts are limited before scrypt, including concurrent guesses a
   assert.equal((await guess("primary", f.expected)).status, 204);
 });
 
-test("the installation-wide sign-in budget also limits guesses spread over new names", async (t) => {
+test("exhausting the unknown-login budget still allows the correct admin password", async (t) => {
   const f = await fixture(t);
+  await bootstrapAdmin(f.db, "primary", f.expected);
   for (let i = 0; i < 30; i += 2) {
     const pair = await Promise.all([i, i + 1].map((n) => {
       const guess = randomValue();
@@ -452,6 +652,32 @@ test("the installation-wide sign-in budget also limits guesses spread over new n
   const guess = randomValue();
   const limited = await f.response({ method: "POST", data: { name: "another", password: guess } });
   assert.equal(limited.status, 429);
+  await f.signIn("primary", f.expected);
+});
+
+test("a login's failure budget follows the client address and successful sign-ins do not consume it", async (t) => {
+  const f = await fixture(t);
+  await bootstrapAdmin(f.db, "primary", f.expected);
+  const sessions = createSessions(f.db, () => 10_000);
+  const signIn = (value: string, address: string) => sessions.signIn("primary", value, address, undefined);
+  const first = "192.0.2.1";
+  const second = "192.0.2.2";
+  for (let i = 0; i < 5; i++) assert.equal((await signIn(randomValue(), first)).status, 401);
+  assert.equal((await signIn(randomValue(), first)).status, 429);
+  for (let i = 0; i < 6; i++) assert.equal((await signIn(f.expected, second)).status, 204);
+});
+
+test("new passwords require twelve Unicode code points, including emoji and combining marks", () => {
+  const emoji = String.fromCodePoint(0x1f642);
+  const combining = "a\u0301";
+  for (const eleven of ["a".repeat(11), emoji.repeat(11), combining.repeat(5) + "a"]) {
+    assert.equal(validPassword(eleven), false);
+    assert.equal(validPassword(eleven + emoji), true);
+  }
+  assert.equal(validPassword(emoji.repeat(6)), false);
+  assert.equal(validPassword(combining.repeat(6)), true);
+  assert.equal(validPassword(emoji.repeat(256)), true);
+  assert.equal(validPassword(emoji.repeat(257)), false);
 });
 
 test("upgrade preserves historical users, and explicit bootstrap works once with a salted verifier", async (t) => {
@@ -494,4 +720,18 @@ test("settings, projects, and servers record the actor for each change and roll 
   ]);
   assert.throws(() => setProjectEnabled(db, project, true, 7, 99), /FOREIGN KEY/);
   assert.equal(db.prepare("SELECT enabled FROM project WHERE id = ?").get(project)?.enabled, 0);
+});
+
+test("settings audit keeps ordinary values and redacts values marked secret by name or kind", (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const actor = insertUser(db, "actor", 1);
+  setSetting(db, "provider.apiKey", randomValue(), 2, actor);
+  setSetting(db, "provider.connection", { kind: "write-only", value: randomValue() }, 3, actor);
+  setSetting(db, "preferences", { kind: "number", parallel: 2 }, 4, actor);
+  assert.deepEqual(listAudit(db).reverse().map(({ target, detail }) => [target, detail]), [
+    ["setting:provider.apiKey", '{"changed":true}'],
+    ["setting:provider.connection", '{"changed":true}'],
+    ["setting:preferences", '{"value":{"kind":"number","parallel":2}}'],
+  ]);
 });

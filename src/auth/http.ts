@@ -1,11 +1,14 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { listAccounts } from "../db/auth.ts";
 import { type Db } from "../db/connection.ts";
-import { validName, validPassword } from "./password.ts";
+import { validName, validPassword, validPasswordInput } from "./password.ts";
 import { createSessions, permits, ROLES, SESSION_MS, type Identity, type Role } from "./session.ts";
 
 const SESSION_PATH = "/api/auth/session";
+const PASSWORD_PATH = "/api/auth/password";
 const USERS_PATH = "/api/auth/users";
 const BODY_LIMIT = 24 * 1024;
+const ACCOUNT_STATUS = { changed: 204, missing: 404, conflict: 409, busy: 429, "wrong-password": 403 } as const;
 
 export interface RequestContext {
   url: URL;
@@ -104,6 +107,11 @@ function noBody(res: ServerResponse, status: number): void {
   res.writeHead(status).end();
 }
 
+function accountResponse(res: ServerResponse, result: keyof typeof ACCOUNT_STATUS): void {
+  if (result === "busy") res.setHeader("Retry-After", 1);
+  noBody(res, ACCOUNT_STATUS[result]);
+}
+
 /** Install as the single request listener, before all static, API, and stream routes. */
 export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: AppHandler) {
   const origins = configuredOrigins(options.origins);
@@ -144,14 +152,14 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
 
     if (signIn) {
       const { name: username, password } = await readJson(req);
-      if (!validName(username) || !validPassword(password)) return noBody(res, 401);
-      const result = await sessions.signIn(username, password, sessionToken);
+      if (!validName(username) || !validPasswordInput(password)) return noBody(res, 401);
+      const result = await sessions.signIn(username, password, req.socket.remoteAddress ?? "", sessionToken);
       if (result.status === 429) res.setHeader("Retry-After", result.retry);
       if (result.status === 204) setCookie(result.sessionToken, SESSION_MS / 1000);
       return noBody(res, result.status);
     }
 
-    const viewer = require(safe || url.pathname === SESSION_PATH ? "viewer" : "operator");
+    const viewer = require(safe || url.pathname === SESSION_PATH || url.pathname === PASSWORD_PATH ? "viewer" : "operator");
     if (url.pathname === SESSION_PATH) {
       if (method === "GET") return sendJson(res, 200, viewer);
       if (method === "DELETE") {
@@ -160,6 +168,16 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
         return noBody(res, 204);
       }
       return noBody(res, 405);
+    }
+    if (url.pathname === PASSWORD_PATH) {
+      if (method !== "PUT") return noBody(res, 405);
+      const { oldPassword, password } = await readJson(req);
+      if (!validPasswordInput(oldPassword) || !validPassword(password)) return noBody(res, 400);
+      return accountResponse(res, await sessions.changePassword(sessionToken!, oldPassword, password, () => require("viewer")));
+    }
+    if (url.pathname === USERS_PATH && method === "GET") {
+      require("admin");
+      return sendJson(res, 200, { users: listAccounts(db) });
     }
     if (url.pathname === USERS_PATH && method === "POST") {
       require("admin");
@@ -170,14 +188,33 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
       if (result.status === 429) res.setHeader("Retry-After", 1);
       return noBody(res, result.status);
     }
-    const rolePath = /^\/api\/auth\/users\/(\d+)\/role$/.exec(url.pathname);
-    if (rolePath && method === "PUT") {
+    const accountPath = /^\/api\/auth\/users\/(\d+)\/(role|enabled|password|sessions)$/.exec(url.pathname);
+    if (accountPath) {
       require("admin");
-      const { role } = await readJson(req);
-      const id = Number(rolePath[1]);
+      const [, rawId, action] = accountPath;
+      const id = Number(rawId);
       if (!Number.isSafeInteger(id) || id < 1) return noBody(res, 400);
-      const result = sessions.setRole(id, checkedRole(role), require("admin"));
-      return noBody(res, result === "changed" ? 204 : result === "missing" ? 404 : 409);
+      if (action === "sessions") {
+        if (method !== "DELETE") return noBody(res, 405);
+        const actor = require("admin");
+        const result = sessions.signOutEverywhere(id, actor);
+        if (id === actor.userId && result === "changed") setCookie("", 0);
+        return accountResponse(res, result);
+      }
+      if (method !== "PUT") return noBody(res, 405);
+      const { role, enabled, password } = await readJson(req);
+      if (action === "role") return accountResponse(res, sessions.setRole(id, checkedRole(role), require("admin")));
+      if (action === "enabled") {
+        if (typeof enabled !== "boolean") return noBody(res, 400);
+        const actor = require("admin");
+        const result = sessions.setEnabled(id, enabled, actor);
+        if (id === actor.userId && result === "changed" && !enabled) setCookie("", 0);
+        return accountResponse(res, result);
+      }
+      if (!validPassword(password)) return noBody(res, 400);
+      const result = await sessions.resetPassword(id, password, () => require("admin"));
+      if (id === viewer.userId && result === "changed") setCookie("", 0);
+      return accountResponse(res, result);
     }
 
     function openStream(boot: string) {

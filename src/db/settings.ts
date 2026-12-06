@@ -70,9 +70,16 @@ export function listSettings(db: Db): SettingRow[] {
   return all<SettingRow>(db, "SELECT * FROM setting ORDER BY key");
 }
 
+function marksSecret(label: string): boolean {
+  const words = label.replace(/([A-Z])([A-Z][a-z])/g, "$1_$2").replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  return /(?:^|[^a-z0-9])(?:secrets?|tokens?|passwords?|passphrases?|credentials?|(?:api|private|access)[^a-z0-9]*keys?|write[^a-z0-9]*only)(?:$|[^a-z0-9])/i.test(words);
+}
+
 /** Creates or replaces a setting and writes an audit row, in one transaction. */
 export function setSetting(db: Db, key: string, value: unknown, at: number, by: number | null): void {
   if (key === INSTALLATION_ID_SETTING) throw new Error("the installation id is fixed");
+  const kind = value !== null && typeof value === "object" && "kind" in value ? value.kind : undefined;
+  const detail = marksSecret(key) || (typeof kind === "string" && marksSecret(kind)) ? { changed: true } : { value };
   transaction(db, () => {
     insert(
       db,
@@ -81,7 +88,7 @@ export function setSetting(db: Db, key: string, value: unknown, at: number, by: 
                                        updated_by = excluded.updated_by`,
       { key, value: json(value ?? null), at, by },
     );
-    recordAudit(db, { at, user_id: by, action: "setting.set", target: `setting:${key}`, detail: { value } });
+    recordAudit(db, { at, user_id: by, action: "setting.set", target: `setting:${key}`, detail });
   });
 }
 

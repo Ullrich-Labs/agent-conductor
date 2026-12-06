@@ -58,6 +58,7 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 1, name: "initial-schema", applied_at: 1000 },
     { version: 2, name: "task-source", applied_at: 1000 },
     { version: 3, name: "auth", applied_at: 1000 },
+    { version: 4, name: "account-enabled", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");

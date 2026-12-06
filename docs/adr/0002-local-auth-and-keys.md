@@ -4,18 +4,24 @@
 
 - **Accounts.** Use a lowercase login name as the display name. Derive password verifiers with
   asynchronous `node:crypto` scrypt (N=131072, r=8, p=1), a random 16-byte salt and a 32-byte hash.
-  Compare in constant time and do the same work for an unknown login. Require at least 12 characters
-  and at most 1024 UTF-8 bytes for passwords. Legacy user rows remain historical actors.
+  Compare in constant time and use the same scrypt work for an unknown login within its budget.
+  New passwords require at least 12 Unicode code points and at most 1024 UTF-8 bytes. Existing
+  verifiers remain usable. Legacy user rows remain historical actors.
 - **Bootstrap.** With the HTTP process stopped, build and run
   `node dist/auth/bootstrap.js "$DB_FILE" "$ADMIN_LOGIN" < "$PASSWORD_FILE"`. Supply the password
   through standard input from a private file outside the checkout. There is no default password.
   Bootstrap creates only the first account, in a database transaction. An admin creates further
-  accounts and changes roles through authenticated requests. At least one sign-in-capable admin remains.
+  accounts and changes roles through authenticated requests. Disabling or demoting the last enabled
+  admin is refused. There is no account deletion endpoint.
 - **HTTP boundary.** Install `createAuthenticatedHandler` as the request listener for the production
   Node server, including static files, reads and both streams. The only public route is
   `POST /api/auth/session`. The same path supports authenticated GET and DELETE for looking up
   the current viewer and signing out. Admin writes use `POST /api/auth/users` with name, password
-  and role, and `PUT /api/auth/users/{id}/role` with role. Credentials are sent in bounded JSON.
+  and role, and `PUT /api/auth/users/{id}/role` with role. Admins list accounts with
+  `GET /api/auth/users`, reset a password with `PUT /api/auth/users/{id}/password` and `password`,
+  disable or enable with `PUT /api/auth/users/{id}/enabled` and `enabled`, and sign an account out
+  everywhere with `DELETE /api/auth/users/{id}/sessions`. Signed-in users change their own password
+  with `PUT /api/auth/password` and `oldPassword` and `password`. Credentials are sent in bounded JSON.
   Viewers read, operators act, and admins manage accounts and replace keys. Route-specific permissions
   use `context.require` immediately before a protected operation, including after an asynchronous wait.
 - **Host and CSRF.** Configure exact public HTTPS origins, one per host and port. The TLS proxy
@@ -32,11 +38,16 @@
   keeps its cookie and takes the new role on the next request. The opaque `viewer.access` changes
   with the revision, so a stale stream request gets one reload. Use `context.openStream` and its
   writer for every replay, update and heartbeat. The writer rechecks access, and open streams close
-  on a role change, sign-out or expiry.
-- **Sign-in limits.** Each five-minute window permits five attempts per login and 30 across the
-  process, with at most two scrypt jobs at a time. Attempts reserve a slot before hashing. This also
-  limits guesses across different names and bounds scrypt memory behind a shared proxy. The counters
-  reset on a process restart.
+  on a role change, sign-out or expiry. A password change preserves the current session and ends
+  the account's other sessions. Admin password resets, disabling an account and signing it out
+  everywhere end all of its sessions and immediately close their streams. Re-enabling permits
+  a fresh sign-in. Account changes and session revocations commit together with their audit record.
+- **Sign-in limits.** Each five-minute window allows five failures per socket address and login
+  pair. A process-wide budget of 30 failures applies only to unknown logins, so attempts against
+  invented names cannot exhaust the budget for an existing login. Pending attempts reserve failure
+  slots until verification finishes. The two concurrent scrypt slots still bound memory and return
+  a short retry when busy. Clients behind one proxy share its socket address. Forwarded headers
+  are ignored. Counters reset on process restart.
 - **Keys.** Inject a versioned ring through `APP_SECRET_KEYS` (JSON from integer version to
   base64-encoded 32-byte key) and `APP_SECRET_KEY_VERSION` (current version). Keep it outside
   the repository and separate from database backups. AES-256-GCM uses a new 96-bit nonce per write
@@ -49,4 +60,5 @@
   Re-encryption and its audit rows commit together and preserve replacement metadata. Keep old
   master keys separately for backups that still require them. Account, role, settings, project,
   server and key mutations write audit rows in the same transaction. Session creation and explicit
-  revocation are also audited. Expiry cleanup and key tests are transient operations.
+  revocation are also audited. Secret-bearing settings record only the key name and a changed
+  marker. Expiry cleanup and key tests are transient operations.

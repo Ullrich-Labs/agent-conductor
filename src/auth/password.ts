@@ -9,8 +9,13 @@ export function validName(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value);
 }
 
+/** Existing verifiers can predate the code-point minimum. */
+export function validPasswordInput(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= 1024;
+}
+
 export function validPassword(value: unknown): value is string {
-  return typeof value === "string" && value.length >= 12 && Buffer.byteLength(value) <= 1024;
+  return validPasswordInput(value) && Array.from(value).length >= 12;
 }
 
 function derive(password: string, salt: Buffer): Promise<Buffer> {

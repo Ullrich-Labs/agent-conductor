@@ -6,9 +6,22 @@ import { hashPassword, validName, validPassword, verifyPassword } from "./passwo
 export { ROLES, type Role } from "../db/auth.ts";
 export const SESSION_MS = 12 * 60 * 60 * 1000;
 const WINDOW_MS = 5 * 60 * 1000;
-const ACCOUNT_ATTEMPTS = 5;
-const TOTAL_ATTEMPTS = 30;
+const CLIENT_LOGIN_FAILURES = 5;
+const UNKNOWN_LOGIN_FAILURES = 30;
 const MAX_HASHES = 2;
+
+interface FailureBudget {
+  failures: number;
+  pending: number;
+}
+
+function signInWindow(started: number) {
+  return {
+    started,
+    pairs: new Map<string, FailureBudget>(),
+    unknown: { failures: 0, pending: 0 },
+  };
+}
 
 export interface Identity {
   userId: number;
@@ -37,10 +50,8 @@ export async function bootstrapAdmin(db: Db, name: string, password: string, at 
 }
 
 export function createSessions(db: Db, now: () => number) {
-  const attempts = new Map<string, number>();
   const listeners = new Set<{ userId: number; check: () => void }>();
-  let windowStarted = now();
-  let totalAttempts = 0;
+  let window = signInWindow(now());
   let activeHashes = 0;
 
   function authenticate(token: string | undefined): Session | undefined {
@@ -59,35 +70,58 @@ export function createSessions(db: Db, now: () => number) {
     for (const listener of listeners) if (listener.userId === userId) listener.check();
   }
 
-  async function signIn(name: string, password: string, previousToken: string | undefined) {
-    const at = now();
-    if (at - windowStarted >= WINDOW_MS) {
-      attempts.clear();
-      totalAttempts = 0;
-      windowStarted = at;
-    }
-    const count = attempts.get(name) ?? 0;
-    if (count >= ACCOUNT_ATTEMPTS || totalAttempts >= TOTAL_ATTEMPTS) {
-      return { status: 429, retry: Math.ceil((windowStarted + WINDOW_MS - at) / 1000) } as const;
-    }
-    if (activeHashes >= MAX_HASHES) return { status: 429, retry: 1 } as const;
-    attempts.set(name, count + 1);
-    totalAttempts++;
+  async function usingHashSlot<T>(work: () => Promise<T>): Promise<T | undefined> {
+    if (activeHashes >= MAX_HASHES) return;
     activeHashes++;
-    let account: data.Account | undefined;
     try {
-      account = data.findAccount(db, name);
-      if (!await verifyPassword(password, account?.password_hash) || !account) return { status: 401 } as const;
+      return await work();
     } finally {
       activeHashes--;
     }
+  }
+
+  async function signIn(name: string, password: string, address: string, previousToken: string | undefined) {
+    const at = now();
+    if (at - window.started >= WINDOW_MS) window = signInWindow(at);
+    const currentWindow = window;
+    const account = data.findAccount(db, name);
+    const pair = `${address}|${name}`;
+    const budget = currentWindow.pairs.get(pair) ?? { failures: 0, pending: 0 };
+    const unknown = account ? undefined : currentWindow.unknown;
+    if (budget.failures + budget.pending >= CLIENT_LOGIN_FAILURES ||
+      (unknown && unknown.failures + unknown.pending >= UNKNOWN_LOGIN_FAILURES)) {
+      return { status: 429, retry: Math.ceil((currentWindow.started + WINDOW_MS - at) / 1000) } as const;
+    }
+    const valid = await usingHashSlot(async () => {
+      currentWindow.pairs.set(pair, budget);
+      budget.pending++;
+      if (unknown) unknown.pending++;
+      try {
+        const verified = await verifyPassword(password, account?.enabled === 1 ? account.password_hash : undefined);
+        if (!verified) {
+          budget.failures++;
+          if (unknown) unknown.failures++;
+        }
+        return verified;
+      } finally {
+        budget.pending--;
+        if (unknown) unknown.pending--;
+        if (!budget.failures && !budget.pending) currentWindow.pairs.delete(pair);
+      }
+    });
+    if (valid === undefined) return { status: 429, retry: 1 } as const;
+    if (!valid || !account) return { status: 401 } as const;
     const previous = authenticate(previousToken);
     const sessionToken = randomBytes(32).toString("base64url");
     const created = now();
-    transaction(db, () => {
+    const signedIn = transaction(db, () => {
+      const current = data.getAccount(db, account.id);
+      if (current?.enabled !== 1 || current.password_hash !== account.password_hash) return false;
       if (previous && previousToken) data.removeSession(db, digest(previousToken), previous.userId, created);
       data.createSession(db, digest(sessionToken), account.id, created, created + SESSION_MS);
+      return true;
     });
+    if (!signedIn) return { status: 401 } as const;
     if (previous) notify(previous.userId);
     return { status: 204, sessionToken } as const;
   }
@@ -98,24 +132,52 @@ export function createSessions(db: Db, now: () => number) {
   }
 
   async function addUser(name: string, password: string, role: data.Role, admin: () => Identity) {
-    if (activeHashes >= MAX_HASHES) return { status: 429 } as const;
-    activeHashes++;
-    let hash: string;
-    try {
-      hash = await hashPassword(password);
-    } finally {
-      activeHashes--;
-    }
+    const hash = await usingHashSlot(() => hashPassword(password));
+    if (hash === undefined) return { status: 429 } as const;
     // The request may have lost its privileges while scrypt ran.
     const actor = admin();
     const id = data.createAccount(db, { name, role, hash }, now(), actor.userId);
     return id === undefined ? { status: 409 } as const : { status: 201, id } as const;
   }
 
-  function setRole(id: number, role: data.Role, actor: Identity) {
-    const result = data.changeRole(db, id, role, now(), actor.userId);
+  function notifyChange(id: number, result: data.AccountChange) {
     if (result === "changed") notify(id);
     return result;
+  }
+
+  function setRole(id: number, role: data.Role, actor: Identity) {
+    return notifyChange(id, data.changeRole(db, id, role, now(), actor.userId));
+  }
+
+  function setEnabled(id: number, enabled: boolean, actor: Identity) {
+    return notifyChange(id, data.setAccountEnabled(db, id, enabled, now(), actor.userId));
+  }
+
+  function signOutEverywhere(id: number, actor: Identity) {
+    return notifyChange(id, data.revokeUserSessions(db, id, now(), actor.userId));
+  }
+
+  async function changePassword(token: string, oldPassword: string, password: string, viewer: () => Identity) {
+    const { userId } = viewer();
+    const account = data.getAccount(db, userId);
+    if (!account) return "missing";
+    const hash = await usingHashSlot(async () => {
+      if (!await verifyPassword(oldPassword, account.password_hash)) return null;
+      return hashPassword(password);
+    });
+    if (hash === undefined) return "busy";
+    if (hash === null) return "wrong-password";
+    viewer();
+    return notifyChange(userId, data.updatePassword(db, userId, hash, now(), userId, {
+      previousHash: account.password_hash, keep: digest(token),
+    }));
+  }
+
+  async function resetPassword(id: number, password: string, admin: () => Identity) {
+    const hash = await usingHashSlot(() => hashPassword(password));
+    if (hash === undefined) return "busy";
+    const actor = admin();
+    return notifyChange(id, data.updatePassword(db, id, hash, now(), actor.userId));
   }
 
   function watch(token: string, session: Session, close: () => void): () => void {
@@ -131,5 +193,5 @@ export function createSessions(db: Db, now: () => number) {
     };
   }
 
-  return { authenticate, signIn, signOut, addUser, setRole, watch };
+  return { authenticate, signIn, signOut, addUser, setRole, setEnabled, signOutEverywhere, changePassword, resetPassword, watch };
 }
