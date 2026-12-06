@@ -4,14 +4,14 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { SCENARIOS } from "../src/now/sample/scenarios.ts";
 import { assemble } from "../src/now/sample/world.ts";
-import { actionKey, renderPage } from "../src/web/view.ts";
+import { actionKey, liveText, noteDraftKey, renderPage, safeHref } from "../src/web/view.ts";
 
 const snapshots = Object.fromEntries(Object.entries(SCENARIOS).map(([name, make]) => [name, assemble(make())]));
 
 function model(state, extra = {}) {
   return {
     view: "board", state, connection: { kind: "live" }, now: state?.serverTime ?? 0, clockOffset: 0, openCardId: null,
-    pending: new Map(), noteFor: null, brand: "Brand", sample: { scenario: "edges", scenarios: Object.keys(SCENARIOS) }, ...extra,
+    pending: new Map(), noteFor: null, drafts: new Map(), activityOpen: false, brand: "Brand", sample: { scenario: "edges", scenarios: Object.keys(SCENARIOS) }, ...extra,
   };
 }
 
@@ -117,7 +117,7 @@ test("connection, sign-in and pending states", () => {
   assert.ok(pending.includes(`data-option="${need.options[1].id}" data-note="1" disabled aria-busy="true"`));
   const failed = renderPage(model(s, { pending: new Map([[actionId, { state: "failed", text: "Not accepted (409)" }]]) }));
   assert.ok(failed.includes(`role="alert">Not accepted (409)`));
-  const note = renderPage(model(s, { noteFor: actionId }));
+  const note = renderPage(model(s, { noteFor: { actionId, place: "board" } }));
   assert.ok(note.includes(`<form class="note-form"`) && note.includes("<textarea"));
 });
 
@@ -134,11 +134,64 @@ test("keyboard and narrow-screen basics", () => {
   const html = renderPage(model(s, { openCardId: s.cards[0].id }));
   assert.equal(count(html, /<button class="card /g), s.cards.length, "cards are native buttons");
   assert.ok(html.includes(`aria-labelledby="drawer-title"`) && html.includes(`aria-label="Close the card"`));
-  assert.ok(html.includes(`role="status" aria-live="polite"`), "the connection state is announced");
+  const page = readFileSync(new URL("../src/web/static/index.html", import.meta.url), "utf8");
+  assert.match(page, /id="announce" class="vh" role="status" aria-live="polite"/, "one persistent live region outside the redrawn page");
+  assert.ok(!html.includes("aria-live"), "the redrawn page has no live region of its own");
+  assert.equal(liveText(model(s)), "Live · 4 of 5 servers reachable · T3 Code degraded");
   const css = readFileSync(new URL("../src/web/static/styles.css", import.meta.url), "utf8");
   assert.match(css, /@media \(max-width: 700px\)[\s\S]*\.board \{ grid-template-columns: minmax\(0, 1fr\)/, "lanes stack on a phone");
   assert.match(css, /\.drawer \{[^}]*width: min\(640px, 100%\)/, "the drawer fits a narrow screen");
   assert.match(css, /:focus-visible/);
   const main = readFileSync(new URL("../src/web/main.ts", import.meta.url), "utf8");
   for (const key of ["Escape", "Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]) assert.ok(main.includes(`"${key}"`), key);
+});
+
+test("only http(s) links and same-origin paths are followed", () => {
+  for (const ok of ["https://github.com/example/x/pull/1", "http://github.com/example", "/sample/agent/3", "/settings"]) {
+    assert.equal(safeHref(ok), ok);
+  }
+  for (const bad of ["javascript:alert(1)", " JavaScript:alert(1)", "data:text/html,x", "//evil.test/x", "/\\evil.test", "vbscript:x", "relative/path"]) {
+    assert.equal(safeHref(bad), null, bad);
+  }
+  const s = structuredClone(snapshots.edges);
+  const evil = "javascript:alert(document.domain)";
+  const card = s.cards.find((c) => c.needIds.length && s.needs.some((n) => n.id === c.needIds[0] && n.kind === "ready_to_merge"));
+  const need = s.needs.find((n) => n.id === card.needIds[0]);
+  need.options[0].href = evil;
+  for (const a of card.detail.actions) a.href = a.href === null ? null : evil;
+  card.externalUrl = evil;
+  for (const r of card.detail.runs) r.agentUrl = evil;
+  const withDep = s.cards.find((c) => c.detail.dependencies.length);
+  withDep.detail.dependencies[0].url = evil;
+  const html = renderPage(model(s, { openCardId: card.id })) + renderPage(model(s, { openCardId: withDep.id }));
+  assert.ok(!/href="javascript:/i.test(html), "no javascript: link is rendered");
+  assert.ok(html.includes(`<span class="btn sm pri" aria-disabled="true">Merge on GitHub</span>`), "a bad link renders disabled");
+});
+
+test("a note form shows once, where it was asked for, with its draft", () => {
+  const s = snapshots.edges;
+  const need = s.needs.find((n) => n.kind === "ready_to_merge");
+  const actionId = actionKey.decide(need.id, "send_back");
+  const drafts = new Map([[noteDraftKey("drawer", actionId), "Please add a test"]]);
+  const html = renderPage(model(s, { openCardId: need.cardId, noteFor: { actionId, place: "drawer" }, drafts }));
+  assert.equal(count(html, /<form class="note-form"/g), 1, "one note form");
+  const drawer = html.slice(html.indexOf("data-drawer"));
+  assert.ok(drawer.includes(`<form class="note-form" data-act="note" data-place="drawer"`), "the form is in the drawer");
+  assert.ok(drawer.includes(">Please add a test</textarea>"), "the draft survives a redraw");
+  const board = renderPage(model(s, { noteFor: { actionId, place: "board" } }));
+  assert.equal(count(board, /<form class="note-form"/g), 1);
+  assert.ok(board.includes("></textarea>"), "a draft of another place does not leak");
+});
+
+test("cards are named by their content; small wording", () => {
+  const s = snapshots.edges;
+  const html = renderPage(model(s));
+  assert.ok(!/<button class="card[^>]*aria-label/.test(html), "the card's text is its accessible name");
+  assert.equal(count(html, /<span class="vh">Needs you: <\/span>/g), s.cards.filter((c) => c.tone === "bad").length);
+  assert.ok(!/<(b|span)(?![^>]*role=)[^>]*aria-label/.test(html), "no aria-label on plain text elements");
+  assert.equal(liveText(model(snapshots.quiet)), "Live · both servers reachable");
+  assert.ok(renderPage(model(s, { activityOpen: true })).includes(`<details data-act="activity" open>`));
+  const css = readFileSync(new URL("../src/web/static/styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.card \.m, \.card \.s \{ display: block;[^}]*text-overflow: ellipsis/, "status lines truncate with an ellipsis");
+  assert.match(css, /@media \(prefers-color-scheme: light\)/, "a light theme follows the system");
 });

@@ -3,7 +3,7 @@
 // message lists every object the write changed (section 3.2, rule 2).
 
 import type { NowSnapshot, StreamFixture, StreamFixtureStep, StreamMessage } from "../contract.ts";
-import { DAY, MINUTE, ScriptedServer, cloneWorld, type World, type WCard } from "./world.ts";
+import { DAY, MINUTE, ScriptedServer, addActivity, cloneWorld, type World, type WCard } from "./world.ts";
 import { edgesWorld, normalWorld } from "./scenarios.ts";
 
 const card = (w: World, id: number): WCard => w.cards.find((c) => c.id === id)!;
@@ -33,7 +33,7 @@ export function workFinishes(w: World): void {
   c.line = null;
   c.runs.push({ ...work, id: 1900, kind: "review", state: "reserved", server: 1, slot: 13, model: "Model C", effort: "medium",
     startedAt: null, endedAt: null, deadlineAt: w.now + 30 * MINUTE, tokensIn: null, tokensOut: null, cost: null, findings: [] });
-  w.activity.push({ id: 600, at: w.now, cardId: 111, text: "#431 work finished on linux-2; review reserved on linux-1" });
+  addActivity(w, 111, "#431 work finished on linux-2; review reserved on linux-1");
 }
 
 export function runOverdue(w: World): void {
@@ -45,7 +45,7 @@ export function runOverdue(w: World): void {
   c.since = w.now;
   w.needs.push({ id: 390, kind: "run_overdue", cardId: 112, batchId: null, openedAt: w.now,
     summary: "The agent passed its deadline and is still running." });
-  w.activity.push({ id: 601, at: w.now, cardId: 112, text: "#432 passed its deadline" });
+  addActivity(w, 112, "#432 passed its deadline");
 }
 
 export function waitLonger(w: World): void {
@@ -56,15 +56,15 @@ export function waitLonger(w: World): void {
   c.reason = "agent_working";
   c.since = w.now;
   w.needs = w.needs.filter((n) => n.id !== 390);
-  w.activity.push({ id: 602, at: w.now, cardId: 112, text: "#432 you chose: wait 30 min more" });
+  addActivity(w, 112, "#432 you chose: wait 30 min more");
 }
 
 export function healthDegraded(w: World): void {
   w.runtimes = [{ name: "T3 Code", state: "degraded", checkedAt: w.now }];
 }
 
-function addActivity(id: number) {
-  return (w: World) => { w.activity.push({ id, at: w.now, cardId: null, text: `Sample event ${id}` }); };
+function sampleEvent(n: number) {
+  return (w: World) => { addActivity(w, null, `Sample event ${n}`); };
 }
 
 function fixture(name: string, steps: StreamFixtureStep[]): StreamFixture {
@@ -93,7 +93,7 @@ export function streamFixtures(): StreamFixture[] {
     const snap = srv.snapshot();
     const m1 = srv.change((w) => {
       card(w, 102).batch!.state = "removed";
-      w.activity.push({ id: 800, at: w.now, cardId: null, text: "#434 removed from Batch 7" });
+      addActivity(w, null, "#434 removed from Batch 7");
     });
     fixtures.push(fixture("stream-backlog", [{ step: "snapshot", snapshot: snap }, open(snap), msg(m1), state(srv)]));
   }
@@ -103,7 +103,7 @@ export function streamFixtures(): StreamFixture[] {
     const srv = new ScriptedServer(normalWorld());
     const snap = srv.snapshot();
     const steps: StreamFixtureStep[] = [{ step: "snapshot", snapshot: snap }, open(snap)];
-    for (let i = 0; i < 10; i += 1) steps.push(msg(srv.change(addActivity(620 + i))));
+    for (let i = 0; i < 10; i += 1) steps.push(msg(srv.change(sampleEvent(620 + i))));
     steps.push(state(srv));
     fixtures.push(fixture("stream-activity", steps));
   }
@@ -115,7 +115,7 @@ export function streamFixtures(): StreamFixture[] {
     srv.change(workFinishes);
     const m2 = srv.change(healthDegraded);
     const snap2 = srv.snapshot();
-    srv.change(addActivity(640));
+    srv.change(sampleEvent(640));
     const snap3 = srv.snapshot();
     fixtures.push(fixture("stream-gap", [
       { step: "snapshot", snapshot: snap }, open(snap), msg(m2),
@@ -131,7 +131,7 @@ export function streamFixtures(): StreamFixture[] {
     const snap = srv.snapshot();
     srv.change(healthDegraded); // never delivered: the server cannot continue this cursor
     const snap2 = srv.snapshot();
-    const m2 = srv.change(addActivity(641));
+    const m2 = srv.change(sampleEvent(641));
     fixtures.push(fixture("stream-reload", [
       { step: "snapshot", snapshot: snap }, open(snap), msg({ type: "reload", boot: snap.boot }),
       { step: "snapshot", snapshot: snap2 }, open(snap2), msg(m2), state(srv),

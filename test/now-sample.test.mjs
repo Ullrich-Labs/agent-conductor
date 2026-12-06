@@ -4,16 +4,16 @@ import test from "node:test";
 import { applyOps } from "../src/now/apply.ts";
 import { streamFixtures } from "../src/now/sample/fixtures.ts";
 import { checkSnapshot } from "../src/now/sample/rules.ts";
-import { SCENARIOS } from "../src/now/sample/scenarios.ts";
-import { assemble } from "../src/now/sample/world.ts";
+import { edgesWorld, normalWorld, SCENARIOS } from "../src/now/sample/scenarios.ts";
+import { commandReply, LIVE_SCRIPT } from "../src/now/sample/live.ts";
+import { assemble, assembleNeutral, cloneWorld, ScriptedServer } from "../src/now/sample/world.ts";
 import { NowClient } from "../src/web/client.ts";
 
 const snapshots = Object.fromEntries(Object.entries(SCENARIOS).map(([name, make]) => [name, assemble(make())]));
 
-/** State equality for expect_state: the clock reading and the order of batches, needs and servers aside. */
+/** State equality for expect_state: everything in order, the clock reading aside. */
 function canonical(s) {
-  const byId = (list) => list.slice().sort((a, b) => a.id - b.id);
-  return { ...s, serverTime: 0, batches: byId(s.batches), needs: byId(s.needs), servers: byId(s.servers) };
+  return { ...s, serverTime: 0 };
 }
 
 for (const [name, snapshot] of Object.entries(snapshots)) {
@@ -180,4 +180,68 @@ test("the stream fixtures cover the stream states of section 7.1", () => {
   assert.equal(ops("stream-activity").filter((o) => o === "activity.add").length, 10);
   const backlog = fixtures.find((f) => f.name === "stream-backlog");
   assert.equal(backlog.steps.at(-1).snapshot.lanes[0].backlog, backlog.steps[0].snapshot.lanes[0].backlog + 1);
+});
+
+test("the served live day replays to the snapshot, with unique activity ids", () => {
+  const srv = new ScriptedServer(normalWorld());
+  let state = srv.snapshot();
+  for (const write of LIVE_SCRIPT) {
+    const message = srv.change(write);
+    assert.ok(message, "every step changes something shown");
+    assert.equal(message.seq, state.seq + 1);
+    state = { ...applyOps(state, message.ops), seq: message.seq };
+    assert.deepEqual(checkSnapshot(srv.snapshot()), []);
+  }
+  assert.deepEqual(canonical(state), canonical(srv.snapshot()));
+  const ids = srv.world.activity.map((a) => a.id);
+  assert.equal(new Set(ids).size, ids.length, "no activity id is used twice");
+});
+
+test("a live batch update keeps the order of section 4.6", () => {
+  const before = snapshots.edges;
+  const paused = before.batches.find((b) => b.state === "paused");
+  const resumed = { ...paused, state: "running", startedAt: before.serverTime };
+  const after = applyOps(before, [{ op: "batch.put", batch: resumed }]);
+  const running = after.batches.filter((b) => b.state === "running");
+  assert.equal(running.at(-1).id, paused.id, "a resumed batch moves among the running ones, last by startedAt");
+  assert.ok(after.batches.findIndex((b) => b.id === paused.id) < after.batches.findIndex((b) => b.state === "draft"));
+});
+
+test("replay fills per-viewer fields for the receiving session's role", () => {
+  const srv = new ScriptedServer(edgesWorld());
+  const message = srv.change(commandReply(srv.world, 3, "pause").write);
+  const stored = srv.ring.at(-1);
+  const storedBatch = stored.ops.find((o) => o.op === "batch.put").batch;
+  assert.ok(storedBatch.commands.every((c) => !c.enabled && c.disabledText === null), "the ring holds neutral objects");
+  assert.ok(message.ops.find((o) => o.op === "batch.put").batch.commands.every((c) => c.enabled), "the operator may act");
+  srv.world.role = "viewer";
+  srv.world.roleRevision = 2;
+  const replayed = srv.replay(srv.world.boot, 0, "viewer");
+  const batch = replayed[0].ops.find((o) => o.op === "batch.put").batch;
+  assert.ok(batch.commands.every((c) => !c.enabled && c.disabledText === "Viewers can look but not act."));
+  const asOperator = srv.replay(srv.world.boot, 0, "operator");
+  assert.ok(asOperator[0].ops.find((o) => o.op === "batch.put").batch.commands.every((c) => c.enabled));
+  assert.deepEqual(assembleNeutral(srv.world).batches, assembleNeutral({ ...srv.world, role: "operator" }).batches);
+});
+
+test("pause, resume and stop change the waiting reasons of queued cards", () => {
+  const srv = new ScriptedServer(edgesWorld());
+  const queuedOf = (id) => srv.snapshot().cards.filter((c) => c.batch?.id === id);
+  srv.change(commandReply(srv.world, 7, "pause").write);
+  assert.ok(queuedOf(7).some((c) => c.waiting.reason === "batch_paused"), "batch_limit becomes batch_paused");
+  assert.ok(!queuedOf(7).some((c) => c.waiting.reason === "batch_limit"));
+  assert.deepEqual(checkSnapshot(srv.snapshot()), []);
+  srv.change(commandReply(srv.world, 7, "resume").write);
+  assert.ok(queuedOf(7).some((c) => c.waiting.reason === "batch_limit"), "back to batch_limit at the limit");
+  assert.ok(!queuedOf(7).some((c) => c.waiting.reason === "batch_paused"));
+  srv.change(commandReply(srv.world, 8, "resume").write);
+  const card = srv.snapshot().cards.find((c) => c.key === "#451");
+  assert.equal(card.waiting.reason, "batch_limit", "a resumed batch at its limit");
+  srv.change(commandReply(srv.world, 5, "start").write);
+  assert.equal(srv.snapshot().cards.find((c) => c.key === "#212").waiting.reason, "no_free_slot");
+  srv.change(commandReply(srv.world, 7, "stop").write);
+  const ready = srv.snapshot().cards.find((c) => c.key === "#433");
+  assert.equal(ready.waiting.reason, "not_in_batch", "a removed ready card waits for a batch");
+  assert.deepEqual(checkSnapshot(srv.snapshot()), []);
+  assert.equal(commandReply(cloneWorld(srv.world), 9, "start").status, 409, "an empty draft cannot start");
 });

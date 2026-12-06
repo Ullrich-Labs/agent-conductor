@@ -22,10 +22,30 @@ export interface ViewModel {
   openCardId: Id | null;
   /** Posts in flight or failed, by action key (see actionKey). */
   pending: ReadonlyMap<string, Pending>;
-  /** The option waiting for its note, by action key. */
-  noteFor: string | null;
+  /** The option waiting for its note, and where its form shows: the board or the drawer. */
+  noteFor: { actionId: string; place: Place } | null;
+  /** Unsent notes by noteDraftKey, so a redraw never erases one. */
+  drafts: ReadonlyMap<string, string>;
+  /** Whether the activity log is open. */
+  activityOpen: boolean;
   brand: string;
   sample: { scenario: string; scenarios: readonly string[] } | null;
+}
+
+export type Place = "board" | "drawer";
+
+export const noteDraftKey = (place: Place, actionId: string) => `${place}:${actionId}`;
+
+/**
+ * Links come from the server; only http(s) URLs and same-origin paths are followed. Anything else
+ * (javascript:, data:, protocol-relative //host) renders as a disabled control.
+ */
+export function safeHref(href: string | null): string | null {
+  if (href === null) return null;
+  const value = href.trim();
+  if (/^https?:\/\/[^\s]+$/i.test(value)) return value;
+  if (/^\/(?![/\\])[^\s]*$/.test(value)) return value;
+  return null;
 }
 
 export const actionKey = {
@@ -89,7 +109,7 @@ function renderTop(m: ViewModel): string {
   <div class="brand"><i aria-hidden="true"></i><span>${h(m.brand)}</span></div>
   ${sample}
   <nav class="nav" aria-label="Screens">
-    <a href="#now" aria-current="page">Now${needs > 0 ? ` <span class="count" aria-label="${plural(needs, "entry", "entries")} need you">${needs}</span>` : ""}</a>
+    <a href="#now" aria-current="page">Now${needs > 0 ? ` <span class="count">${needs}<span class="vh"> ${needs === 1 ? "entry needs" : "entries need"} you</span></span>` : ""}</a>
     <span class="off" aria-disabled="true" title="Not in this slice">Insights</span>
     <span class="off" aria-disabled="true" title="Not in this slice">Settings</span>
   </nav>
@@ -125,32 +145,41 @@ function renderLive(m: ViewModel): string {
     const st = s.status;
     if (st.serversEnabled > 0) {
       parts.push(st.serversReachable === st.serversEnabled
-        ? `all ${plural(st.serversEnabled, "server")} reachable`
+        ? (st.serversEnabled === 1 ? "the server is reachable" : st.serversEnabled === 2 ? "both servers reachable"
+          : `all ${st.serversEnabled} servers reachable`)
         : `${st.serversReachable} of ${plural(st.serversEnabled, "server")} reachable`);
     }
     for (const r of st.runtimes) if (r.state !== "connected") parts.push(`${r.name} ${r.state}`);
   }
-  return `<div class="live" role="status" aria-live="polite"><span class="dot ${dot}" aria-hidden="true"></span>${h(parts.join(" · "))}</div>`;
+  return `<div class="live"><span class="dot ${dot}" aria-hidden="true"></span>${h(parts.join(" · "))}</div>`;
+}
+
+/** The connection line as plain text, for the one persistent live region outside the redrawn page. */
+export function liveText(m: ViewModel): string {
+  return renderLive(m).replace(/<[^>]*>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 }
 
 function renderNow(m: ViewModel, s: NowSnapshot): string {
-  const needs = s.needs.length === 0 ? "" : `<section class="needs" aria-label="Needs you">${s.needs.map((n) => renderNeed(m, s, n)).join("")}</section>`;
+  const needs = s.needs.length === 0 ? "" : `<section class="needs" aria-label="Needs you">${s.needs.map((n) => renderNeed(m, s, n, "board")).join("")}</section>`;
   return `<main id="now" class="screen">
   ${needs}
   <div class="grid">
     <section class="board" aria-label="Board">${s.lanes.map((lane) => renderLane(m, s, lane)).join("")}</section>
     <div class="rail">${renderBatches(m, s)}${renderServers(s)}</div>
   </div>
-  ${renderActivity(s)}
+  ${renderActivity(m, s)}
 </main>`;
 }
 
-export function renderNeed(m: ViewModel, s: NowSnapshot, n: Need, compact = false): string {
+export function renderNeed(m: ViewModel, s: NowSnapshot, n: Need, place: Place): string {
+  const compact = place === "drawer";
   const soft = n.kind === "ready_to_merge" ? " soft" : "";
   const stuck = n.stuck && n.stuck.length > 0
     ? `<ul class="stuck">${n.stuck.map((x) => `<li><b>${h(x.key)}</b> ${h(x.waiting.text)}</li>`).join("")}</ul>` : "";
-  const note = m.noteFor !== null && n.options.some((o) => actionKey.decide(n.id, o.id) === m.noteFor)
-    ? renderNoteForm(m, n) : "";
+  const note = m.noteFor !== null && m.noteFor.place === place
+    && n.options.some((o) => actionKey.decide(n.id, o.id) === m.noteFor!.actionId)
+    ? renderNoteForm(m, n, place) : "";
   const opts = n.options.length === 0 ? `<span class="dim">No action in this slice</span>`
     : n.options.map((o) => renderOption(m, n, o)).join("");
   const failed = n.options.map((o) => m.pending.get(actionKey.decide(n.id, o.id)))
@@ -170,18 +199,21 @@ export function renderNeed(m: ViewModel, s: NowSnapshot, n: Need, compact = fals
 function renderOption(m: ViewModel, n: Need, o: NeedOption): string {
   const cls = `btn sm${o.recommended ? " pri" : ""}`;
   if (o.kind === "link") {
-    if (!o.enabled || o.href === null) return `<span class="${cls}" aria-disabled="true">${h(o.label)}</span>`;
-    return `<a class="${cls}" href="${attr(o.href)}" target="_blank" rel="noopener">${h(o.label)}</a>`;
+    const href = safeHref(o.href);
+    if (!o.enabled || href === null) return `<span class="${cls}" aria-disabled="true">${h(o.label)}</span>`;
+    return `<a class="${cls}" href="${attr(href)}" target="_blank" rel="noopener">${h(o.label)}</a>`;
   }
   const actionId = actionKey.decide(n.id, o.id);
   const pending = m.pending.get(actionId)?.state === "pending";
   return `<button class="${cls}" data-act="decide" data-need="${n.id}" data-option="${attr(o.id)}"${o.needsNote ? ` data-note="1"` : ""}${!o.enabled || pending ? " disabled" : ""}${pending ? ` aria-busy="true"` : ""}>${h(o.label)}${pending ? " …" : ""}</button>`;
 }
 
-function renderNoteForm(m: ViewModel, n: Need): string {
-  const option = n.options.find((o) => actionKey.decide(n.id, o.id) === m.noteFor)!;
-  return `<form class="note-form" data-act="note" data-need="${n.id}" data-option="${attr(option.id)}">
-  <label>Note for “${h(option.label)}”<textarea name="note" rows="2" required></textarea></label>
+function renderNoteForm(m: ViewModel, n: Need, place: Place): string {
+  const actionId = m.noteFor!.actionId;
+  const option = n.options.find((o) => actionKey.decide(n.id, o.id) === actionId)!;
+  const draft = m.drafts.get(noteDraftKey(place, actionId)) ?? "";
+  return `<form class="note-form" data-act="note" data-place="${place}" data-need="${n.id}" data-option="${attr(option.id)}">
+  <label>Note for “${h(option.label)}”<textarea name="note" rows="2" required data-draft="${attr(noteDraftKey(place, actionId))}">${h(draft)}</textarea></label>
   <div class="acts"><button class="btn sm pri" type="submit">Send</button><button class="btn sm" type="button" data-act="note-cancel">Cancel</button></div>
 </form>`;
 }
@@ -193,7 +225,7 @@ function renderLane(m: ViewModel, s: NowSnapshot, lane: LaneMeta): string {
   const foot: string[] = [];
   if (lane.backlog !== null && lane.backlog > 0) foot.push(`${lane.backlog} in backlog`);
   return `<section class="lane" data-lane="${lane.lane}" aria-labelledby="lane-${lane.lane}">
-  <div class="lh"><h2 id="lane-${lane.lane}">${h(lane.title)}</h2><b aria-label="${plural(lane.count, "card")}">${lane.count}</b></div>
+  <div class="lh"><h2 id="lane-${lane.lane}">${h(lane.title)}</h2><b>${lane.count}<span class="vh"> ${lane.count === 1 ? "card" : "cards"}</span></b></div>
   <div class="lsub">${h(lane.subtitle)}</div>
   ${body}
   ${foot.length ? `<div class="more">${foot.map(h).join(" · ")}</div>` : ""}
@@ -224,8 +256,7 @@ export function renderCard(m: ViewModel, s: NowSnapshot, c: Card): string {
   if (c.run && OPEN_RUN.has(c.run.state) && c.run.startedAt !== null) {
     status.push(`<span data-since="${c.run.startedAt}">${span(m.now - c.run.startedAt)}</span>`);
   }
-  const label = `${c.key} ${c.title}`;
-  return `<button class="card ${c.tone}" data-card="${c.id}" aria-haspopup="dialog" aria-label="${attr(label)}${c.tone === "bad" ? ", needs you" : ""}">
+  return `<button class="card ${c.tone}" data-card="${c.id}" aria-haspopup="dialog">${c.tone === "bad" ? `<span class="vh">Needs you: </span>` : ""}
   <span class="t"><span class="tk">${h(c.key)}</span><span class="ti">${h(c.title)}</span></span>
   ${meta.length ? `<span class="m">${meta.join(" · ")}</span>` : ""}
   <span class="s">${status.join(" · ")}</span>
@@ -281,7 +312,7 @@ function renderServers(s: NowSnapshot): string {
 </section>`;
 }
 
-function renderActivity(s: NowSnapshot): string {
+function renderActivity(m: ViewModel, s: NowSnapshot): string {
   if (s.activity.length === 0) return `<section class="ticker panel" aria-label="Activity"><span class="dim">No activity yet</span></section>`;
   const item = (a: NowSnapshot["activity"][number]) => {
     const text = a.cardId !== null && s.cards.some((c) => c.id === a.cardId)
@@ -290,7 +321,7 @@ function renderActivity(s: NowSnapshot): string {
   };
   return `<section class="ticker panel" aria-label="Activity">
   ${s.activity.slice(0, 3).map((a) => `<span>${item(a)}</span>`).join("")}
-  <details><summary>Activity log</summary><ol class="log">${s.activity.map((a) => `<li>${item(a)}</li>`).join("")}</ol></details>
+  <details data-act="activity"${m.activityOpen ? " open" : ""}><summary>Activity log</summary><ol class="log">${s.activity.map((a) => `<li>${item(a)}</li>`).join("")}</ol></details>
 </section>`;
 }
 
@@ -304,8 +335,9 @@ function renderAction(m: ViewModel, c: Card, a: CardAction): string {
     const pending = m.pending.get(actionId);
     return `<button class="btn sm" data-act="remove" data-card="${c.id}" data-batch="${c.batch?.id ?? ""}"${title}${!a.enabled || pending?.state === "pending" ? " disabled" : ""}>${h(a.label)}${pending?.state === "pending" ? " …" : ""}</button>${pending?.state === "failed" ? `<span class="err" role="alert">${h(pending.text ?? "Failed")}</span>` : ""}`;
   }
-  if (!a.enabled || a.href === null) return `<span class="btn sm" aria-disabled="true"${title}>${h(a.label)}</span>`;
-  return `<a class="btn sm" href="${attr(a.href)}" target="_blank" rel="noopener">${h(a.label)}</a>`;
+  const href = safeHref(a.href);
+  if (!a.enabled || href === null) return `<span class="btn sm" aria-disabled="true"${title}>${h(a.label)}</span>`;
+  return `<a class="btn sm" href="${attr(href)}" target="_blank" rel="noopener">${h(a.label)}</a>`;
 }
 
 function findingsText(c: Card): string | null {
@@ -361,11 +393,11 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
     if (r.cost !== null) parts.push(`$${r.cost.toFixed(2)}`);
     const found = r.findings.length === 0 ? "" : `<ul class="findings">${r.findings.map((f) =>
       `<li class="${f.fixedByRunId !== null ? "fixed" : ""}"><span class="sev ${f.severity}">${f.severity}</span> ${h(f.title)}${f.location ? ` <span class="mono dim">${h(f.location)}</span>` : ""}${f.fixedByRunId !== null ? ` <span class="dim">fixed by run ${f.fixedByRunId}</span>` : ""}</li>`).join("")}</ul>`;
-    return `<li class="run"><span class="dot ${RUN_DOT[r.state]}" aria-hidden="true"></span><span>${h(parts.filter(Boolean).join(" · "))}</span>${r.agentUrl ? ` <a class="link" href="${attr(r.agentUrl)}" target="_blank" rel="noopener">agent thread</a>` : ""}${found}</li>`;
+    return `<li class="run"><span class="dot ${RUN_DOT[r.state]}" aria-hidden="true"></span><span>${h(parts.filter(Boolean).join(" · "))}</span>${safeHref(r.agentUrl) ? ` <a class="link" href="${attr(safeHref(r.agentUrl)!)}" target="_blank" rel="noopener">agent thread</a>` : ""}${found}</li>`;
   }).join("");
 
   const deps = c.detail.dependencies.map((d) =>
-    `<li><a class="link" href="${attr(d.url)}" target="_blank" rel="noopener">${h(d.key)} ${h(d.title)}</a> <span class="dim">${h(STAGE_LABEL[d.stage])}${d.done ? " · done" : " · not done"}</span></li>`).join("");
+    `<li>${safeHref(d.url) ? `<a class="link" href="${attr(safeHref(d.url)!)}" target="_blank" rel="noopener">${h(d.key)} ${h(d.title)}</a>` : `${h(d.key)} ${h(d.title)}`} <span class="dim">${h(STAGE_LABEL[d.stage])}${d.done ? " · done" : " · not done"}</span></li>`).join("");
   const needs = s.needs.filter((n) => c.needIds.includes(n.id));
 
   return `<div class="scrim" data-act="close"></div>
@@ -377,8 +409,8 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
     </div>
     <button class="btn sm close" data-act="close" aria-label="Close the card">Close</button>
   </div>
-  <div class="acts">${c.detail.actions.map((a) => renderAction(m, c, a)).join("")}${c.externalUrl ? `<a class="btn sm" href="${attr(c.externalUrl)}" target="_blank" rel="noopener">Linked item</a>` : ""}</div>
-  ${needs.map((n) => renderNeed(m, s, n, true)).join("")}
+  <div class="acts">${c.detail.actions.map((a) => renderAction(m, c, a)).join("")}${safeHref(c.externalUrl) ? `<a class="btn sm" href="${attr(safeHref(c.externalUrl)!)}" target="_blank" rel="noopener">Linked item</a>` : ""}</div>
+  ${needs.map((n) => renderNeed(m, s, n, "drawer")).join("")}
   <div class="dgrid">
     <section class="say"><h3>What is happening</h3><p>${h(c.detail.happening)}</p>${happeningExtra.length ? `<p class="dim">${happeningExtra.join(" ")}</p>` : ""}</section>
     <section class="say"><h3>What happens next</h3><p>${h(c.detail.nextText)}</p>${c.detail.next.length ? `<p class="steps">${c.detail.next.map((n) => `<span class="step ${n.kind}">${h(n.label)}</span>`).join("")}</p>` : ""}</section>

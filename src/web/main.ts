@@ -5,7 +5,7 @@
 import type { Id, Op, StreamMessage } from "../now/contract.ts";
 import { NowClient, type StreamParams, type Transport } from "./client.ts";
 import { span } from "./format.ts";
-import { actionKey, renderPage, type Pending, type ViewModel } from "./view.ts";
+import { actionKey, liveText, noteDraftKey, renderPage, type Pending, type Place, type ViewModel } from "./view.ts";
 
 const root = document.getElementById("app")!;
 const meta = (name: string) => document.querySelector(`meta[name="${name}"]`)?.getAttribute("content") ?? null;
@@ -91,7 +91,11 @@ const client = new NowClient(transport, () => Date.now());
 
 let openCardId: Id | null = null;
 let returnFocusTo: Id | null = null;
-let noteFor: string | null = null;
+let noteFor: { actionId: string; place: Place } | null = null;
+const drafts = new Map<string, string>();
+let activityOpen = false;
+const announcer = document.getElementById("announce");
+let announced = "";
 const pending = new Map<string, Pending>();
 const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let lastState: unknown = null;
@@ -170,20 +174,51 @@ function render(): void {
   const state = client.state;
   if (openCardId !== null && !state?.cards.some((c) => c.id === openCardId)) openCardId = null;
   const signature = focusSignature(document.activeElement);
-  const draft = (root.querySelector("textarea[name=note]") as HTMLTextAreaElement | null)?.value ?? null;
+  const textarea = document.activeElement instanceof HTMLTextAreaElement ? document.activeElement : null;
+  const selection = textarea ? [textarea.selectionStart, textarea.selectionEnd] as const : null;
+  const scroll = saveScroll();
   const model: ViewModel = {
     view: client.view, state, connection: client.connection, now: client.serverNow(), clockOffset: client.clockOffset,
-    openCardId, pending, noteFor, brand, sample,
+    openCardId, pending, noteFor, drafts, activityOpen, brand, sample,
   };
   root.innerHTML = renderPage(model);
   document.body.classList.toggle("drawer-open", openCardId !== null);
-  const textarea = root.querySelector("textarea[name=note]") as HTMLTextAreaElement | null;
-  if (textarea && draft !== null) textarea.value = draft;
+  restoreScroll(scroll);
+  const text = liveText(model);
+  if (announcer && text !== announced) { announced = text; announcer.textContent = text; }
   if (signature) {
     for (const el of root.querySelectorAll<HTMLElement>("button, a, select, textarea, [tabindex]")) {
-      if (focusSignature(el) === signature) { el.focus({ preventScroll: true }); break; }
+      if (focusSignature(el) === signature) {
+        el.focus({ preventScroll: true });
+        if (selection && el instanceof HTMLTextAreaElement) el.setSelectionRange(selection[0], selection[1]);
+        break;
+      }
     }
   }
+}
+
+/** A full redraw keeps the scroll positions of the window, the drawer, the board and the activity log. */
+function saveScroll(): Record<string, [number, number]> {
+  const saved: Record<string, [number, number]> = { window: [window.scrollX, window.scrollY] };
+  for (const selector of ["[data-drawer]", ".board", ".log"]) {
+    const el = root.querySelector(selector);
+    if (el) saved[selector] = [el.scrollLeft, el.scrollTop];
+  }
+  return saved;
+}
+
+function restoreScroll(saved: Record<string, [number, number]>): void {
+  for (const [selector, [left, top]] of Object.entries(saved)) {
+    if (selector === "window") continue;
+    const el = root.querySelector(selector);
+    if (el) { el.scrollLeft = left; el.scrollTop = top; }
+  }
+  window.scrollTo(saved.window[0], saved.window[1]);
+}
+
+function focusNote(place: Place): void {
+  const scope = place === "drawer" ? root.querySelector("[data-drawer]") : root.querySelector("main");
+  (scope?.querySelector(`form[data-place="${place}"] textarea`) as HTMLElement | null)?.focus();
 }
 
 /** Elapsed times tick without a full render. */
@@ -218,7 +253,13 @@ root.addEventListener("click", (event) => {
     case "decide": {
       const needId = Number(d.need);
       const actionId = actionKey.decide(needId, d.option!);
-      if (d.note) { noteFor = actionId; render(); (root.querySelector("textarea[name=note]") as HTMLElement | null)?.focus(); return; }
+      if (d.note) {
+        const place: Place = target.closest("[data-drawer]") ? "drawer" : "board";
+        noteFor = { actionId, place };
+        render();
+        focusNote(place);
+        return;
+      }
       void post(actionId, apiUrl(`/api/needs/${needId}/decide`), { optionId: d.option });
       return;
     }
@@ -248,9 +289,21 @@ root.addEventListener("submit", (event) => {
   const optionId = form.dataset.option!;
   const note = (form.elements.namedItem("note") as HTMLTextAreaElement).value.trim();
   if (!note) return;
+  drafts.delete(noteDraftKey(form.dataset.place as Place, actionKey.decide(needId, optionId)));
   noteFor = null;
   void post(actionKey.decide(needId, optionId), apiUrl(`/api/needs/${needId}/decide`), { optionId, note });
 });
+
+root.addEventListener("input", (event) => {
+  const target = event.target as HTMLTextAreaElement;
+  if (target.dataset.draft) drafts.set(target.dataset.draft, target.value);
+});
+
+// The activity log stays open or closed across redraws.
+root.addEventListener("toggle", (event) => {
+  const target = event.target as HTMLDetailsElement;
+  if (target.dataset.act === "activity") activityOpen = target.open;
+}, true);
 
 root.addEventListener("change", (event) => {
   const target = event.target as HTMLSelectElement;

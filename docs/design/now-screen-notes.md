@@ -19,6 +19,7 @@ PORT=5000 npm run dev:sample  # another port
 - Keyboard: Tab through cards and buttons, Enter opens the drawer, Esc closes it (focus returns to the card),
   arrow keys move between cards and lanes, Tab stays inside the open drawer.
 - Narrow screens: under 1000 px the lanes scroll sideways; under 700 px they stack and the drawer fills the screen.
+- Light and dark themes follow the system setting.
 
 ## Where things are
 
@@ -40,7 +41,7 @@ One line each, with the reason.
 
 1. `no_free_slot` is only in `normal`, not `edges`: `fix_server_busy` needs a free worker slot elsewhere, and then no worker role is fully busy.
 2. Added a fifth scenario `quiet` (cards, no entries, empty lanes, a card with no runs): these cannot share a snapshot with `empty`.
-3. Batch order after a `batch.put` of a known batch is not defined; the screen keeps its place (a new batch goes last). Fixture state compares batches, entries and servers by id.
+3. After a put, the screen re-sorts batches by section 4.6, entries oldest first and servers by name, so the list matches a fresh snapshot; fixtures compare state in order.
 4. `expect_state` ignores `serverTime`: a later snapshot always has a later clock reading.
 5. Activity `cardId` may name a card that left the board (after `day.put`), contradicting rule 6; the checker skips it and the screen shows the text without a link.
 6. The viewer scenario disables even plain links (open issue, PR, agent thread), as 7.1 says; this looks stricter than needed.
@@ -51,8 +52,11 @@ One line each, with the reason.
 11. `free` on a disabled server counts its unleased slots; the contract does not say whether disabled slots count as free.
 12. Agent-thread links point at a sample placeholder page (`/sample/agent/{runId}`), since the agent tool's URLs are not public.
 13. Card status lines, wait texts and server lines are sample sentences; task 9 writes the real ones.
+14. Links from the server are followed only for http(s) URLs and same-origin paths; any other link shows as a disabled control.
+15. The sample ring buffer stores neutral objects and fills `enabled`/`disabledText` per stream at send time (rule 7); task 9 needs the same split.
+16. Redraws are whole-page; scroll positions, the open activity log, focus and unsent notes are kept across them.
 
 ## Not checked
 
-- No one has loaded the page in a real browser yet; the tests cover the stream logic and the HTML output,
-  not layout or the browser glue in `main.ts`. The owner's visual review is still needed.
+- The browser glue in `main.ts` (scroll and focus keeping, drafts, the live region) has no automated test; the
+  first browser review found the issues fixed in fix round 1. The owner's visual review is still needed.

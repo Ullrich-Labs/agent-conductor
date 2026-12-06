@@ -8,10 +8,10 @@ import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { OPEN_RUN_STATES, type StreamMessage } from "../contract.ts";
-import { healthDegraded, runOverdue, waitLonger, workFinishes } from "./fixtures.ts";
+import type { NowSnapshot, StreamMessage } from "../contract.ts";
+import { commandReply, decideReply, LIVE_SCRIPT, type Reply } from "./live.ts";
 import { FIXED_CLOCK, SCENARIOS, type ScenarioName } from "./scenarios.ts";
-import { ScriptedServer, waitingOnFor, type WCard, type World } from "./world.ts";
+import { personalizeMessage, ScriptedServer, type World } from "./world.ts";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const staticDir = join(root, "src", "web", "static");
@@ -30,7 +30,8 @@ const sampleNow = () => FIXED_CLOCK + (Date.now() - startedAt);
 interface Session {
   name: ScenarioName;
   server: ScriptedServer;
-  streams: Set<ServerResponse>;
+  /** Open streams, each with the role of its session (rule 7: per-viewer fields are filled at send time). */
+  streams: Map<ServerResponse, NowSnapshot["viewer"]["role"]>;
   bootNo: number;
   step: number;
 }
@@ -40,7 +41,7 @@ const sessions = new Map<ScenarioName, Session>();
 function session(name: ScenarioName): Session {
   let s = sessions.get(name);
   if (!s) {
-    s = { name, server: new ScriptedServer(SCENARIOS[name](sampleNow(), `sample-${name}-1`)), streams: new Set(), bootNo: 1, step: 0 };
+    s = { name, server: new ScriptedServer(SCENARIOS[name](sampleNow(), `sample-${name}-1`)), streams: new Map(), bootNo: 1, step: 0 };
     sessions.set(name, s);
   }
   s.server.world.now = sampleNow();
@@ -53,8 +54,9 @@ function send(res: ServerResponse, message: StreamMessage): void {
 
 function publish(s: Session, write: (w: World) => void): void {
   s.server.world.now = sampleNow();
-  const message = s.server.change(write, 0);
-  if (message) for (const res of s.streams) send(res, message);
+  if (!s.server.change(write, 0)) return;
+  const neutral = s.server.ring[s.server.ring.length - 1];
+  for (const [res, role] of s.streams) send(res, personalizeMessage(neutral, role));
 }
 
 /** A new boot: the server "restarts"; open streams get a reload (rule 6). */
@@ -63,119 +65,25 @@ function restart(s: Session): void {
   const boot = `sample-${s.name}-${s.bootNo}`;
   s.server = new ScriptedServer(SCENARIOS[s.name](sampleNow(), boot));
   s.step = 0;
-  for (const res of s.streams) { send(res, { type: "reload", boot }); res.end(); }
+  for (const res of s.streams.keys()) { send(res, { type: "reload", boot }); res.end(); }
   s.streams.clear();
 }
 
 // ---- The scripted live day (scenario "normal" only) ----------------------------------------------
 
-const card = (w: World, id: number) => w.cards.find((c) => c.id === id)!;
-const nextActivityId = (w: World) => Math.max(0, ...w.activity.map((a) => a.id)) + 1;
-const note = (w: World, cardId: number | null, text: string) => w.activity.push({ id: nextActivityId(w), at: w.now, cardId, text });
-
-const script: ((w: World) => void)[] = [
-  (w) => { // #437 starts running
-    const c = card(w, 114);
-    const run = c.runs[0];
-    run.state = "running";
-    run.startedAt = w.now;
-    c.past.push([c.stage, waitingOnFor(c.reason), c.since]);
-    c.reason = "agent_working";
-    c.since = w.now;
-    note(w, 114, "#437 work started on vm-1");
-  },
-  workFinishes,
-  healthDegraded,
-  runOverdue,
-  (w) => { w.runtimes = [{ name: "T3 Code", state: "connected", checkedAt: w.now }]; note(w, null, "T3 Code connected again"); },
-  waitLonger,
-];
-
 function scriptStep(): void {
   const s = sessions.get("normal");
   if (!s || s.streams.size === 0) return;
-  if (s.step >= script.length) return restart(s);
-  publish(s, script[s.step]);
+  if (s.step >= LIVE_SCRIPT.length) return restart(s);
+  publish(s, LIVE_SCRIPT[s.step]);
   s.step += 1;
 }
 
-// ---- Scripted replies to posts ---------------------------------------------------------------------
-
-function settleCard(w: World, c: WCard, optionId: string): void {
-  if (w.needs.some((n) => n.cardId === c.id)) return;
-  c.past.push([c.stage, waitingOnFor(c.reason), c.since]);
-  c.since = w.now;
-  c.line = null;
-  const open = c.runs.find((r) => OPEN_RUN_STATES.includes(r.state));
-  if (optionId === "drop") {
-    for (const r of c.runs) if (OPEN_RUN_STATES.includes(r.state)) { r.state = "cancelled"; r.endedAt = w.now; r.deadlineAt = null; }
-    c.stage = "dropped";
-    c.closedAt = w.now;
-    c.hold = "none";
-    c.reason = "none";
-    c.past = c.past.slice();
-    if (c.batch) c.batch.state = "finished";
-  } else if (optionId === "hold" || optionId === "cancel_hold") {
-    c.hold = "blocked";
-    c.holdReason = "held by you";
-    c.reason = "held";
-  } else {
-    c.hold = "none";
-    c.reason = open === undefined ? "no_free_slot"
-      : open.cancelRequestedAt !== null ? "cancel_pending" : open.state === "unknown" ? "run_unclear"
-        : open.state === "running" ? "agent_working" : "run_starting";
-    c.waitText = open === undefined ? "Waits for a free slot (scripted reply in sample mode)." : null;
-  }
-}
-
-function decide(s: Session, needId: number, optionId: string): number {
-  const need = s.server.world.needs.find((n) => n.id === needId);
-  if (!need) return 404;
-  const option = s.server.snapshot().needs.find((n) => n.id === needId)!.options.find((o) => o.id === optionId);
-  if (!option || option.kind !== "decide") return 400;
-  setTimeout(() => publish(s, (w) => {
-    w.needs = w.needs.filter((n) => n.id !== needId);
-    if (need.cardId !== null) {
-      const c = card(w, need.cardId);
-      settleCard(w, c, optionId);
-      note(w, c.id, `#${c.number} you chose: ${option.label.toLowerCase()}`);
-    } else {
-      note(w, null, `You chose: ${option.label.toLowerCase()}`);
-    }
-  }), 600);
-  return 202;
-}
-
-function command(s: Session, batchId: number, name: string, cardId: number | undefined): number {
-  const batch = s.server.world.batches.find((b) => b.id === batchId);
-  if (!batch) return 404;
-  const allowedByState: Record<string, string[]> = { draft: ["start"], running: ["pause", "stop"], paused: ["resume", "stop"], done: [], stopped: [] };
-  const allowed = allowedByState[batch.state];
-  if (name === "remove") {
-    const c = s.server.world.cards.find((x) => x.id === cardId && x.batch?.id === batchId && x.batch.state === "queued");
-    if (!c) return 409;
-  } else if (!allowed.includes(name)) {
-    return 409;
-  }
-  setTimeout(() => publish(s, (w) => {
-    const b = w.batches.find((x) => x.id === batchId)!;
-    if (name === "remove") {
-      const c = card(w, cardId!);
-      c.batch!.state = "removed";
-      note(w, c.id, `#${c.number} removed from ${b.name}`);
-      return;
-    }
-    if (name === "start") { b.state = "running"; b.startedAt = w.now; }
-    if (name === "pause") b.state = "paused";
-    if (name === "resume") b.state = "running";
-    if (name === "stop") {
-      b.state = "stopped";
-      b.finishedAt = w.now;
-      for (const c of w.cards) if (c.batch?.id === batchId && c.batch.state === "queued") c.batch.state = "removed";
-    }
-    note(w, null, `${b.name}: ${name} by you`);
-  }), 600);
-  return 202;
+/** Posts: check now, answer 202, publish the change a moment later (the button stays pending until then). */
+function accept(s: Session, reply: Reply): number {
+  const write = reply.write;
+  if (write) setTimeout(() => publish(s, write), 600);
+  return reply.status;
 }
 
 // ---- HTTP ------------------------------------------------------------------------------------------
@@ -224,6 +132,7 @@ const server = createServer(async (req, res) => {
   const name: ScenarioName = scenarioNames.includes(asked as ScenarioName) ? asked as ScenarioName : "normal";
   const path = url.pathname;
 
+  if (req.method === "GET" && path === "/favicon.ico") { res.writeHead(204); return res.end(); }
   if (req.method === "GET" && path === "/") return reply(res, 200, page(), TYPES[".html"]);
   if (req.method === "GET" && path.startsWith("/static/")) return serveFile(res, staticDir, path.slice(8), [".css"]);
   if (req.method === "GET" && /^\/app\/(web|now)\//.test(path)) return serveFile(res, distDir, path.slice(5), [".js"]);
@@ -236,14 +145,15 @@ const server = createServer(async (req, res) => {
     const after = Number(url.searchParams.get("after"));
     const access = url.searchParams.get("access") ?? "";
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" });
-    const missed = Number.isInteger(after) ? s.server.replay(boot, after) : null;
+    const role = s.server.world.role;
+    const missed = Number.isInteger(after) ? s.server.replay(boot, after, role) : null;
     if (missed === null || access !== s.server.snapshot().viewer.access) {
       send(res, { type: "reload", boot: s.server.world.boot });
       return res.end();
     }
     res.write(": sample mode\n\n");
     for (const message of missed) send(res, message);
-    s.streams.add(res);
+    s.streams.set(res, role);
     req.on("close", () => s.streams.delete(res));
     return;
   }
@@ -254,9 +164,16 @@ const server = createServer(async (req, res) => {
     if (s.server.world.role === "viewer") return reply(res, 403, "Viewers can look but not act.");
     const body = await readJson(req);
     if (!body) return reply(res, 400, "Expected a JSON body.");
-    const status = decideMatch
-      ? decide(s, Number(decideMatch[1]), String(body.optionId ?? ""))
-      : command(s, Number(commandMatch![1]), String(body.command ?? ""), typeof body.cardId === "number" ? body.cardId : undefined);
+    let status: number;
+    if (decideMatch) {
+      const needId = Number(decideMatch[1]);
+      const need = s.server.snapshot().needs.find((n) => n.id === needId);
+      const labels = new Map((need?.options ?? []).filter((o) => o.kind === "decide").map((o) => [o.id, o.label]));
+      status = accept(s, decideReply(s.server.world, labels, needId, String(body.optionId ?? "")));
+    } else {
+      status = accept(s, commandReply(s.server.world, Number(commandMatch![1]), String(body.command ?? ""),
+        typeof body.cardId === "number" ? body.cardId : undefined));
+    }
     return reply(res, status, status === 202 ? "Accepted" : "Not possible in this state");
   }
   if (req.method === "GET" && path.startsWith("/sample/agent/")) {
@@ -273,7 +190,7 @@ const server = createServer(async (req, res) => {
 setInterval(() => {
   for (const s of sessions.values()) {
     s.server.world.now = sampleNow();
-    for (const res of s.streams) send(res, { type: "beat", boot: s.server.world.boot, seq: s.server.world.seq, serverTime: s.server.world.now });
+    for (const res of s.streams.keys()) send(res, { type: "beat", boot: s.server.world.boot, seq: s.server.world.seq, serverTime: s.server.world.now });
   }
 }, BEAT_MS).unref();
 setInterval(scriptStep, STEP_MS).unref();

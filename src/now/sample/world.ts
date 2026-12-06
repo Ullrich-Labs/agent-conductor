@@ -2,6 +2,7 @@
 // into a NowSnapshot. This plays the part of the server (task 9) for task 10. It is not the engine:
 // it derives only what docs/design/now-screen-data.md section 4 lists, from facts written by hand.
 
+import { compareBatches } from "../apply.ts";
 import {
   LANE_ORDER, OPEN_RUN_STATES,
   type ActivityItem, type Batch, type BatchCommandView, type Card, type CardAction, type Finding, type Hold, type Id,
@@ -251,9 +252,18 @@ function isOpen(run: WRun): boolean {
 const ROLE_ORDER: SlotRole[] = ["worker", "reviewer", "gate"];
 const UNFINISHED_BATCH = new Set<Batch["state"]>(["draft", "running", "paused"]);
 
+/** The snapshot for the world's own role: the neutral snapshot with the per-viewer fields filled in. */
 export function assemble(world: World): NowSnapshot {
-  const viewerMayAct = world.role !== "viewer";
-  const deniedText = viewerMayAct ? null : "Viewers can look but not act.";
+  return personalizeSnapshot(assembleNeutral(world), world.role);
+}
+
+/**
+ * The snapshot without per-viewer fields (section 3.2, rule 7): every `enabled` is false and every
+ * `disabledText` null until personalize* fills them in for one session's role.
+ */
+export function assembleNeutral(world: World): NowSnapshot {
+  const viewerMayAct = false;
+  const deniedText = null;
   const project = (id: Id) => world.projects.find((p) => p.id === id)!;
   const server = (id: Id) => world.servers.find((s) => s.id === id)!;
   const cardById = (id: Id) => world.cards.find((c) => c.id === id)!;
@@ -415,11 +425,7 @@ export function assemble(world: World): NowSnapshot {
     .filter((c) => c.runs.some(isOpen)).length;
   const shownBatches = world.batches.filter((b) =>
     UNFINISHED_BATCH.has(b.state) || (b.finishedAt !== null && b.finishedAt >= world.dayStart));
-  const batchRank = (b: WBatch) => ({ running: 0, paused: 1, draft: 2, done: 3, stopped: 3 })[b.state];
-  shownBatches.sort((a, b) => batchRank(a) - batchRank(b)
-    || (a.state === "draft" ? a.id - b.id
-      : batchRank(a) === 3 ? (a.finishedAt ?? 0) - (b.finishedAt ?? 0)
-        : (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id - b.id));
+  shownBatches.sort(compareBatches);
   const batches: Batch[] = shownBatches.map((b) => {
     const members = world.cards.filter((c) => c.batch?.id === b.id);
     const count = (state: Membership) => members.filter((c) => c.batch!.state === state).length;
@@ -429,7 +435,7 @@ export function assemble(world: World): NowSnapshot {
     };
     const commands: BatchCommandView[] = commandsFor[b.state].map((command) => {
       if (command === "start" && members.length === 0) {
-        return { command, enabled: false, disabledText: viewerMayAct ? "Add cards to the batch first." : deniedText };
+        return { command, enabled: false, disabledText: deniedText };
       }
       return { command, enabled: viewerMayAct, disabledText: deniedText };
     });
@@ -576,9 +582,71 @@ export function cloneWorld(world: World): World {
   return structuredClone(world);
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Per-viewer fields (section 3.2, rule 7). Stored objects are neutral; each stream and each snapshot
+// fills in `enabled` and `disabledText` for its own session's role when it sends them.
+
+type Role = NowSnapshot["viewer"]["role"];
+const DENIED = "Viewers can look but not act.";
+
+function personalizeCard(card: Card, role: Role): Card {
+  const may = role !== "viewer";
+  return { ...card, detail: { ...card.detail, actions: card.detail.actions.map((a) => ({ ...a, enabled: may, disabledText: may ? null : DENIED })) } };
+}
+
+function personalizeNeed(need: Need, role: Role): Need {
+  return { ...need, options: need.options.map((o) => ({ ...o, enabled: role !== "viewer" })) };
+}
+
+function personalizeBatch(batch: Batch, role: Role): Batch {
+  const may = role !== "viewer";
+  return {
+    ...batch,
+    commands: batch.commands.map((c) => c.command === "start" && batch.counts.cards === 0
+      ? { ...c, enabled: false, disabledText: may ? "Add cards to the batch first." : DENIED }
+      : { ...c, enabled: may, disabledText: may ? null : DENIED }),
+  };
+}
+
+export function personalizeOps(ops: readonly Op[], role: Role): Op[] {
+  return ops.map((op) => {
+    switch (op.op) {
+      case "card.put": return { ...op, card: personalizeCard(op.card, role) };
+      case "need.put": return { ...op, need: personalizeNeed(op.need, role) };
+      case "batch.put": return { ...op, batch: personalizeBatch(op.batch, role) };
+      default: return op;
+    }
+  });
+}
+
+export function personalizeSnapshot(s: NowSnapshot, role: Role): NowSnapshot {
+  return {
+    ...s,
+    cards: s.cards.map((c) => personalizeCard(c, role)),
+    needs: s.needs.map((n) => personalizeNeed(n, role)),
+    batches: s.batches.map((b) => personalizeBatch(b, role)),
+  };
+}
+
+type ChangeMessage = Extract<StreamMessage, { type: "change" }>;
+
+export function personalizeMessage(message: ChangeMessage, role: Role): ChangeMessage {
+  return { ...message, ops: personalizeOps(message.ops, role) };
+}
+
+/** Next free activity id: the one allocator every scripted write uses. */
+export function nextActivityId(world: World): Id {
+  return Math.max(0, ...world.activity.map((a) => a.id)) + 1;
+}
+
+export function addActivity(world: World, cardId: Id | null, text: string): void {
+  world.activity.push({ id: nextActivityId(world), at: world.now, cardId, text });
+}
+
 export class ScriptedServer {
   world: World;
-  readonly ring: Extract<StreamMessage, { type: "change" }>[] = [];
+  /** Neutral messages: no per-viewer fields (rule 7). */
+  readonly ring: ChangeMessage[] = [];
   static readonly RING_SIZE = 500;
 
   constructor(world: World) {
@@ -589,28 +657,34 @@ export class ScriptedServer {
     return assemble(this.world);
   }
 
-  /** Apply one write; returns the change message, or null when nothing shown changed (rule 1). */
-  change(write: (world: World) => void, advanceMs = 5_000): Extract<StreamMessage, { type: "change" }> | null {
-    const before = assemble(this.world);
+  /**
+   * Apply one write; returns the change message for the world's own role, or null when nothing shown
+   * changed (rule 1). The ring keeps the neutral message.
+   */
+  change(write: (world: World) => void, advanceMs = 5_000): ChangeMessage | null {
+    const before = assembleNeutral(this.world);
     const next = cloneWorld(this.world);
     next.now += advanceMs;
     write(next);
-    const ops = diffSnapshots(before, assemble({ ...next, seq: before.seq }));
+    const ops = diffSnapshots(before, assembleNeutral({ ...next, seq: before.seq }));
     this.world = next;
     if (ops.length === 0) return null;
     this.world.seq += 1;
     const message = { type: "change" as const, boot: this.world.boot, seq: this.world.seq, at: this.world.now, ops };
     this.ring.push(message);
     if (this.ring.length > ScriptedServer.RING_SIZE) this.ring.shift();
-    return message;
+    return personalizeMessage(message, this.world.role);
   }
 
-  /** Rule 6: the messages after `after`, or null when the request must get a reload. */
-  replay(boot: string, after: number): Extract<StreamMessage, { type: "change" }>[] | null {
+  /**
+   * Rule 6: the messages after `after`, filled in for `role` (rule 7), or null when the request must
+   * get a reload.
+   */
+  replay(boot: string, after: number, role: Role = this.world.role): ChangeMessage[] | null {
     if (boot !== this.world.boot || after > this.world.seq || after < 0) return null;
     if (after === this.world.seq) return [];
     const oldest = this.ring[0]?.seq ?? Infinity;
     if (after + 1 < oldest) return null;
-    return this.ring.filter((m) => m.seq > after);
+    return this.ring.filter((m) => m.seq > after).map((m) => personalizeMessage(m, role));
   }
 }
