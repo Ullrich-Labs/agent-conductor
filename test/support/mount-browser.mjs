@@ -39,10 +39,11 @@ class Form extends Element {
   querySelectorAll() { return [...this.inputs, ...this.selects]; }
 }
 
-export function mountBrowser(t, { fetch, search = "", hash = "", meta = {} }) {
+export function mountBrowser(t, { fetch, search = "", hash = "", meta = {}, elements = {} }) {
   const streams = [];
   const nextStream = new Map();
   const requests = [];
+  const navigations = [];
   const events = new Map();
   const root = {
     html: "", form: null, textarea: null,
@@ -90,9 +91,9 @@ export function mountBrowser(t, { fetch, search = "", hash = "", meta = {} }) {
         this.disconnect?.();
       }
     },
-    location: { origin: ["http:", "", "127.0.0.1"].join("/"), hash, search },
+    location: { origin: ["http:", "", "127.0.0.1"].join("/"), hash, search, replace: (path) => navigations.push(path) },
     document: {
-      getElementById: (id) => id === "app" ? root : null,
+      getElementById: (id) => id === "app" ? root : elements[id] ?? null,
       querySelector: (query) => query in meta ? { getAttribute: () => meta[query] } : null,
       activeElement: null,
       addEventListener() {},
@@ -110,7 +111,7 @@ export function mountBrowser(t, { fetch, search = "", hash = "", meta = {} }) {
   }
   const settled = () => new Promise((resolve) => setImmediate(resolve));
   return {
-    root, settled, requests, streams,
+    root, settled, requests, streams, navigations,
     stream(index) {
       return streams[index] ?? new Promise((resolve) => { nextStream.set(index, resolve); });
     },

@@ -14,7 +14,8 @@ node dist/auth/bootstrap.js "$DB_FILE" "$ADMIN_LOGIN" < "$PASSWORD_FILE"
 APP_DB_FILE="$DB_FILE" PORT=4317 npm run start
 ```
 
-Sign in with a same-origin JSON POST to `/api/auth/session` to get the cookie before loading `/`.
+Open `/` in a browser and sign in with the first administrator account. The sign-in form
+uses the same-origin JSON endpoint at `/api/auth/session`.
 The board and drawer share one SQLite snapshot at `/api/now` and reconnect to `/api/now/stream`
 from the last applied change. The drawer opens from the snapshot already on the page.
 
@@ -57,13 +58,14 @@ One line each, with the reason.
 15. The ring buffer stores neutral objects and fills `enabled`/`disabledText` per stream at send time (rule 7).
 16. Redraws preserve scroll positions, the open activity log, focus and unsent notes.
 17. Task 13 moves scenario types into tests because only fixtures use them. The snapshot, stream and command formats stay the same.
+18. A signed-out browser can return to its screen through `/sign-in`. Empty states tell non-admins who can finish setup.
 
 ## Server configuration
 
 The default database is `app.db` and the default listener is loopback. Set `APP_HOST` for the bind
 address and `APP_ORIGINS` to a comma-separated list of exact public origins when using a reverse proxy.
 Set `APP_TIMEZONE` to override `display_timezone`, which the server reads at startup and defaults to UTC.
-ADR 0002 keeps the HTML and assets behind authentication. Agent report intake uses the separate
+ADR 0002 keeps the screens behind authentication and allows the sign-in page and its assets to load before sign-in. Agent report intake uses the separate
 scoped bearer credentials in [ADR 0003](../adr/0003-agent-reports.md) when `APP_REPORT_SIGNING_KEY`
 is configured. Supply the dedicated signing key as 32 bytes encoded in base64. The browser sign-in
 API and offline bootstrap serve their existing roles.

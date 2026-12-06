@@ -62,7 +62,7 @@ export function renderSettingsPage(m: SettingsModel): string {
     return `<main class="signin panel" aria-labelledby="signin-title">
   <h1 id="signin-title">Signed out</h1>
   <p>Sign in to see Settings.</p>
-  <a class="btn pri" href="/sign-in">Sign in</a>
+  <a class="btn pri" href="/sign-in?next=/settings">Sign in</a>
 </main>`;
   }
   const top = renderTop(m);
@@ -289,10 +289,12 @@ function renderConnection(m: SettingsModel, s: SettingsSnapshot, c: ConnectionVi
 function renderProjects(m: SettingsModel, s: SettingsSnapshot): string {
   const add = button(m, s.create.project, "Add project", { act: "open", form: "project.add" }, null, null, true);
   const rows = s.projects.map((p) => renderProject(m, s, p)).join("");
+  const setup = s.create.project.enabled ? "Add a GitHub repository to track its issues."
+    : "An administrator can add a GitHub repository to track its issues.";
   return `<section class="panel" aria-labelledby="section-title">
   <div class="ph"><h2 id="section-title" tabindex="-1">Projects</h2><div class="acts">${add}</div></div>
   ${isOpen(m, { kind: "project.add" }) ? `<div class="pad">${projectForm(m, s, null)}</div>` : ""}
-  ${rows ? `<ul class="rows-list">${rows}</ul>` : `<p class="empty pad">No projects yet. Add a GitHub repository to track its issues.</p>`}
+  ${rows ? `<ul class="rows-list">${rows}</ul>` : `<p class="empty pad">No projects yet. ${setup}</p>`}
 </section>`;
 }
 
@@ -324,10 +326,12 @@ const ROLE_TITLE: Record<SlotRole, string> = { worker: "Worker", reviewer: "Revi
 function renderServers(m: SettingsModel, s: SettingsSnapshot): string {
   const add = button(m, s.create.server, "Add server", { act: "open", form: "server.add" }, null, null, true);
   const rows = s.servers.map((srv) => renderServer(m, s, srv)).join("");
+  const setup = s.create.server.enabled ? "Add a worker server and a separate reviewer server."
+    : "An administrator can add a worker server and a separate reviewer server.";
   return `<section class="panel" aria-labelledby="section-title">
   <div class="ph"><h2 id="section-title" tabindex="-1">Servers</h2><div class="acts">${add}</div></div>
   ${isOpen(m, { kind: "server.add" }) ? `<div class="pad">${serverForm(m, s, null)}</div>` : ""}
-  ${rows ? `<ul class="rows-list">${rows}</ul>` : `<p class="empty pad">No servers yet. Add a worker server and a separate reviewer server.</p>`}
+  ${rows ? `<ul class="rows-list">${rows}</ul>` : `<p class="empty pad">No servers yet. ${setup}</p>`}
 </section>`;
 }
 

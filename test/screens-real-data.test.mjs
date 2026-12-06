@@ -1,35 +1,81 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { SCENARIOS } from "./fixtures/now/scenarios.ts";
 import { mountBrowser } from "./support/mount-browser.mjs";
 import { dispatch, ORIGIN, session } from "./support/server-http.ts";
+import { databaseNowWorld, seedNow } from "./support/server-worlds.ts";
+
+const SCREENS = ["now", "settings"];
+
+function writeStaleSamples(out) {
+  for (const screen of SCREENS) {
+    const stale = join(out, screen, "sample");
+    mkdirSync(stale, { recursive: true });
+    writeFileSync(join(stale, "serve.js"), "export const fixture = 'stale sample asset';\n");
+  }
+}
 
 function build(t) {
   const repo = fileURLToPath(new URL("../", import.meta.url));
   const directory = mkdtempSync(join(tmpdir(), "app-screens-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const out = join(directory, "dist");
-  execFileSync(process.execPath, [join(repo, "node_modules/typescript/bin/tsc"), "--outDir", out], { cwd: repo });
-  writeFileSync(join(directory, "package.json"), '{"type":"module"}');
-  cpSync(join(repo, "src/web/static"), join(directory, "src/web/static"), { recursive: true });
-  cpSync(join(repo, "config"), join(directory, "config"), { recursive: true });
+  for (const path of ["src", "config", "package.json", "tsconfig.json"]) {
+    cpSync(join(repo, path), join(directory, path), { recursive: true });
+  }
+  symlinkSync(join(repo, "node_modules"), join(directory, "node_modules"), "junction");
+  writeStaleSamples(out);
+  execFileSync("npm", ["run", "build"], { cwd: directory });
   return {
     directory, out, root: pathToFileURL(directory + "/"),
-    load: (path) => import(pathToFileURL(join(out, path)).href),
+    load: (path, instance = "") => import(pathToFileURL(join(out, path)).href + instance),
   };
 }
 
-function browserOptions(request) {
+function signInBrowser(ctx, options) {
+  const login = { value: "" };
+  const password = { value: "", focus() {} };
+  const error = { textContent: "" };
+  const button = { disabled: true };
+  let submit;
+  const page = mountBrowser(ctx, {
+    ...options,
+    elements: {
+      "sign-in-form": { addEventListener: (_, handler) => { submit = handler; } },
+      "login-name": login, "login-password": password, "sign-in-submit": button, "sign-in-error": error,
+    },
+  });
+  return {
+    page,
+    async signIn(name, value) {
+      assert.equal(button.disabled, false);
+      login.value = name;
+      password.value = value;
+      await submit({ preventDefault() {} });
+      assert.equal(password.value, "");
+      return error.textContent;
+    },
+  };
+}
+
+function browserOptions(request, replies = []) {
   return {
     search: "?scenario=edges",
     meta: { 'meta[name="app-sample-scenarios"]': "edges,empty" },
-    fetch: async (path) => {
-      const response = await request(path);
-      return new Response(response.chunks.join(""), { status: response.statusCode });
+    fetch: async (path, options) => {
+      const response = await request(path, {
+        method: options?.method,
+        raw: options?.body,
+        headers: Object.fromEntries(new Headers(options?.headers)),
+      });
+      replies.push(response);
+      return new Response(response.chunks.join("") || null, { status: response.statusCode });
     },
   };
 }
@@ -60,18 +106,24 @@ test("production screens render SQLite snapshots and live changes from the compi
   const { createConfiguredApp } = await compiled.load("index.js");
   const { loadAssets } = await compiled.load("server/assets.js");
   const {
-    addSlot, insertCard, insertHost, insertProject, openDatabase, updateCardDetails,
+    addSlot, getHost, getNeedsOwner, insertCard, insertHost, insertProject, openDatabase, updateCardDetails,
   } = await compiled.load("db/index.js");
+  const { bootstrapAdmin } = await compiled.load("auth/index.js");
   const now = Date.UTC(2026, 1, 2, 12);
 
-  function application(ctx, screen) {
+  function openApp(ctx, screen, options = {}) {
     const db = openDatabase(join(compiled.directory, screen + ".db"));
-    const admin = session(db, "fixture-admin", "admin", now);
-    const app = createConfiguredApp(db, { origins: [ORIGIN], now: () => now, asset: loadAssets(compiled.root) }, {}, () => {
+    const app = createConfiguredApp(db, { origins: [ORIGIN], now: () => now, asset: loadAssets(compiled.root), ...options }, {}, () => {
       throw new Error("Outbound network is disabled for this test.");
     });
     ctx.after(() => { app.close(); db.close(); });
-    return { app, db, admin, request: (path) => dispatch(app.handler, path, admin) };
+    return { app, db };
+  }
+
+  function application(ctx, screen) {
+    const { app, db } = openApp(ctx, screen);
+    const admin = session(db, "fixture-admin", "admin", now);
+    return { app, db, admin, request: (path, request) => dispatch(app.handler, path, { ...admin, ...request }) };
   }
 
   await t.test("Now starts empty, renders seeded rows, and opens the updated drawer after replay", async (ctx) => {
@@ -115,9 +167,10 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.deepEqual(page.requests, ["/api/now"]);
   });
 
-  await t.test("Settings starts empty and renders live project and server rows", async (ctx) => {
+  await t.test("Settings starts empty, renders live rows and posts a server command", async (ctx) => {
     const { app, db, admin, request } = application(ctx, "settings");
-    const page = mountBrowser(ctx, { ...browserOptions(request), hash: "#projects" });
+    const replies = [];
+    const page = mountBrowser(ctx, { ...browserOptions(request, replies), hash: "#projects" });
     const document = await request("/settings?scenario=edges");
     assert.equal(document.statusCode, 200);
     assert.match(document.chunks.join(""), /<script type="module" src="\/app\/web\/settings-main.js"/);
@@ -128,26 +181,159 @@ test("production screens render SQLite snapshots and live changes from the compi
     page.section("servers");
     assert.match(page.root.html, /No servers yet\. Add a worker server and a separate reviewer server/);
     const stream = await subscribe(page, request, 0, 0);
-    app.write(() => {
+    const host = app.write(() => {
       insertProject(db, { name: "Screen project", repo: "example/screen-project" }, now, admin.id);
       const host = insertHost(db, { name: "screen-worker" }, now, admin.id);
       addSlot(db, host, "worker", now, admin.id);
+      return host;
     });
     stream.receive();
     assert.match(page.root.html, /screen-worker/);
     assert.match(page.root.html, /Worker slots: 0 busy of 1/);
+    assert.match(page.root.html, /data-act="enable" data-id="\d+" data-enabled="false"/);
+    page.click({ act: "enable", id: String(host), enabled: "false" });
+    await page.settled();
+    assert.equal(replies.at(-1).statusCode, 202, "the Settings browser command reached the server");
+    assert.equal(getHost(db, host).enabled, 0);
+    stream.receive();
+    assert.match(page.root.html, /data-act="enable" data-id="\d+" data-enabled="true"/);
     page.section("projects");
     assert.match(page.root.html, /example\/screen-project/);
   });
 
-  await t.test("production ignores legacy selectors and refuses sample routes even with stale build files", async (ctx) => {
-    const folders = ["now", "settings"];
-    for (const screen of folders) {
-      const stale = join(compiled.out, screen, "sample");
-      assert.equal(existsSync(stale), false, "the production build excludes sample modules");
-      mkdirSync(stale);
-      writeFileSync(join(stale, "serve.js"), "export const fixture = 'stale sample asset';\n");
+  await t.test("Now posts a decision from the board", async (ctx) => {
+    const { app, db, admin, request } = application(ctx, "decision");
+    app.write(() => seedNow(db, databaseNowWorld(SCENARIOS.edges(now))));
+    const replies = [];
+    const page = mountBrowser(ctx, browserOptions(request, replies));
+    await compiled.load("web/main.js", "?decision");
+    await page.settled();
+    const stream = await subscribe(page, request, 0, 1);
+    assert.match(page.root.html, /data-act="decide" data-need="404" data-option="cancel_retry"/);
+    page.click({ act: "decide", need: "404", option: "cancel_retry", place: "board" });
+    await page.settled();
+    assert.equal(replies.at(-1).statusCode, 202, "the Now browser decision reached the server");
+    assert.equal(getNeedsOwner(db, 404).resolved_by, admin.id);
+    stream.receive();
+    assert.doesNotMatch(page.root.html, /data-act="decide" data-need="404"/);
+  });
+
+  await t.test("the public sign-in page posts to the auth endpoint and returns to Settings", async (ctx) => {
+    const { renderPage } = await compiled.load("web/view.js");
+    const { renderSettingsPage } = await compiled.load("web/settings-view.js");
+    assert.match(renderPage({ view: "sign_in" }), /href="\/sign-in"/);
+    assert.match(renderSettingsPage({ view: "sign_in" }), /href="\/sign-in\?next=\/settings"/);
+    const delays = [];
+    const origin = ORIGIN.replace("http:", "https:");
+    const { app, db } = openApp(ctx, "login", {
+      origins: [origin], waitForSignInDelay: async (ms) => { delays.push(ms); },
+    });
+    const request = (path, options) => dispatch(app.handler, path, {
+      ...options, headers: { origin, ...options?.headers },
+    });
+    const passphrase = randomBytes(24).toString("base64url");
+    const login = "first-admin";
+    await bootstrapAdmin(db, login, passphrase, now);
+    const expired = session(db, "former-viewer", "viewer", now - 11 * 86_400_000);
+    const settingsEntry = await request("/settings", { headers: { accept: "text/html" } });
+    assert.equal(settingsEntry.statusCode, 302);
+    assert.equal(settingsEntry.headers.get("location"), "/sign-in?next=/settings");
+    const nowEntry = await request("/", { headers: { accept: "text/html" } });
+    assert.equal(nowEntry.statusCode, 302);
+    assert.equal(nowEntry.headers.get("location"), "/sign-in");
+
+    const path = String(settingsEntry.headers.get("location"));
+    const html = await request(path);
+    assert.equal(html.statusCode, 200);
+    assert.match(html.chunks.join(""), /<form id="sign-in-form" method="post" action="\/api\/auth\/session"/);
+    assert.match(html.chunks.join(""), /<script type="module" src="\/app\/web\/sign-in.js"/);
+    assert.match(html.chunks.join(""), /type="password"[^>]+autocomplete="current-password"/);
+    assert.equal(html.chunks.join("").includes(passphrase), false);
+    assert.equal(html.chunks.join("").includes(login), false);
+    assert.equal(html.headers.get("set-cookie"), undefined);
+    assert.equal(html.headers.get("cache-control"), "no-store");
+    assert.equal(html.headers.get("x-frame-options"), "DENY");
+    assert.equal(html.headers.get("x-content-type-options"), "nosniff");
+    assert.match(String(html.headers.get("content-security-policy")), /default-src 'self'.*form-action 'self'/);
+    assert.equal(html.headers.get("strict-transport-security"), "max-age=31536000");
+    assert.deepEqual((await request(path, { cookie: expired.cookie.replace("app-session", "__Host-app-session") })).chunks, html.chunks);
+    assert.deepEqual((await request(path, { method: "HEAD" })).chunks, []);
+    assert.equal((await request(path, { headers: { host: "unconfigured.invalid" } })).statusCode, 421);
+    assert.equal((await request(path, { method: "POST" })).statusCode, 401);
+    for (const asset of ["/app/web/sign-in.js", "/static/styles.css"]) {
+      assert.equal((await request(asset)).statusCode, 200, asset);
     }
+    for (const protectedPath of ["/app/web/main.js", "/app/web/settings-main.js", "/api/now", "/api/settings"]) {
+      assert.equal((await request(protectedPath)).statusCode, 401, protectedPath);
+    }
+    const credentials = { name: login, password: passphrase };
+    assert.equal((await request("/api/auth/session", { method: "POST", body: credentials, headers: { origin: "null" } })).statusCode, 403);
+    assert.equal((await request("/api/auth/session", {
+      method: "POST", body: credentials, headers: { "content-type": "application/x-www-form-urlencoded" },
+    })).statusCode, 415);
+
+    const replies = [];
+    const browser = signInBrowser(ctx, { ...browserOptions(request, replies), search: "?next=/settings" });
+    await compiled.load("web/sign-in.js");
+    const wrongPassword = randomBytes(24).toString("base64url");
+    const incorrect = await browser.signIn(login, wrongPassword);
+    assert.equal(incorrect, "The login name or password is incorrect.");
+    assert.equal(await browser.signIn("nonexistent-viewer", wrongPassword), incorrect);
+    assert.deepEqual(replies.map((response) => response.statusCode), [401, 401]);
+    assert.deepEqual(replies.map((response) => response.chunks), [[], []]);
+    assert.deepEqual(delays, [125, 250]);
+    assert.deepEqual(browser.page.navigations, []);
+
+    assert.equal(await browser.signIn(login, passphrase), "");
+    assert.deepEqual(browser.page.requests, Array(3).fill("/api/auth/session"));
+    assert.deepEqual(browser.page.navigations, ["/settings"]);
+    const success = replies.at(-1);
+    assert.equal(success.statusCode, 204);
+    const header = String(success.headers.get("set-cookie"));
+    assert.match(header, /^__Host-app-session=.*; HttpOnly; SameSite=Strict; Secure$/);
+    const cookie = header.split(";")[0];
+    assert.equal((await request("/settings", { cookie })).statusCode, 200);
+    const alreadySignedIn = await request(path, { cookie });
+    assert.equal(alreadySignedIn.statusCode, 302);
+    assert.equal(alreadySignedIn.headers.get("location"), "/");
+  });
+
+  await t.test("sign-in uses Now for unrecognized return paths", async (ctx) => {
+    const browser = signInBrowser(ctx, {
+      search: "?next=//other.invalid/settings",
+      fetch: async () => new Response(null, { status: 204 }),
+    });
+    await compiled.load("web/sign-in.js", "?unrecognized");
+    await browser.signIn("first-admin", "placeholder");
+    assert.deepEqual(browser.page.navigations, ["/"]);
+  });
+
+  await t.test("viewers on a fresh database are directed to an administrator for setup", async (ctx) => {
+    const { db, request } = application(ctx, "viewer");
+    const viewer = session(db, "fixture-viewer", "viewer", now);
+    const { renderPage } = await compiled.load("web/view.js");
+    const { renderSettingsPage } = await compiled.load("web/settings-view.js");
+    const model = { view: "board", connection: { kind: "live" }, now, clockOffset: 0, pending: new Map(), brand: "" };
+    const nowState = (await request("/api/now", viewer)).json();
+    const board = renderPage({
+      ...model, state: nowState, openCardId: null, noteFor: null, drafts: new Map(), activityOpen: false,
+    });
+    assert.match(board, /No cards yet\. An administrator can add a project in Settings/);
+    assert.match(board, /No servers yet\. An administrator can add servers in Settings/);
+    assert.doesNotMatch(board, /href="\/settings#(?:projects|servers)"/);
+    const settings = { ...model, state: (await request("/api/settings", viewer)).json(), form: null };
+    assert.match(renderSettingsPage({ ...settings, section: "projects" }), /No projects yet\. An administrator can add a GitHub repository/);
+    assert.match(renderSettingsPage({ ...settings, section: "servers" }), /No servers yet\. An administrator can add a worker server/);
+  });
+
+  await t.test("the build cleans stale sample entry points", () => {
+    for (const screen of SCREENS) {
+      assert.equal(existsSync(join(compiled.out, screen, "sample")), false, "the production build excludes sample modules");
+    }
+  });
+
+  await t.test("production ignores legacy selectors and refuses sample routes even with stale build files", async (ctx) => {
+    writeStaleSamples(compiled.out);
     const { request } = application(ctx, "boundary");
     for (const path of ["/", "/settings"]) {
       const page = await request(path);

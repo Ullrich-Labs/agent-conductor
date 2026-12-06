@@ -204,7 +204,9 @@ function renderNoteForm(m: ViewModel, n: Need, place: Place): string {
 function renderLane(m: ViewModel, s: NowSnapshot, lane: LaneMeta): string {
   const cards = s.cards.filter((c) => c.lane === lane.lane);
   const needsSetup = lane.lane === "up_next" && s.cards.length === 0 && s.projects.length === 0;
-  const empty = needsSetup ? 'No cards yet. <a href="/settings#projects">Add a project in Settings</a> to get started.' : "No cards";
+  const setup = s.viewer.role === "admin" ? '<a href="/settings#projects">Add a project in Settings</a> to get started.'
+    : "An administrator can add a project in Settings.";
+  const empty = needsSetup ? `No cards yet. ${setup}` : "No cards";
   const body = cards.length === 0 ? `<p class="empty">${empty}</p>`
     : `<ul class="lane-body">${cards.map((c) => `<li>${renderCard(m, s, c)}</li>`).join("")}</ul>`;
   const foot: string[] = [];
@@ -280,6 +282,8 @@ const ROLE_LETTER: Record<SlotRole, string> = { worker: "W", reviewer: "R", gate
 const SERVER_DOT: Record<Server["state"], string> = { ok: "ok", unreachable: "bad", disabled: "" };
 
 function renderServers(s: NowSnapshot): string {
+  const setup = s.viewer.role === "admin" ? '<a href="/settings#servers">Add servers in Settings</a>.'
+    : "An administrator can add servers in Settings.";
   const w = s.status.slots.worker;
   const items = s.servers.map((srv) => {
     const pips = srv.roles.map((role) => {
@@ -293,7 +297,7 @@ function renderServers(s: NowSnapshot): string {
   });
   return `<section class="panel" aria-labelledby="servers-title">
   <div class="ph"><h2 id="servers-title">Servers</h2><span>${w.total > 0 ? `${w.busy} of ${plural(w.total, "worker slot")} busy` : ""}</span></div>
-  ${items.length ? `<ul class="list">${items.join("")}</ul>` : `<p class="empty pad">No servers yet. <a href="/settings#servers">Add servers in Settings</a>.</p>`}
+  ${items.length ? `<ul class="list">${items.join("")}</ul>` : `<p class="empty pad">No servers yet. ${setup}</p>`}
 </section>`;
 }
 

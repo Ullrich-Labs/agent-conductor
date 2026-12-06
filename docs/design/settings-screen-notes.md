@@ -5,7 +5,8 @@ Tasks 9, 11 and 13 (slice 1). Built to [settings-screen-data.md](settings-screen
 ## Run it
 
 Start the app and sign in using the [startup steps](now-screen-notes.md#run-it). Open `/settings` or
-click **Settings** on Now. Sections use `#connections`, `#projects`, `#servers` and `#audit`.
+click **Settings** on Now. Signing in from Settings returns to Settings. Sections use
+`#connections`, `#projects`, `#servers` and `#audit`.
 
 The screen loads the SQLite snapshot from `/api/settings` and follows `/api/settings/stream`. Forms
 post to `/api/settings/command` and settle when the matching change arrives. Start a fresh setup
@@ -35,6 +36,7 @@ under Servers.
 5. Not-allowed buttons use `aria-disabled` instead of `disabled`, so they stay focusable and their reason is read.
 6. On phones, test sentences and audit details wrap instead of clipping, since tooltips do not exist there.
 7. Task 13 keeps scripted scenarios in tests and leaves the snapshot, stream and command formats intact.
+8. Empty Projects and Servers sections tell readers without setup access that an administrator can finish setup.
 
 ## Real database server (task 9)
 
