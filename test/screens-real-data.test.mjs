@@ -293,9 +293,18 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.match(header, /^__Host-app-session=.*; HttpOnly; SameSite=Strict; Secure$/);
     const cookie = header.split(";")[0];
     assert.equal((await request("/settings", { cookie })).statusCode, 200);
-    const alreadySignedIn = await request(path, { cookie });
-    assert.equal(alreadySignedIn.statusCode, 302);
-    assert.equal(alreadySignedIn.headers.get("location"), "/");
+    for (const [target, destination] of [
+      [path, "/settings"],
+      ["/sign-in?next=/", "/"],
+      ["/sign-in", "/"],
+      ["/sign-in?next=/unknown", "/"],
+      ["/sign-in?next=https://github.com/example/settings", "/"],
+      ["/sign-in?next=//other.invalid/settings", "/"],
+    ]) {
+      const alreadySignedIn = await request(target, { cookie });
+      assert.equal(alreadySignedIn.statusCode, 302, target);
+      assert.equal(alreadySignedIn.headers.get("location"), destination, target);
+    }
   });
 
   await t.test("sign-in uses Now for unrecognized return paths", async (ctx) => {

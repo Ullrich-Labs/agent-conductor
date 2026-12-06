@@ -187,7 +187,9 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
     if (safe && (path === "/sign-in" || SIGN_IN_ASSETS.has(path))) {
       const asset = options.asset?.(path);
       if (asset) {
-        if (path === "/sign-in" && session) return redirect(res, "/");
+        if (path === "/sign-in" && session) {
+          return redirect(res, url.searchParams.get("next") === "/settings" ? "/settings" : "/");
+        }
         return sendAsset(res, method, asset);
       }
     }
