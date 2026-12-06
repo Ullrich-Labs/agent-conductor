@@ -1,4 +1,4 @@
-// Settings, secrets, the audit log and the minimal user table (task 7 completes users and sessions).
+// Settings, write-only secret storage, audit and user display names.
 // Secrets are write-only from the UI: listSecrets never returns ciphertext or nonce.
 
 import { all, insert, json, one, transaction, type Db } from "./connection.ts";
@@ -51,7 +51,7 @@ export function insertUser(db: Db, name: string, at: number): number {
 }
 
 export function getUser(db: Db, id: number): UserRow | undefined {
-  return one<UserRow>(db, "SELECT * FROM user WHERE id = :id", { id });
+  return one<UserRow>(db, "SELECT id, name, created_at FROM user WHERE id = :id", { id });
 }
 
 // Settings --------------------------------------------------------------------------------------------------

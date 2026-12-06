@@ -1,0 +1,52 @@
+# ADR 0002 · Local sign-in and write-only keys
+
+2026-12-06. See [D-010](../decisions.md).
+
+- **Accounts.** Use a lowercase login name as the display name. Derive password verifiers with
+  asynchronous `node:crypto` scrypt (N=131072, r=8, p=1), a random 16-byte salt and a 32-byte hash.
+  Compare in constant time and do the same work for an unknown login. Require at least 12 characters
+  and at most 1024 UTF-8 bytes for passwords. Legacy user rows remain historical actors.
+- **Bootstrap.** With the HTTP process stopped, build and run
+  `node dist/auth/bootstrap.js "$DB_FILE" "$ADMIN_LOGIN" < "$PASSWORD_FILE"`. Supply the password
+  through standard input from a private file outside the checkout. There is no default password.
+  Bootstrap creates only the first account, in a database transaction. An admin creates further
+  accounts and changes roles through authenticated requests. At least one sign-in-capable admin remains.
+- **HTTP boundary.** Install `createAuthenticatedHandler` as the request listener for the production
+  Node server, including static files, reads and both streams. The only public route is
+  `POST /api/auth/session`. The same path supports authenticated GET and DELETE for looking up
+  the current viewer and signing out. Admin writes use `POST /api/auth/users` with name, password
+  and role, and `PUT /api/auth/users/{id}/role` with role. Credentials are sent in bounded JSON.
+  Viewers read, operators act, and admins manage accounts and replace keys. Route-specific permissions
+  use `context.require` immediately before a protected operation, including after an asynchronous wait.
+- **Host and CSRF.** Configure exact public HTTPS origins, one per host and port. The TLS proxy
+  must preserve Host and keep the plain HTTP listener private. Forwarded request headers have no
+  influence on security decisions. Every write, including sign-in and sign-out, requires an exact
+  matching Origin. GET and HEAD handlers have no side effects. Loopback HTTP is supported for
+  local development. The response policy denies framing and cross-origin resource loads, sets HSTS
+  for HTTPS, and confines scripts and connections to the app origin. Inline styles support the
+  existing meter widths.
+- **Session lifecycle.** Use 256 bits of randomness and store only the SHA-256 digest in SQLite.
+  Cookies are host-only, HttpOnly and SameSite=Strict. HTTPS uses a Secure `__Host-` cookie.
+  Sessions expire after 12 hours. Sign-out deletes the token immediately and sign-in replaces any
+  session presented by that browser. Each role change increments a revision. The signed-in browser
+  keeps its cookie and takes the new role on the next request. The opaque `viewer.access` changes
+  with the revision, so a stale stream request gets one reload. Use `context.openStream` and its
+  writer for every replay, update and heartbeat. The writer rechecks access, and open streams close
+  on a role change, sign-out or expiry.
+- **Sign-in limits.** Each five-minute window permits five attempts per login and 30 across the
+  process, with at most two scrypt jobs at a time. Attempts reserve a slot before hashing. This also
+  limits guesses across different names and bounds scrypt memory behind a shared proxy. The counters
+  reset on a process restart.
+- **Keys.** Inject a versioned ring through `APP_SECRET_KEYS` (JSON from integer version to
+  base64-encoded 32-byte key) and `APP_SECRET_KEY_VERSION` (current version). Keep it outside
+  the repository and separate from database backups. AES-256-GCM uses a new 96-bit nonce per write
+  and authenticates the name and version with the ciphertext. The production Settings adapter
+  supplies registered key names and trusted provider tests. Those tests receive the key only for
+  the duration of their call and must keep diagnostics free of credentials. The key store returns
+  only metadata for reads and a fixed status for tests. Provider errors are discarded.
+- **Rotation and audit.** With the HTTP process stopped, add a fresh version, switch the current
+  version, then run `createKeyStore(...).rotate()` against the database with both versions loaded.
+  Re-encryption and its audit rows commit together and preserve replacement metadata. Keep old
+  master keys separately for backups that still require them. Account, role, settings, project,
+  server and key mutations write audit rows in the same transaction. Session creation and explicit
+  revocation are also audited. Expiry cleanup and key tests are transient operations.

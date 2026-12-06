@@ -138,7 +138,7 @@ test("slots: retire, capacity and leases", () => {
   assert.equal(db.getHost(conn, host)!.state, "online");
   assert.deepEqual(
     db.listAudit(conn).map((a) => a.action).reverse(),
-    ["host.create", "slot.add", "slot.add", "slot.add", "slot.retire", "host.enabled"],
+    ["project.create", "host.create", "slot.add", "slot.add", "slot.add", "slot.retire", "host.enabled"],
   );
 });
 

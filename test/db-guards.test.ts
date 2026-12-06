@@ -42,9 +42,10 @@ function twoRowsEach(db: Db = rawFixture()): Db {
   return db;
 }
 
+// Sessions are ephemeral credentials and are removed on sign-out or expiry.
 function tables(db: Db): string[] {
   return (
-    db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migration' ORDER BY name").all() as {
+    db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('schema_migration', 'session') ORDER BY name").all() as {
       name: string;
     }[]
   ).map((row) => row.name);

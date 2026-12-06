@@ -17,6 +17,7 @@ import {
   type WaitingOn,
 } from "./enums.ts";
 import { recordEvent } from "./log.ts";
+import { recordAudit } from "./settings.ts";
 
 export interface ProjectRow {
   id: number;
@@ -94,19 +95,24 @@ export function insertProject(
   db: Db,
   project: { name: string; repo: string; default_branch?: string; enabled?: boolean },
   at: number,
+  by: number | null = null,
 ): number {
-  return insert(
-    db,
-    `INSERT INTO project (name, repo, default_branch, enabled, created_at)
-     VALUES (:name, :repo, :branch, :enabled, :at)`,
-    {
-      name: project.name,
-      repo: project.repo,
-      branch: project.default_branch ?? "main",
-      enabled: project.enabled === false ? 0 : 1,
-      at,
-    },
-  );
+  return transaction(db, () => {
+    const id = insert(
+      db,
+      `INSERT INTO project (name, repo, default_branch, enabled, created_at)
+       VALUES (:name, :repo, :branch, :enabled, :at)`,
+      {
+        name: project.name,
+        repo: project.repo,
+        branch: project.default_branch ?? "main",
+        enabled: project.enabled === false ? 0 : 1,
+        at,
+      },
+    );
+    recordAudit(db, { at, user_id: by, action: "project.create", target: `project:${id}` });
+    return id;
+  });
 }
 
 export function getProject(db: Db, id: number): ProjectRow | undefined {
@@ -117,8 +123,12 @@ export function listProjects(db: Db): ProjectRow[] {
   return all<ProjectRow>(db, "SELECT * FROM project ORDER BY name");
 }
 
-export function setProjectEnabled(db: Db, id: number, enabled: boolean): void {
-  run(db, "UPDATE project SET enabled = :enabled WHERE id = :id", { id, enabled: enabled ? 1 : 0 });
+export function setProjectEnabled(db: Db, id: number, enabled: boolean, at = Date.now(), by: number | null = null): void {
+  transaction(db, () => {
+    const changed = run(db, "UPDATE project SET enabled = :enabled WHERE id = :id AND enabled <> :enabled",
+      { id, enabled: enabled ? 1 : 0 });
+    if (changed) recordAudit(db, { at, user_id: by, action: "project.enabled", target: `project:${id}`, detail: { enabled } });
+  });
 }
 
 // Cards ---------------------------------------------------------------------------------------------------
