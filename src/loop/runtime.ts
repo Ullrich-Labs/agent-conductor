@@ -15,6 +15,11 @@ export function observedStatus(observation: RuntimeObservation): ObservedStatus 
   return observation.status === "running" || observation.status === "queued" ? "active" : observation.status;
 }
 
+function requireConfirmedObservation(observation: RuntimeObservation): RuntimeObservation {
+  if (observation.status === "gone" && observation.goneConfirmed !== true) throw new RuntimeError("unclear");
+  return observation;
+}
+
 /** Resolve the host and bound every invocation through the loop's port call. */
 export class RunRuntime {
   readonly #provider: RuntimeProvider;
@@ -43,6 +48,7 @@ export class RunRuntime {
     if (matches.length !== 1 || match?.handle.launchKey !== run.launch_key || !match.handle.reference?.trim()) {
       throw new RuntimeError("unclear");
     }
+    requireConfirmedObservation(match.observation);
     return match;
   }
 
@@ -52,8 +58,8 @@ export class RunRuntime {
     if (handle === undefined) return;
     if (handle.launchKey !== run.launch_key || !handle.reference?.trim()) throw new RuntimeError("unclear");
     // Recovery already observed the turn. Read its actual phase before the outbox confirms it.
-    const observation = await this.#invoke(run.host_id, (runtime, signal) => runtime.status(handle, signal));
-    return { handle, observation };
+    const observation = await this.#invoke(run.host_id, (runtime, signal) => runtime.status(handle, signal, "recovery"));
+    return { handle, observation: requireConfirmedObservation(observation) };
   }
 
   async #target(run: RunRow): Promise<RuntimeHandle> {
@@ -62,9 +68,9 @@ export class RunRuntime {
     return handle;
   }
 
-  async send(run: RunRow, message: string, marker: string): Promise<void> {
+  async send(run: RunRow, message: string, marker: string, reporting?: RuntimeStart["reporting"]): Promise<void> {
     const handle = await this.#target(run);
-    await this.#invoke(run.host_id, (runtime, signal) => runtime.send(handle, message, marker, signal));
+    await this.#invoke(run.host_id, (runtime, signal) => runtime.send(handle, message, marker, signal, reporting));
   }
 
   async wasSent(run: RunRow, marker: string): Promise<boolean> {
@@ -83,11 +89,11 @@ export class RunRuntime {
     }
   }
 
-  async status(run: RunRow): Promise<RuntimeRun | undefined> {
+  async status(run: RunRow, safetyIntervalMs: number): Promise<RuntimeRun | undefined> {
     const handle = runtimeHandle(run);
     if (handle === undefined) return this.lookup(run);
-    const observation = await this.#invoke(run.host_id, (runtime, signal) => runtime.status(handle, signal));
-    return { handle, observation };
+    const observation = await this.#invoke(run.host_id, (runtime, signal) => runtime.status(handle, signal, { safetyIntervalMs }));
+    return { handle, observation: requireConfirmedObservation(observation) };
   }
 
   health(hostId: number) {

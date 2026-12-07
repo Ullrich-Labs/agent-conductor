@@ -16,6 +16,7 @@ export function createLiveData(db: Db, options: {
   timezone: string;
   choices: Choices;
   agentLink?: AgentLink;
+  githubReviewPublication?: boolean;
 }) {
   type Publication = PublishedState & { blockedReportRelays: ReadonlySet<number> };
   const { now, timezone } = options;
@@ -28,7 +29,7 @@ export function createLiveData(db: Db, options: {
     const rows = readBoardRows(db);
     return {
       board: readNow(db, rows, state, options.agentLink),
-      settings: readSettings(db, rows, state.timezone, options.choices, state.blockedReportRelays),
+      settings: readSettings(db, rows, state.timezone, options.choices, state.blockedReportRelays, options.githubReviewPublication),
     };
   }
 
@@ -83,7 +84,7 @@ export function createLiveData(db: Db, options: {
     settingsSnapshot(viewer: Identity) {
       return snapshot(settings, viewer, () =>
         personalizeSettingsSnapshot(
-          readSettings(db, readBoardRows(db), timezone, options.choices, published.blockedReportRelays), viewer.role));
+          readSettings(db, readBoardRows(db), timezone, options.choices, published.blockedReportRelays, options.githubReviewPublication), viewer.role));
     },
     write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
       if (db.isTransaction) throw new Error("The publication must own the outer transaction.");

@@ -58,7 +58,7 @@ interface CommandView {
 }
 
 type CommandName =
-  | "test" | "key.replace" | "project.add" | "project.edit" | "server.add" | "server.edit" | "server.set_enabled";
+  | "test" | "key.replace" | "project.add" | "project.edit" | "server.add" | "server.edit" | "server.set_enabled" | "server.pair";
 
 interface TestView {
   state: "running" | "passed" | "failed";
@@ -137,17 +137,24 @@ interface SettingsServer {
   name: string;
   enabled: boolean;
   state: "ok" | "unreachable" | "disabled";    // as on the Now screen
-  checkedAt: Ms | null;          // the latest reachability observation
+  checkedAt: Ms | null;          // timestamp of the displayed reachability observation
+  identityState?: "unpaired" | "paired" | "mismatch"; // configured runtimes with pairing support
   slots: Record<SlotRole, { total: number; busy: number }>;   // total: not retired; busy: open leases
   line: string;                  // "2 runs open · reachable over SSH", written by the server
   test: TestView | null;         // the latest reachability test started from this screen
-  commands: CommandView[];       // "test", "server.edit", "server.set_enabled"
+  commands: CommandView[];       // "test", "server.edit", "server.set_enabled", and pairing when needed
 }
 ```
 
 #A successful reachability test marks the server reachable. A connection refusal, network timeout,
 or service-unavailable response marks it unreachable. Credential and configuration errors leave
 the last reachability state and timestamp in place. The test text explains the outcome.
+
+Operators pair an unpaired runtime or choose **Pair again** when its identity changes. The app
+binds the request to the first probed identity, then verifies it again during the authenticated test.
+An interrupted request whose identity was never bound requires a fresh operator action.
+Test success, the trusted pin, and the audit entry commit together. Each configured environment
+allows one attempt per 30 seconds and five per UTC day. Rate-limited requests increment a counter.
 
 ## 2.4 Audit log
 
@@ -199,7 +206,8 @@ type SettingsCommand =
   | { command: "project.edit"; id: Id; defaultBranch: string; enabled: boolean; rules: RulesDefaults }
   | { command: "server.add"; name: string; slots: Record<SlotRole, number> }
   | { command: "server.edit"; id: Id; slots: Record<SlotRole, number> }
-  | { command: "server.set_enabled"; id: Id; enabled: boolean };
+  | { command: "server.set_enabled"; id: Id; enabled: boolean }
+  | { command: "server.pair"; id: Id };
 ```
 
 Every command may carry `commandId`: 1 to 64 of `A-Z a-z 0-9 _ -`, chosen by the screen, unique per page load. The
@@ -217,6 +225,7 @@ changes the command causes carry it back (section 3), so the screen knows which 
 | `server.add` | `name` is 1 to 40 of `a-z`, `0-9`, `-`, starts with a letter or digit, and is not taken; slots in range |
 | `server.edit` | Each role's slots are at least its `busy` count (data model rule 6) and at most `maxSlotsPerRole`. Lowering retires the highest free slots; raising adds slots |
 | `server.set_enabled` | None. Disabling stops new runs; open runs finish |
+| `server.pair` | An authenticated pairing test must pass before the trusted identity changes |
 
 The checks and the write are one atomic step: the server checks the state again when it writes, so of two commands
 that only one may pass (the same name twice, two test starts), the second gets `409` with its sentence.
@@ -231,6 +240,7 @@ that only one may pass (the same name twice, two test starts), the second gets `
 | `403` | The role does not allow the command | `{ error: string, field: null }` |
 | `409` | The state does not allow it now (a test running, slots below busy, name taken) | `{ error, field }` |
 | `422` | A value is out of range or malformed | `{ error, field }` |
+| `429` | The configured environment has reached a pairing limit | `{ error, field }` |
 
 An edit that changes nothing gets `409` "Nothing changed."; the screen closes a form without posting when its values
 equal the current ones. `error` is one sentence for the screen. `field` names the form field it belongs to, if any.
@@ -241,6 +251,7 @@ equal the current ones. `error` is one sentence for the screen. `field` names th
 |---|---|---|---|---|
 | `test` | no | yes | yes | Disabled while a test of the target runs ("A test is running."), and on a connection with a key not set ("Add the key first.") |
 | `server.set_enabled` | no | yes | yes | Never |
+| `server.pair` | no | yes | yes | Disabled while a test is running |
 | `key.replace`, `project.add`, `project.edit`, `server.add`, `server.edit` | no | no | yes | Never |
 
 Disabled texts for roles: viewer "Viewers can look but not change settings."; operator "Only an admin can change
@@ -287,7 +298,7 @@ The running app serves SQLite snapshots. The scenarios under `test/fixtures/sett
 | Servers | Busy slots; a disabled server; an unreachable server with a failed test; a server with a gate slot; a test running |
 | Checklist | All done (`normal`); some open (`edges`, `empty`) |
 | Audit | Entries of every action; none (`empty`) |
-| Roles | `viewer`: every command disabled with the viewer text; `operator`: tests and enable/disable allowed, the rest disabled with the operator text; `admin` in `normal` and `edges` |
+| Roles | `viewer`: every command disabled with the viewer text; `operator`: tests, pairing and enable/disable allowed, the rest disabled with the operator text; `admin` in `normal` and `edges` |
 | Empty | No projects, no servers, no audit, connections not set up |
 | Live | In `normal`, a short loop: a lease starts and ends, a reachability check, an audit entry by another admin |
 

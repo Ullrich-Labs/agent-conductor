@@ -142,6 +142,7 @@ export function runCommand(w: SettingsWorld, body: unknown): CommandReply {
   const user = w.user;
 
   switch (cmd.command) {
+    case "server.pair": return refuse(409, "Configure a runtime before pairing this server.");
     case "test": {
       const target = cmd.target;
       const fact = target === "connection" ? w.connections.find((c) => c.id === cmd.id)

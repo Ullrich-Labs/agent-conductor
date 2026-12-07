@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import {
   RuntimeError, type AgentRuntime, type ReportReader, type RuntimeCancellation, type RuntimeHandle, type RuntimeObservation,
-  type RuntimeRun, type RuntimeStart, type RuntimeStatus,
+  type RuntimeHealth, type RuntimeIdentityState, type RuntimeRun, type RuntimeStart, type RuntimeStatus, type RuntimeStatusCheck,
 } from "./runtime.ts";
 
 const STATUSES = {
@@ -18,6 +18,7 @@ export interface T3CodeRun {
   readonly phase: keyof typeof STATUSES;
   /** Durable identity of the current run occurrence, including a tombstone for an ended run. */
   readonly revision: string;
+  readonly goneConfirmed?: boolean;
 }
 
 export interface T3CodeStop {
@@ -57,14 +58,20 @@ export abstract class T3CodeTransport {
   abstract recoverPendingStart(request: RuntimeStart, signal?: AbortSignal): Promise<string | undefined>;
   /** Return the launch keys whose report relays remain blocked after verification. */
   abstract restoreReportRelays(recover: ReportRelayRecovery, signal?: AbortSignal): Promise<readonly string[]>;
-  abstract sendToRun(reference: string, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void>;
+  abstract sendToRun(reference: string, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]): Promise<void>;
   abstract wasSentToRun(reference: string, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
-  abstract readRun(reference: string, signal?: AbortSignal): Promise<T3CodeRun>;
+  abstract readRun(reference: string, signal?: AbortSignal, safetyIntervalMs?: number): Promise<T3CodeRun>;
   abstract findRun(launchKey: string, signal?: AbortSignal): Promise<T3CodeRun | undefined>;
   abstract stopRun(reference: string, signal?: AbortSignal): Promise<T3CodeStop>;
   abstract checkHealth(signal?: AbortSignal): Promise<boolean>;
+  readPairingIdentity?(signal?: AbortSignal): Promise<string | undefined>;
+  verifyPairingIdentity?(expected: string, signal?: AbortSignal): Promise<boolean>;
+  setPairingIdentitySource?(read: () => string | null): void;
+  get pairingScope(): string | undefined { return undefined; }
 
   get cancelConfirmation(): "configured" | "unchecked" { return "unchecked"; }
+  get healthWarning(): RuntimeHealth["warning"] { return undefined; }
+  get identityState(): RuntimeIdentityState | undefined { return undefined; }
 
   /** Release or unreference sockets, timers, and other resources owned by this transport. */
   close(): void | Promise<void> {}
@@ -77,7 +84,7 @@ function observation(run: T3CodeRun): RuntimeObservation {
   }
   const status = STATUSES[run.phase];
   const id = createHash("sha256").update(JSON.stringify([run.reference, run.revision, status])).digest("hex");
-  return { id, status };
+  return { id, status, ...(status === "gone" && { goneConfirmed: run.goneConfirmed === true }) };
 }
 
 async function call<T>(operation: () => T | Promise<T>): Promise<T> {
@@ -146,8 +153,8 @@ export class T3CodeRuntime implements AgentRuntime {
     });
   }
 
-  send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void> {
-    return call(() => this.#transport.sendToRun(handle.reference, message, dedupeKey, signal));
+  send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]): Promise<void> {
+    return call(() => this.#transport.sendToRun(handle.reference, message, dedupeKey, signal, reporting));
   }
 
   wasSent(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal): Promise<boolean> {
@@ -158,9 +165,10 @@ export class T3CodeRuntime implements AgentRuntime {
     });
   }
 
-  status(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeObservation> {
+  status(handle: RuntimeHandle, signal?: AbortSignal, check?: RuntimeStatusCheck): Promise<RuntimeObservation> {
     return call(async () => {
-      const run = await this.#transport.readRun(handle.reference, signal);
+      const run = check === "recovery" ? await this.#transport.findRun(handle.launchKey, signal)
+        : await this.#transport.readRun(handle.reference, signal, check?.safetyIntervalMs);
       if (run?.reference !== handle.reference) throw new RuntimeError("unclear");
       return observation(run);
     });
@@ -191,6 +199,9 @@ export class T3CodeRuntime implements AgentRuntime {
 
   async health(signal?: AbortSignal) {
     const { available } = await checkT3CodeHealth(this.#transport, signal);
-    return { available, cancelConfirmation: this.#transport.cancelConfirmation };
+    const warning = this.#transport.healthWarning;
+    const identityState = this.#transport.identityState;
+    return { available, cancelConfirmation: this.#transport.cancelConfirmation, ...(warning && { warning }),
+      ...(identityState && { identityState }) };
   }
 }

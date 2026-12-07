@@ -255,6 +255,11 @@ root.addEventListener("click", (event) => {
       void post(pendingKey.enable(id), { command: "server.set_enabled", id, enabled: d.enabled === "true" });
       return;
     }
+    case "pair": {
+      const id = Number(d.id);
+      void post(pendingKey.test("server", id), { command: "server.pair", id });
+      return;
+    }
   }
 });
 

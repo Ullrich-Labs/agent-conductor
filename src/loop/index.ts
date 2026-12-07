@@ -1,14 +1,18 @@
 import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { hasReportedMerge } from "../engine/gate.ts";
 import { acquireLoopOwner, ownsLoop, releaseLoopOwner, renewLoopOwner } from "../db/loop-owner.ts";
 import * as db from "../db/index.ts";
+import { applyPullObservation, capturePullObservation } from "../db/task-source.ts";
 import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy, type ProcessingFailed } from "../engine/index.ts";
 import { hasStartReport, InvalidStoredReport, readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
-import { syncProjectTasks } from "../task-source/sync.ts";
+import { DEFAULT_SAFETY_INTERVAL_MS, type RuntimeHealth } from "../runtime/runtime.ts";
+import { StaleTaskSyncError, syncProjectTasks } from "../task-source/sync.ts";
 import { callPort, type PortCall } from "./call.ts";
+import { GateMergeLoop } from "./gate-merge.ts";
 import { applyFact, applyTaskFact } from "./facts.ts";
 import { enqueueTaskStatus, Outbox, type Checkpoint, type OutboxOptions, type TaskStatus } from "./outbox.ts";
-import type { Clock, Notifier, TaskSource } from "./ports.ts";
+import type { Clock, CorePipelinePorts, Notifier, TaskSource } from "./ports.ts";
 import { observedStatus, RunRuntime, type RuntimeProvider } from "./runtime.ts";
 import { buildSchedule } from "./view.ts";
 
@@ -41,7 +45,10 @@ export interface LoopOptions {
   clock: Clock;
   runtime: RuntimeProvider;
   taskSource?: TaskSource;
+  reviewPublication?: OutboxOptions["reviewPublication"];
   notifier?: Notifier;
+  /** Inject the vetted GitHub admission boundary and trusted runner together. */
+  corePipeline?: CorePipelinePorts;
   reporting?: OutboxOptions["reporting"];
   /** Read the latest routing and limits. The supplied installation id must remain the launch-key namespace. */
   policy?: (installationId: string, projectId?: number) => Policy;
@@ -62,6 +69,7 @@ export class EngineLoop {
   #db: db.Db;
   #clock: Clock;
   #outbox: Outbox;
+  #pipeline: GateMergeLoop;
   #runtime: RunRuntime;
   #safetyInterval: number;
   #retryBaseMs: number;
@@ -89,7 +97,7 @@ export class EngineLoop {
     this.#options = options;
     this.#db = options.db;
     this.#clock = options.clock;
-    this.#safetyInterval = positive(options.safetyIntervalMs ?? 5 * 60_000);
+    this.#safetyInterval = positive(options.safetyIntervalMs ?? DEFAULT_SAFETY_INTERVAL_MS);
     this.#retryBaseMs = positive(options.retryBaseMs ?? 1_000);
     this.#leaseMs = positive(options.ownerLeaseMs ?? 30_000);
     if (this.#leaseMs < 3) throw new RangeError("The engine loop lease must last at least 3 ms");
@@ -112,6 +120,14 @@ export class EngineLoop {
       apply: (fact, at) => this.#apply(fact, at, "outbox").reason === "applied",
     };
     this.#outbox = new Outbox(sender);
+    this.#pipeline = new GateMergeLoop({
+      db: this.#db, clock: this.#clock, call: this.#call, signal: () => this.#shutdown!.signal,
+      ports: options.corePipeline, pollMs: this.#retryBaseMs,
+      assertOwner: () => this.#assertOwner(),
+      apply: (fact, at) => this.#apply(fact, at, "core"),
+      want: (view) => want(view, this.policyFor(view.card?.project_id)),
+      wake: () => this.wake(), onError: (error) => this.#reportError(error), checkpoint: options.checkpoint,
+    });
   }
 
   start(): void {
@@ -124,6 +140,8 @@ export class EngineLoop {
         throw new LoopLeaseBusy();
       }
       this.#outbox.recover();
+      this.#pipeline.recover(at);
+      this.#outbox.reviewFailedReminders(at);
       return at;
     });
     this.#renewAt = acquiredAt + Math.floor(this.#leaseMs / 3);
@@ -148,7 +166,7 @@ export class EngineLoop {
     this.#stopping = this.#wakeContext!.runInAsyncScope(async () => {
       await Promise.resolve();
       try {
-        await Promise.allSettled([this.#safety, ...LANES.map((lane) => this.#lanes[lane].pending)]);
+        await Promise.allSettled([this.#safety, this.#pipeline.stop(), ...LANES.map((lane) => this.#lanes[lane].pending)]);
         releaseLoopOwner(this.#db, this.#ownerId);
       } finally {
         this.#wakeContext?.emitDestroy();
@@ -193,7 +211,13 @@ export class EngineLoop {
   }
 
   accept(fact: Fact, actor = "input"): ApplyResult {
-    const result = db.transaction(this.#db, () => this.#apply(fact, this.#clock.now(), actor));
+    const result = db.transaction(this.#db, () => {
+      const apply = () => this.#apply(fact, this.#clock.now(), actor);
+      const card = fact.type === "PullRequestObserved" ? db.getCard(this.#db, fact.card_id) : undefined;
+      if (!card) return apply();
+      const sequence = capturePullObservation(this.#db, card.project_id);
+      return applyPullObservation(this.#db, card.id, sequence, "core", apply)!.value;
+    });
     this.wake();
     return result;
   }
@@ -215,13 +239,22 @@ export class EngineLoop {
     });
   }
 
-  #policy(projectId?: number): Policy {
+  /** Effective policy for loop facts and server commands, including available admission ports. */
+  readonly policyFor = (projectId?: number): Policy => {
     const id = db.getInstallationId(this.#db);
-    return { ...(this.#options.policy ?? defaultPolicy)(id, projectId), installation_id: id };
-  }
+    const { corePipeline, reviewPublication } = this.#options;
+    return {
+      ...(this.#options.policy ?? defaultPolicy)(id, projectId),
+      installation_id: id,
+      gate: corePipeline ? "core" : "off",
+      merge: corePipeline ? "core" : "owner",
+      review_publication: reviewPublication === undefined ? undefined
+        : reviewPublication.reviewer ? "summary_and_approval" : "summary",
+    };
+  };
 
   #apply(fact: Fact, at: number, actor: string): ApplyResult {
-    return applyFact(this.#db, fact, at, (projectId) => this.#policy(projectId), actor);
+    return applyFact(this.#db, fact, at, this.policyFor, actor);
   }
 
   #pass(): void {
@@ -232,7 +265,8 @@ export class EngineLoop {
       this.#heartbeat(at);
       if (at >= this.#scheduleRetryAt) {
         try {
-          this.#schedule(at);
+          const { views, result, pipelineBatches } = this.#schedule(at);
+          this.#pipeline.tick(at, views, result, pipelineBatches);
           this.#scheduleRetryAt = 0;
         } catch (error) {
           this.#scheduleRetryAt = at + this.#safetyInterval;
@@ -245,7 +279,7 @@ export class EngineLoop {
           .catch((error: unknown) => this.#reportError(error))
           .finally(() => {
             this.#safety = undefined;
-            this.#nextSafety = this.#clock.now() + this.#safetyInterval;
+            this.#nextSafety = Math.max(at + this.#safetyInterval, this.#clock.now());
             this.wake();
           });
       }
@@ -261,12 +295,13 @@ export class EngineLoop {
       );
       const nextSend = Math.min(...LANES.map((lane) => {
         const { pending, retryAt } = this.#lanes[lane];
-        return pending === undefined
-          ? Math.max(retryAt, db.nextOutboxTime(this.#db, at, lane) ?? (retryAt || Infinity)) : Infinity;
+        if (pending !== undefined) return Infinity;
+        const nextAction = db.nextOutboxTime(this.#db, at, lane, this.#options.reviewPublication !== undefined);
+        return Math.max(retryAt, nextAction ?? (retryAt || Infinity));
       }));
       const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
       const nextReport = Math.min(...this.#reportRetries.values());
-      const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport), nextSafety, nextSend, this.#renewAt);
+      const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport), nextSafety, nextSend, this.#renewAt, this.#scheduleRetryAt || this.#pipeline.nextWake());
       if (this.#active && Number.isFinite(next)) this.#arm(next);
     } catch (error) {
       this.#reportError(error);
@@ -281,7 +316,7 @@ export class EngineLoop {
       this.#outbox.recover(lane);
       sender.retryAt = 0;
     }
-    const row = db.nextDueOutbox(this.#db, at, lane);
+    const row = db.nextDueOutbox(this.#db, at, lane, this.#options.reviewPublication !== undefined);
     if (row === undefined) return;
     sender.pending = this.#outbox.process(row)
       .catch((error: unknown) => {
@@ -355,9 +390,9 @@ export class EngineLoop {
     }
   }
 
-  #schedule(at: number): void {
+  #schedule(at: number) {
     // Keep the slot snapshot and grants under one write lock. Individual facts get independent savepoints.
-    db.transaction(this.#db, () => {
+    return db.transaction(this.#db, () => {
       this.#assertOwner();
       this.#processDeadlines(db.listOpenRuns(this.#db), at);
       for (const wait of db.listPublicationDeadlines(this.#db)) {
@@ -368,12 +403,19 @@ export class EngineLoop {
       for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at);
       this.#outbox.reviewFailedLabels(at);
       const { views, slots, loads } = buildSchedule(this.#db);
-      const result = assign(views.map((view) => want(view, this.#policy(view.card?.project_id))), slots, loads, this.#policy());
-      for (const fact of [...result.grants, ...result.impossible, ...result.stuck]) {
+      const result = assign(views.map((view) => want(view, this.policyFor(view.card?.project_id))), slots, loads, this.policyFor());
+      const pipelineBatches = new Set<number>();
+      for (const { card, membership, merge_intent_open, core_merge } of views) {
+        if (card && membership && (merge_intent_open || card.stage === "gate" ||
+            (core_merge && (card.stage === "merge" || hasReportedMerge(card))))) pipelineBatches.add(membership.batch_id);
+      }
+      const stuck = result.stuck.filter((fact) => !pipelineBatches.has(fact.batch_id));
+      for (const fact of [...result.grants, ...result.impossible, ...stuck]) {
         const subject = "card_id" in fact ? { card_id: fact.card_id } : { batch_id: fact.batch_id };
         this.#tryItem({ type: "ProcessingFailed", item: "schedule", ...subject }, at,
           () => { this.#apply(fact, at, "scheduler"); });
       }
+      return { views, result, pipelineBatches };
     });
   }
 
@@ -455,7 +497,7 @@ export class EngineLoop {
       if (!this.#active) return;
       if (run.state !== "running" || run.host_id === null) continue;
       await this.#tryRead(async () => {
-        const found = await this.#runtime.status(run);
+        const found = await this.#runtime.status(run, this.#safetyInterval);
         if (!this.#active || found === undefined) return;
         this.#acceptObservation({ type: "RunObserved", run_id: run.id, observation_id: found.observation.id,
           status: observedStatus(found.observation), external_ref: found.handle.reference });
@@ -464,12 +506,22 @@ export class EngineLoop {
     for (const project of taskSource === undefined ? [] : db.listProjects(this.#db)) {
       if (!this.#active) return;
       if (!project.enabled || taskSource === undefined) continue;
-      await this.#tryRead(async () => {
+      const intervalMs = this.#safetyInterval;
+      const polls = taskSource.separatePolls ? [{ lane: "pulls", intervalMs }, { lane: "issues", intervalMs }] as const : [undefined];
+      for (const poll of polls) await this.#tryRead(async () => {
         const at = this.#clock.now();
         await syncProjectTasks(this.#db, project.id, {
-          readChanges: (repo, cursor, targets) => {
+          readChanges: (repo, cursor, targets, _signal, _remainingMs, _poll, capturePull) => {
             const deadline = this.#clock.now() + this.#portTimeout;
-            return this.#call((signal) => taskSource.readChanges(repo, cursor, targets, signal, () => deadline - this.#clock.now()));
+            return this.#call((signal) => taskSource.readChanges(repo, cursor, targets, signal, () => deadline - this.#clock.now(), poll,
+              capturePull && ((number) => {
+                signal.throwIfAborted();
+                const observePull = capturePull(number);
+                return (pull) => {
+                  signal.throwIfAborted();
+                  observePull(pull);
+                };
+              })));
           },
         }, {
           at,
@@ -477,7 +529,9 @@ export class EngineLoop {
             this.#shutdown!.signal.throwIfAborted();
             this.#assertOwner();
           },
-          applyFact: (fact) => applyTaskFact(this.#db, fact, at, (projectId) => this.#policy(projectId)),
+          applyFact: (fact) => applyTaskFact(this.#db, fact, at, this.policyFor),
+        }).catch((error: unknown) => {
+          if (!(error instanceof StaleTaskSyncError)) throw error;
         });
         this.wake();
       });
@@ -486,16 +540,38 @@ export class EngineLoop {
       if (!this.#active) return;
       if (!host.enabled) continue;
       await this.#tryRead(async () => {
-        const { available, cancelConfirmation } = await this.#runtime.health(host.id);
+        const { available, cancelConfirmation, warning, identityState } = await this.#runtime.health(host.id);
         const state = available ? "online" : "offline";
         if (!this.#active) return;
         db.transaction(this.#db, () => {
           this.#assertOwner();
-          db.setHostRuntimeHealth(this.#db, host.id, state, cancelConfirmation ?? null);
+          const at = this.#clock.now();
+          db.setHostRuntimeHealth(this.#db, host.id, state, at, cancelConfirmation ?? null, identityState);
+          this.#recordHostWarning(host, available, warning, at);
         });
         this.wake();
       });
     }
+  }
+
+  #recordHostWarning(host: db.HostRow, available: boolean, warning: RuntimeHealth["warning"], at: number): void {
+    const existing = db.one<{ id: number }>(this.#db, `SELECT n.id FROM needs_owner n JOIN run r ON r.id = n.run_id
+      WHERE n.kind = 'host_unhealthy' AND n.resolved_at IS NULL AND r.host_id = :host`, { host: host.id });
+    if (available && !warning && existing) {
+      db.resolveNeedsOwner(this.#db, existing.id, { resolution: "host_recovered", resolved_by: null, at });
+    }
+    if (!warning || existing) return;
+    const run = db.listOpenRuns(this.#db).find((candidate) => candidate.host_id === host.id);
+    if (!run) return;
+    const cause = db.recordEvent(this.#db, { at, actor: "engine", kind: "RuntimeHostWarning", run_id: run.id, card_id: run.card_id,
+      data: { host_id: host.id, warning } });
+    const reason = warning === "identity_changed" ? `${host.name} answered with a different runtime identity.`
+      : `${host.name} could not find multiple known threads. Worker termination is unconfirmed.`;
+    const id = db.openNeedsOwner(this.#db, { card_id: run.card_id, run_id: run.id, kind: "host_unhealthy", reason,
+      cause_event_id: cause, options: [] }, at);
+    const marker = db.alertDedupeKey(id);
+    db.enqueueOutbox(this.#db, { kind: "alert", dedupe_key: marker, payload: { needs_owner_id: id },
+      card_id: run.card_id }, at);
   }
 
   async #tryRead(read: () => Promise<void>): Promise<void> {

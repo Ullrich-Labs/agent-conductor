@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type KeyProbe, type MasterKeys } from "../auth/index.ts";
 import { RequestError, sendAsset } from "../auth/http.ts";
-import { all, getSettingValue, type Db, type Synchronous } from "../db/index.ts";
+import { all, getSecretRevision, getSettingValue, type Db, type Synchronous } from "../db/index.ts";
 import { EngineLoop, LoopLeaseBusy, systemClock, type Clock, type LoopOptions } from "../loop/index.ts";
 import type { Choices } from "../settings/contract.ts";
 import { readPolicy } from "./board-rows.ts";
@@ -13,13 +14,12 @@ import { batchCommand, cardCommand, decide } from "./now-commands.ts";
 import type { AgentLink } from "./now-view.ts";
 import { finishSettingsTest, settingsCommand, settingsCommandId } from "./settings-commands.ts";
 import type { SettingsChecks } from "./settings-checks.ts";
-import { CONNECTIONS, DEFAULT_CHOICES, projectPolicy, type TestOutcome } from "./settings-data.ts";
-import { storedTaskSource } from "./task-source.ts";
+import { CONNECTIONS, DEFAULT_CHOICES, GITHUB_REVIEWER_CONNECTION, projectPolicy, TEST_TIMEOUT_MS, type TestOutcome } from "./settings-data.ts";
+import { storedReviewer, storedTaskSource } from "./task-source.ts";
 import { createSettingsWorker } from "./settings-worker.ts";
 
 const SETTINGS_COMMAND = "/api/settings/command";
 const NOW_COMMAND = /^\/api\/(needs|batches|cards)\/([1-9][0-9]*)\/(decide|command)$/;
-const TEST_TIMEOUT_MS = 60_000;
 const STARTUP_WAIT_MS = 35_000;
 
 export interface AppOptions extends HttpOptions {
@@ -30,32 +30,44 @@ export interface AppOptions extends HttpOptions {
   settingsChecks?: SettingsChecks;
   engine?: Omit<LoopOptions, "db" | "clock"> & { clock?: Clock; startupWaitMs?: number };
   taskSourceFetch?: typeof fetch;
+  githubReviewPublication?: boolean;
 }
 
 export function createApp(db: Db, options: AppOptions) {
   const now = options.now ?? Date.now;
   const timezone = options.timezone ?? getSettingValue<string>(db, "display_timezone") ?? "UTC";
   const choices = options.choices ?? DEFAULT_CHOICES;
-  const live = createLiveData(db, { now, timezone, choices, agentLink: options.agentLink });
+  const pairingIssuer = randomUUID();
+  const { githubReviewPublication } = options;
+  const live = createLiveData(db, { now, timezone, choices, agentLink: options.agentLink, githubReviewPublication });
   const keyStore = options.masterKeys && createKeyStore(db, options.masterKeys, new Map<string, KeyProbe | undefined>([
     [CONNECTIONS[0].secretName, options.settingsChecks?.github],
     [CONNECTIONS[1].secretName, options.settingsChecks?.runtime],
+    [GITHUB_REVIEWER_CONNECTION.secretName, options.settingsChecks?.githubReviewer],
   ]), now);
   const engineOptions = options.engine;
+  const storedGitHubReviewer = githubReviewPublication && keyStore ? storedReviewer(keyStore, options.taskSourceFetch) : undefined;
   const startup = new AbortController();
   let starting: Promise<void> | undefined;
+  const settingsPolicy = (projectId?: number) => projectPolicy(db, readPolicy(db), projectId);
   const loop = engineOptions && new EngineLoop({
     ...engineOptions, db, clock: engineOptions.clock ?? { ...systemClock, now },
-    policy: engineOptions.policy ?? ((_id, projectId) => projectPolicy(db, readPolicy(db), projectId)),
+    policy: engineOptions.policy ?? ((_id, projectId) => settingsPolicy(projectId)),
     taskSource: engineOptions.taskSource ?? (keyStore && storedTaskSource(db, keyStore, options.taskSourceFetch)),
+    reviewPublication: engineOptions.reviewPublication ?? (githubReviewPublication ? {
+      get reviewer() {
+        if (getSecretRevision(db, GITHUB_REVIEWER_CONNECTION.secretName) !== undefined) return storedGitHubReviewer;
+      },
+    } : undefined),
   });
+  const commandPolicy = loop?.policyFor ?? settingsPolicy;
   function write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
     const result = live.write<T>(fn, correlation);
     loop?.wake();
     return result;
   }
   const worker = options.settingsChecks && createSettingsWorker(db, {
-    checks: options.settingsChecks, keys: keyStore, write, finish: completeTest,
+    checks: options.settingsChecks, keys: keyStore, pairingIssuer, write, finish: completeTest,
   });
 
   const bearerPost = options.bearerPost;
@@ -94,12 +106,14 @@ export function createApp(db: Db, options: AppOptions) {
         if (match && nowCommand) {
           const id = Number(match[2]);
           if (!Number.isSafeInteger(id)) throw new CommandRefusal(400, "Invalid id.");
-          write(() => nowCommand(db, id, body, context.require("operator").userId, now()));
+          write(() => nowCommand(db, id, body, context.require("operator").userId, now(), commandPolicy));
         } else {
           const id = settingsCommandId(body);
-          write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id,
-            loop && ((host_id, enabled) => { loop.accept({ type: "HostChanged", host_id, enabled }, "settings"); })), id);
-          if (body.command === "test") void worker?.wake();
+          const refusal = write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id,
+            loop && ((host_id, enabled) => { loop.accept({ type: "HostChanged", host_id, enabled }, "settings"); }),
+            options.settingsChecks?.pairing && { scope: options.settingsChecks.pairing.scope, issuer: pairingIssuer }), id);
+          if (refusal) throw refusal;
+          if (body.command === "test" || body.command === "server.pair") void worker?.wake();
         }
       });
     }
@@ -112,9 +126,9 @@ export function createApp(db: Db, options: AppOptions) {
     end(res, 404);
   });
 
-  function completeTest(id: number, outcome: TestOutcome): void {
+  function completeTest(id: number, outcome: TestOutcome, verifiedIdentity?: string): void {
     let commandId: string | undefined;
-    write(() => { commandId = finishSettingsTest(db, id, outcome, now()); }, () => commandId);
+    write(() => { commandId = finishSettingsTest(db, id, outcome, now(), verifiedIdentity); }, () => commandId);
   }
 
   function tick(): void {

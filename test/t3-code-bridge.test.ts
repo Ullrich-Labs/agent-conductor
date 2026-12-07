@@ -6,7 +6,7 @@ import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { openDatabase } from "../src/db/index.ts";
 import { reportInstructions, RuntimeError, T3CodeBridge, T3CodeRuntime } from "../src/runtime/index.ts";
@@ -84,8 +84,11 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   let validation: { reached(): void; wait: Promise<void> } | undefined;
   let sends = 0;
   let launches = 0;
+  let loseReply = false;
   t.mock.method(globalThis, "fetch", async (input: URL) => {
+    if (input.pathname === "/.well-known/t3/environment") return Response.json({ environmentId: "test-environment" });
     if (input.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
+    if (input.pathname.endsWith("/shell")) return Response.json({});
     assert.equal(input.pathname, `/api/orchestration/threads/${encodeURIComponent(threadId)}`);
     if (validation) {
       const gate = validation;
@@ -153,14 +156,14 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
           }
           commandIds.push(payload.commandId);
           addRun(payload.messageId, payload.text, commandIds.length === 1 ? "queued" : "running");
-          if (commandIds.length === 1) {
+          if (commandIds.length === 1 || loseReply) {
             this.dispatchEvent(new Event("close"));
             return;
           }
         } else {
-          assert.equal(payload.type, "queued-run.cancel");
-          assert.equal(payload.runId, runs[1]!.id);
-          Object.assign(runs[1]!, { status: "cancelled", completedAt: "later" });
+          const target = runs.find((run) => run.id === payload.runId)!;
+          assert.equal(payload.type, target.status === "queued" ? "queued-run.cancel" : "run.interrupt");
+          Object.assign(target, { status: "cancelled", completedAt: "later" });
         }
       }
       this.dispatchEvent(new MessageEvent("message", {
@@ -175,6 +178,9 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   t.after(() => Object.defineProperty(globalThis, "WebSocket", webSocket));
 
   const runtime = new T3CodeRuntime(bridge, () => undefined);
+  const pairedIdentity = createHash("sha256").update("test-environment").digest("hex");
+  bridge.setPairingIdentitySource(() => pairedIdentity);
+  restarted.setPairingIdentitySource(() => pairedIdentity);
   const next = new T3CodeRuntime(restarted, () => undefined);
   const parent = await runtime.start({ launchKey: "work", project: "project", prompt: "Implement the task.",
     model: { provider: "codex", name: "example-model" }, reporting: { url: reportUrl, token: workerToken } });
@@ -303,7 +309,6 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
 
   const before = await next.status(parent);
   assert.equal(before.status, "idle");
-  assert.deepEqual(await next.cancel(parent), { workerProcess: "stopped", backgroundProcesses: "unchecked" });
   const [secondFix] = await next.list("fix-two");
   assert.ok(secondFix);
   threadOnly = true;
@@ -314,13 +319,42 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
   assert.deepEqual(await next.cancel(recovered.handle), { workerProcess: "stopped", backgroundProcesses: "unchecked" });
   assert.deepEqual(await next.status(parent), before);
   assert.deepEqual(stops, [
-    { threadId, runId: runs[0]!.id },
     { threadId, runId: runs[1]!.id },
     { threadId, runId: runs[1]!.id },
   ]);
   await assert.rejects(submit(fixPath!), { code: "ENOENT" });
-  projectionStatus = 404;
-  assert.equal((await next.status(secondFix.handle)).status, "gone");
+  await t.test("a lone 404 does not close a run, and restart retains only provisional evidence", async (t) => {
+    let now = Date.now();
+    const safety = { safetyIntervalMs: 10_000 };
+    t.mock.method(Date, "now", () => now);
+    projectionStatus = 404;
+    await assert.rejects(next.status(secondFix.handle, undefined, safety), unclear);
+    const terminal = () => store.prepare("SELECT terminal_run FROM t3_bridge_launch WHERE launch_key = 'fix-two'").get()?.terminal_run;
+    assert.equal(terminal(), null);
+
+    const restartedStore = new DatabaseSync(database);
+    const restartedBridge = new T3CodeBridge({ ...options, store: restartedStore });
+    t.after(() => { restartedBridge.close(); restartedStore.close(); });
+    const afterRestart = new T3CodeRuntime(restartedBridge, () => undefined);
+    now += 1_000;
+    projectionStatus = 200;
+    assert.equal((await afterRestart.status(secondFix.handle, undefined, safety)).status, "running");
+    assert.equal(terminal(), null);
+
+    projectionStatus = 404;
+    await assert.rejects(next.status(secondFix.handle, undefined, safety), unclear);
+    await assert.rejects(afterRestart.status(secondFix.handle, undefined, safety), unclear, "a second 404 too soon proves nothing");
+    now += 1_000;
+    assert.equal((await afterRestart.health()).available, true);
+    now += 9_000;
+    await assert.rejects(afterRestart.status(secondFix.handle, undefined, safety), unclear);
+    assert.equal((await afterRestart.health()).available, true);
+    assert.deepEqual(await afterRestart.status(secondFix.handle, undefined, safety), {
+      status: "gone", goneConfirmed: true, id: (await next.status(secondFix.handle)).id,
+    });
+    assert.ok(terminal());
+    projectionStatus = 200;
+  });
   assert.deepEqual(await next.cancel(secondFix.handle), { workerProcess: "unchecked", backgroundProcesses: "unchecked" });
   assert.equal((await next.list(fix.launchKey))[0]?.observation.status, "gone");
   assert.deepEqual(await next.start(fix), recovered.handle);
@@ -376,6 +410,319 @@ test("bridge fix turns recover lost replies and keep their reports and cancellat
       }
     });
   }
+
+  await t.test("a report reminder recovers a lost reply once and tracks its own turn and socket", async (t) => {
+    const beforeSend = sends;
+    const reporting = { url: reportUrl, token: workerToken };
+    projectionStatus = 200;
+    visibleRuns = runs.length;
+    loseReply = true;
+    await assert.rejects(next.send(parent, "Send the missing report.", "reminder-1", undefined, reporting), unclear);
+    loseReply = false;
+    await assert.rejects(next.wasSent(parent, "reminder-1"), unclear, "an invisible turn has an unknown outcome");
+    assert.equal((await next.status(parent)).status, "idle", "an unconfirmed reminder does not hide its parent");
+    assert.equal((await next.cancel(parent)).workerProcess, "unchecked", "a missing dispatched reminder may still run");
+    await assert.rejects(next.send(parent, "Send the missing report.", "reminder-1", undefined, reporting), unclear);
+    assert.equal(sends, beforeSend + 1);
+    visibleRuns++;
+    assert.equal(await next.wasSent(parent, "reminder-1"), true);
+    await next.send(parent, "Send the missing report.", "reminder-1", undefined, reporting);
+    assert.equal(sends, beforeSend + 1);
+    assert.equal((await next.status(parent)).status, "running");
+    const nudgePath = paths.at(-1)!;
+    assert.notEqual(nudgePath, workPath);
+    assert.equal(await submit(nudgePath), 204);
+    assert.equal(received.at(-1), `Bearer ${workerToken}`);
+
+    restarted.close();
+    const afterRestart = new T3CodeBridge({ ...options, store,
+      async workerHasStopped(target) { return { ...target, stopped: true }; } });
+    t.after(() => afterRestart.close());
+    assert.deepEqual(await afterRestart.restoreReportRelays((key) => key === parent.launchKey ? reporting : undefined), []);
+    assert.equal(await submit(nudgePath), 204);
+    assert.equal(received.at(-1), `Bearer ${workerToken}`);
+    await assert.rejects(submit(workPath!), { code: "ENOENT" });
+    assert.equal((await new T3CodeRuntime(afterRestart, () => undefined).cancel(parent)).workerProcess, "stopped");
+    assert.equal(runs.at(-1)?.status, "cancelled");
+    await assert.rejects(submit(nudgePath), { code: "ENOENT" });
+
+    archivedAt = "earlier";
+    await assert.rejects(next.send(parent, "Send the missing report.", "reminder-2", undefined, reporting), permanent);
+    assert.equal(sends, beforeSend + 1);
+  });
+});
+
+test("cancellation interrupts the parent and every visible reminder while holding for an invisible turn", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "cancel-reminders-"));
+  const store = new DatabaseSync(":memory:");
+  const bridge = new T3CodeBridge({ store, endpoint: new URL("https://api.github.com"), bearer: "synthetic-session",
+    installationId: "cancel-test", reportDirectory: directory,
+    async workerHasStopped(target) { return { ...target, stopped: true }; },
+  });
+  const socket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
+  t.after(() => { bridge.close(); store.close(); rmSync(directory, { recursive: true, force: true });
+    Object.defineProperty(globalThis, "WebSocket", socket); });
+  const threadId = "shared-thread";
+  const turns = ["parent", "queued", "running", "invisible"].map((reference) => ({
+    reference, id: `native-${reference}`, userMessageId: `bridge:message:${reference}`, threadId,
+    status: reference === "queued" ? "queued" : "running", completedAt: null as string | null,
+  }));
+  const insert = store.prepare(`INSERT INTO t3_bridge_launch
+    (launch_key, reference, project, thread_id, delivery, parent_ref, nudge) VALUES (?, ?, 'project', ?, ?, ?, ?)`);
+  for (const { reference } of turns) insert.run(reference, reference, threadId, reference === "invisible" ? "dispatching" : "accepted",
+    reference === "parent" ? null : "parent", reference === "parent" ? null : 1);
+  let reveal = false;
+  t.mock.method(globalThis, "fetch", (url: URL) => url.pathname.endsWith("/rpc") ? Response.json({ ticket: "stub" })
+    : Response.json({ projection: { thread: { id: threadId, projectId: "project" },
+        runs: turns.filter((turn) => turn.reference !== "invisible" || reveal) } }));
+  const stops = new Map<string, string>();
+  class StubSocket extends EventTarget {
+    constructor() {
+      super();
+      queueMicrotask(() => this.dispatchEvent(new Event("open")));
+    }
+    send(body: string) {
+      const { payload } = JSON.parse(body);
+      const turn = turns.find(({ id }) => id === payload.runId)!;
+      stops.set(turn.reference, payload.type);
+      Object.assign(turn, { status: "cancelled", completedAt: "later" });
+      this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ _tag: "Exit", requestId: "1", exit: { _tag: "Success" } }) }));
+    }
+    close() {}
+  }
+  Object.defineProperty(globalThis, "WebSocket", { ...socket, value: StubSocket });
+  const runtime = new T3CodeRuntime(bridge, () => undefined);
+  const handle = { launchKey: "parent", reference: "parent" };
+  assert.equal((await runtime.cancel(handle)).workerProcess, "unchecked");
+  assert.equal(stops.get("parent"), "run.interrupt");
+  assert.equal(stops.get("queued"), "queued-run.cancel");
+  assert.equal(stops.get("running"), "run.interrupt");
+  assert.equal(stops.has("invisible"), false);
+  reveal = true;
+  assert.equal((await runtime.cancel(handle)).workerProcess, "stopped");
+  assert.equal(stops.get("invisible"), "run.interrupt");
+});
+
+test("thread absence requires fresh status evidence, intervening health, and an isolated failure", async (t) => {
+  async function fixture(t: TestContext, interval = 10_000) {
+    const directory = mkdtempSync(join(tmpdir(), "t3-evidence-"));
+    const database = join(directory, "bridge.db");
+    const store = new DatabaseSync(database);
+    const options = { endpoint: new URL("https://api.github.com"), bearer: "stub", reportDirectory: directory,
+      installationId: "status-installation" };
+    const bridge = new T3CodeBridge({ ...options, store });
+    const next = new T3CodeRuntime(bridge, () => undefined);
+    const health = () => next.health();
+    let now = 100_000;
+    let environmentId = "test-environment";
+    t.mock.method(Date, "now", () => now);
+    const modes = new Map<string, "active" | "missing" | "archived">();
+    const handles = [
+      { launchKey: "first", reference: "ref-first", threadId: "thread-a" },
+      { launchKey: "same-thread", reference: "ref-same", threadId: "thread-a" },
+      { launchKey: "other-thread", reference: "ref-other", threadId: "thread-b" },
+    ];
+    const [first, same, other] = handles;
+    for (const { launchKey, reference, threadId } of handles) {
+      store.prepare(`INSERT INTO t3_bridge_launch (launch_key, reference, project, thread_id, delivery, native_run)
+        VALUES (?, ?, 'project', ?, 'accepted', ?)`).run(launchKey, reference, threadId, reference);
+    }
+    t.mock.method(globalThis, "fetch", (url: URL) => {
+      if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId });
+      if (url.pathname.endsWith("/shell")) return Response.json({});
+      const threadId = decodeURIComponent(url.pathname.split("/").at(-1)!);
+      const mode = modes.get(threadId);
+      if (mode === "missing") return new Response(null, { status: 404 });
+      const runs = handles.filter((item) => item.threadId === threadId).map(({ reference }) => ({
+        id: reference, threadId, userMessageId: `bridge:message:${reference}`, status: "running", completedAt: null,
+      }));
+      return Response.json({ projection: { thread: { id: threadId, projectId: "project", archivedAt: mode === "archived" ? "earlier" : null }, runs } });
+    });
+    t.after(() => { bridge.close(); store.close(); rmSync(directory, { recursive: true, force: true }); });
+    const pairedIdentity = createHash("sha256").update(environmentId).digest("hex");
+    bridge.setPairingIdentitySource(() => pairedIdentity);
+    assert.equal((await next.status(first!)).status, "running");
+    return { bridge, next, store, interval, modes, first: first!, same: same!, other: other!, health,
+      changeIdentity() { environmentId = "other-environment"; },
+      advance(ms: number) { now += ms; },
+      status(handle = first!, runtime = next) { return runtime.status(handle, undefined, { safetyIntervalMs: interval }); },
+      restart() {
+        const reopened = new DatabaseSync(database);
+        const restarted = new T3CodeBridge({ ...options, store: reopened });
+        restarted.setPairingIdentitySource(() => pairedIdentity);
+        t.after(() => { restarted.close(); reopened.close(); });
+        return new T3CodeRuntime(restarted, () => undefined);
+      },
+    };
+  }
+
+  await t.test("rapid misses and non-status reads do not establish absence", async (t) => {
+    const f = await fixture(t);
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.next.list(f.first.launchKey), unclear);
+    await assert.rejects(f.next.cancel(f.first), unclear);
+    await assert.rejects(f.next.status(f.first, undefined, "recovery"), unclear);
+    const dedupe = "reminder";
+    const reminderKey = "nudge:" + createHash("sha256").update(JSON.stringify([f.first.reference, dedupe])).digest("hex");
+    f.store.prepare(`INSERT INTO t3_bridge_launch (launch_key, reference, project, thread_id, delivery, parent_ref, nudge)
+      VALUES (?, 'reminder-run', 'project', ?, 'dispatching', ?, 1)`).run(reminderKey, f.first.threadId, f.first.reference);
+    await assert.rejects(f.next.wasSent(f.first, dedupe), unclear);
+    assert.deepEqual(f.store.prepare("SELECT * FROM t3_bridge_thread_absence").all(), []);
+    await assert.rejects(f.status(), unclear);
+    f.advance(500);
+    await f.health();
+    f.advance(500);
+    await assert.rejects(f.status(), unclear);
+    await f.health();
+    await assert.rejects(f.status(), unclear);
+    f.modes.delete(f.first.threadId);
+    assert.equal((await f.status()).status, "running");
+  });
+
+  await t.test("a successful read of a different turn clears evidence for the entire thread", async (t) => {
+    const f = await fixture(t);
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.status(), unclear);
+    f.advance(f.interval / 2);
+    f.modes.delete(f.first.threadId);
+    assert.equal((await f.next.list(f.same.launchKey))[0]?.observation.status, "running");
+    f.modes.set(f.first.threadId, "missing");
+    f.advance(f.interval / 2);
+    await assert.rejects(f.status(), unclear);
+    await f.health();
+    await assert.rejects(f.status(), unclear);
+    assert.equal(f.store.prepare("SELECT paired_at FROM t3_bridge_thread_absence").get()?.paired_at, null);
+  });
+
+  await t.test("days-old evidence expires across a restart", async (t) => {
+    const f = await fixture(t);
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.status(), unclear);
+    f.advance(f.interval / 2);
+    await f.health();
+    const restart = f.restart();
+    f.advance(2 * 24 * 60 * 60_000);
+    await assert.rejects(f.status(f.first, restart), unclear);
+    await restart.health();
+    await assert.rejects(f.status(f.first, restart), unclear);
+    assert.equal(f.store.prepare("SELECT paired_at FROM t3_bridge_thread_absence").get()?.paired_at, null);
+  });
+
+  await t.test("a known healthy thread between spaced checks can corroborate an isolated missing thread", async (t) => {
+    const f = await fixture(t);
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.status(), unclear);
+    const restart = f.restart();
+    f.advance(f.interval);
+    await assert.rejects(f.status(f.first, restart), unclear, "spacing alone supplies no healthy witness");
+    assert.equal(f.store.prepare("SELECT paired_at FROM t3_bridge_thread_absence").get()?.paired_at, null);
+    f.advance(1);
+    assert.equal((await f.next.list(f.other.launchKey))[0]?.observation.status, "running");
+    f.advance(1);
+    await assert.rejects(f.status(f.first, restart), unclear);
+    assert.equal((await restart.health()).available, true);
+    assert.equal((await f.status(f.first, restart)).goneConfirmed, true);
+    assert.equal((await f.next.list(f.first.launchKey))[0]?.observation.status, "gone");
+  });
+
+  await t.test("the second miss cannot win a race with a server-wide 404 pattern", async (t) => {
+    const f = await fixture(t);
+    const log = t.mock.method(console, "error", () => {});
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.status(), unclear);
+    f.advance(f.interval / 2);
+    assert.equal((await f.health()).available, true);
+    f.advance(f.interval / 2);
+    await assert.rejects(f.status(), unclear, "the first turn checked cannot settle before the host sweep");
+    f.modes.set(f.other.threadId, "missing");
+    await assert.rejects(f.status(f.other), unclear);
+    assert.equal((await f.health()).available, false, "even a healthy shell cannot clear a multi-thread outage");
+    f.advance(f.interval);
+    await assert.rejects(f.status(), unclear);
+    await assert.rejects(f.status(f.other), unclear);
+    assert.equal((await f.health()).available, false);
+    assert.equal(f.store.prepare("SELECT count(*) AS count FROM t3_bridge_launch WHERE terminal_run IS NOT NULL").get()?.count, 0);
+    assert.equal(log.mock.callCount(), 1);
+    f.modes.delete(f.other.threadId);
+    f.advance(f.interval / 2);
+    assert.equal((await f.status(f.other)).status, "running");
+    assert.equal((await f.health()).available, true);
+    f.advance(f.interval / 2);
+    await assert.rejects(f.status(), unclear);
+    assert.equal(f.store.prepare("SELECT paired_at FROM t3_bridge_thread_absence").get()?.paired_at, null,
+      "a 404 from the outage cannot start a new pair");
+  });
+
+  await t.test("an archive with stale active work needs the same evidence and cancellation refuses immediately", async (t) => {
+    const f = await fixture(t);
+    f.modes.set(f.first.threadId, "archived");
+    await assert.rejects(f.status(), unclear);
+    await assert.rejects(f.next.cancel(f.first), permanent);
+    f.advance(f.interval / 2);
+    await f.health();
+    f.advance(f.interval / 2);
+    await assert.rejects(f.status(), unclear);
+    await f.health();
+    assert.equal((await f.status()).goneConfirmed, true);
+    assert.equal((await f.next.cancel(f.first)).workerProcess, "unchecked");
+  });
+
+  for (const minutes of [5, 8]) {
+    await t.test(`a five-minute schedule settles absence at minute ${2 * minutes} with ${minutes}-minute sweeps`, async (t) => {
+      const f = await fixture(t, 5 * 60_000);
+      const sweep = minutes * 60_000;
+      f.modes.set(f.first.threadId, "missing");
+      f.modes.set(f.other.threadId, "missing");
+      await assert.rejects(f.status(), unclear);
+      f.advance(3 * 60_000);
+      assert.equal((await f.health()).available, true);
+      f.advance(sweep - 3 * 60_000);
+      await assert.rejects(f.status(), unclear);
+      f.advance(3 * 60_000);
+      assert.equal((await f.health()).available, true);
+      f.advance(sweep - 3 * 60_000);
+      assert.equal((await f.status()).goneConfirmed, true);
+    });
+  }
+
+  await t.test("an intervening 200 resets absence on the irregular 0, 8, 16 minute cadence", async (t) => {
+    const f = await fixture(t, 5 * 60_000);
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.status(), unclear);
+    f.advance(3 * 60_000);
+    await f.health();
+    f.advance(5 * 60_000);
+    f.modes.delete(f.first.threadId);
+    assert.equal((await f.status()).status, "running");
+    f.advance(3 * 60_000);
+    await f.health();
+    f.advance(5 * 60_000);
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.status(), unclear);
+    await f.health();
+    await assert.rejects(f.status(), unclear);
+  });
+
+  await t.test("a replacement instance cannot consume an already verified pair on a single-worker host", async (t) => {
+    const f = await fixture(t);
+    const log = t.mock.method(console, "error", () => {});
+    f.store.exec("DELETE FROM t3_bridge_launch WHERE launch_key <> 'first'");
+    f.modes.set(f.first.threadId, "missing");
+    await assert.rejects(f.status(), unclear);
+    f.advance(f.interval / 2);
+    await f.health();
+    f.advance(f.interval / 2);
+    await assert.rejects(f.status(), unclear);
+    await f.health();
+    f.changeIdentity();
+    const restart = f.restart();
+    await assert.rejects(f.status(f.first, restart), unclear);
+    const health = await restart.health();
+    assert.equal(health.available, false);
+    assert.equal(health.warning, "identity_changed");
+    assert.equal(log.mock.callCount(), 1);
+    assert.equal(f.store.prepare("SELECT terminal_run FROM t3_bridge_launch").get()?.terminal_run, null);
+  });
 });
 
 test("relay verification uses a bounded parallel pool and abandons unverified relays at its deadline", async (t) => {
@@ -471,6 +818,7 @@ test("bridge recovery, report isolation, and cancellation across connections", a
   const runId = "native-run";
 
   t.mock.method(globalThis, "fetch", (url: URL) => {
+    if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId: "test-environment" });
     if (url.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
     assert.equal(decodeURIComponent(url.pathname), `/api/orchestration/threads/${threadId}`);
     if (!includeRun) return Response.json({}, { status: 404 });

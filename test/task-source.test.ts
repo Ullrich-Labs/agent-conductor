@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
+import ts from "typescript";
 import {
-  addDependency, findCardBySource, getCard, getProject, insertCard, insertProject, listCardHistory,
-  listProjectCards, openDatabase, reserveRun, setCardExternalLink, setCardPullRequest, setCardStage, setPublication, transitionRun, type Db,
+  addDependency, addFinding, findCardBySource, getCard, getProject, insertCard, insertProject, listCardHistory, listFindings,
+  listProjectCards, openDatabase, putSecret, reserveRun, setCardExternalLink, setCardPullRequest, setCardStage, setPublication, transitionRun, type Db,
 } from "../src/db/index.ts";
 import {
-  GitHubRateLimitError, GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskSource,
+  GitHubRateLimitError, GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskCursor, type TaskSource,
 } from "../src/task-source/index.ts";
 
 import { applyFact, applyTaskFact } from "../src/loop/facts.ts";
 import { callPort } from "../src/loop/call.ts";
 import { systemClock } from "../src/loop/index.ts";
 import { defaultPolicy } from "../src/engine/index.ts";
+import { CONNECTIONS } from "../src/server/settings-data.ts";
+import { storedTaskSource } from "../src/server/task-source.ts";
+import type { CaptureTaskPull, TaskPullHead } from "../src/task-source/source.ts";
 
 const repo = "example/widgets";
 const issuesPath = `/repos/${repo}/issues`;
@@ -24,7 +29,8 @@ function issue(number: number, changes: Record<string, unknown> = {}): Record<st
   return {
     id: 1000 + number, node_id: `synthetic-${number}`, number, title: `Issue ${number}`,
     html_url: `https://github.com/${repo}/issues/${number}`,
-    state: "open", body: "Original description", updated_at: new Date(start).toISOString(),
+    state: "open", body: "Original description", created_at: new Date(start + number * 1_000).toISOString(),
+    updated_at: new Date(start).toISOString(),
     labels: [{ id: 1, name: "size:m", color: "111111" }, { id: 2, name: "risk:high", color: "222222" }],
     ...changes,
   };
@@ -58,6 +64,155 @@ function setup(t: TestContext): { db: Db; project: number } {
   const project = insertProject(db, { name: "Widgets", repo }, start);
   return { db, project };
 }
+
+test("GitHub wire-format pull request heads are read only where they are recorded", () => {
+  const src = new URL("../src/", import.meta.url);
+  const keys = new Set(["head", "headRef", "headRefOid"]);
+  const bypasses: string[] = [];
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" }).filter((path) => /\.[cm]?[jt]sx?$/.test(path))) {
+    const source = ts.createSourceFile(file, readFileSync(new URL(file, src), "utf8"), ts.ScriptTarget.Latest, true);
+    const visit = (node: ts.Node) => {
+      if (file === "task-source/github.ts" && ts.isFunctionDeclaration(node) && node.name?.text === "recordPullHead") return;
+      const name = ts.isPropertyAccessExpression(node) ? node.name
+        : ts.isElementAccessExpression(node) ? node.argumentExpression
+        : ts.isBindingElement(node) ? node.propertyName ?? node.name
+        : undefined;
+      if (name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && keys.has(name.text)) {
+        const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
+        bypasses.push(`${file}:${line + 1}`);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  assert.deepEqual(bypasses, []);
+});
+
+test("per-PR capture checks project revisions without loading the cached payloads", async (t) => {
+  const { db, project } = setup(t);
+  let capturing = false;
+  const revisionRows: string[][] = [];
+  const observedDb = new Proxy(db, {
+    get(target, key, receiver) {
+      if (key !== "prepare") return Reflect.get(target, key, receiver);
+      return (sql: string) => {
+        const statement = target.prepare(sql);
+        return new Proxy(statement, {
+          get(target, key, receiver) {
+            if (key !== "get" || !/\bFROM project\b/i.test(sql)) {
+              const value: unknown = Reflect.get(target, key, receiver);
+              return typeof value === "function" ? value.bind(target) : value;
+            }
+            return (...args: Parameters<typeof statement.get>) => {
+              const row = statement.get(...args);
+              if (capturing && row) revisionRows.push(Object.keys(row));
+              return row;
+            };
+          },
+        });
+      };
+    },
+  });
+  await syncProjectTasks(observedDb, project, {
+    async readChanges(_repo, _cursor, _targets, _signal, _remainingMs, _poll, capturePull) {
+      capturing = true;
+      try {
+        const record = capturePull!(1);
+        record({ number: 1, state: "open", headSha });
+      } finally {
+        capturing = false;
+      }
+      return { cursor: { since: null, validators: {} }, issues: [], unavailable: [], pullRequests: [] };
+    },
+  }, { at: start, applyFact: () => undefined });
+  assert.equal(revisionRows.length, 2);
+  for (const columns of revisionRows) assert.ok(!columns.includes("task_cursor"), "per-PR revision check selected the cursor");
+});
+
+test("GitHub PR reads publish every valid head before the next request", async (t) => {
+  for (const { name, stored, dedicatedLane } of [
+    { name: "direct, combined poll", stored: false, dedicatedLane: false },
+    { name: "direct, pull poll", stored: false, dedicatedLane: true },
+    { name: "stored credential, pull poll", stored: true, dedicatedLane: true },
+  ]) {
+    await t.test(name, async (t) => {
+      const { db } = setup(t);
+      const changedHead = "b".repeat(40);
+      const replacementPath = `/commits/${headSha}/pulls`;
+      const targets = {
+        ...noTargets, pullRequests: [1, 2, 3, 4], reportedPullRequests: [{ number: 1, commit: headSha }],
+        headCommits: [headSha],
+      };
+      const trace: (string | TaskPullHead)[] = [];
+      const expected: (string | TaskPullHead)[] = [];
+      const reads: (number | string)[] = [];
+      const open = (number: number, sha: string) => ({ number, state: "open" as const, headSha: sha });
+      let round = 0;
+      const fetcher: typeof fetch = async (input, request) => {
+        const url = new URL(String(input));
+        if (url.pathname === issuesPath) return Response.json([]);
+        const sha = round === 0 ? headSha : changedHead;
+        if (url.pathname.endsWith(`/compare/${headSha}...${changedHead}`)) {
+          trace.push("compare");
+          expected.push("compare");
+          return Response.json({ status: "ahead", merge_base_commit: { sha: headSha } });
+        }
+        if (url.pathname.endsWith(replacementPath)) {
+          const page = url.searchParams.get("page") ?? "1";
+          reads.push(`page ${page}`);
+          trace.push(`page ${page}`);
+          expected.push("capture page", `page ${page}`);
+          switch (page) {
+            case "1":
+              expected.push(open(7, sha), { number: 8, state: null, headSha: sha });
+              return Response.json([{ number: 7, state: "open", head: { sha } }, { number: 8, state: "closed", head: { sha } }], {
+                headers: { link: '<?page=2>; rel="next"' },
+              });
+            case "2":
+              expected.push({ number: 9, state: "merged", headSha: sha });
+              return Response.json([{ number: 9, state: "closed", merged: true, head: { sha } }], {
+                headers: { link: `</repositories/55${replacementPath}?page=3>; rel="next"` },
+              });
+            case "3":
+              expected.push(open(10, sha));
+              return Response.json([{ number: 10, state: "open", head: { sha } }]);
+          }
+        }
+        const number = Number(url.pathname.split("/").at(-1));
+        assert.ok(targets.pullRequests.includes(number) && url.pathname.endsWith(`/pulls/${number}`));
+        reads.push(number);
+        trace.push(`fetch ${number}`);
+        expected.push(`capture ${number}`, `fetch ${number}`);
+        if (number === 3 && round === 2) {
+          assert.equal(new Headers(request?.headers).get("if-none-match"), `"${changedHead}"`);
+          expected.push(open(number, changedHead));
+          return new Response(null, { status: 304 });
+        }
+        const state = number === 4 ? null : "open";
+        expected.push({ number, state, headSha: sha });
+        return Response.json({ number, state, head: { sha } }, { headers: { etag: `"${sha}"` } });
+      };
+      const key = CONNECTIONS[0].secretName;
+      if (stored) putSecret(db, { name: key, key_version: 1, ciphertext: Buffer.alloc(32), nonce: Buffer.alloc(12) }, start, null);
+      const source = stored
+        ? storedTaskSource(db, { useStored: (_name, use) => use(Buffer.from(bearer)) }, fetcher)
+        : new GitHubTaskSource(bearer, { fetch: fetcher });
+      const capture: CaptureTaskPull = (number) => {
+        trace.push(`capture ${number ?? "page"}`);
+        return (pull) => { trace.push(pull); };
+      };
+      let cursor: TaskCursor | null = null;
+      const poll = dedicatedLane ? { lane: "pulls" as const, intervalMs: 1_000 } : undefined;
+      for (round = 0; round < 3; round++) {
+        trace.length = expected.length = reads.length = 0;
+        const batch = await source.readChanges(repo, cursor, targets, undefined, undefined, poll, capture);
+        assert.deepEqual(reads, [1, 2, 3, 4, "page 1", "page 2", "page 3"]);
+        assert.deepEqual(trace, expected, "each response publishes its heads before the next request");
+        cursor = batch.cursor;
+      }
+    });
+  }
+});
 
 test("follows API pagination and skips pull requests and malformed issue rows", async () => {
   const { source, requests } = fakeGitHub((url) => {
@@ -138,6 +293,128 @@ test("rejects malformed list envelopes, failed later pages, and pagination off t
   }));
   await assert.rejects(offOrigin.source.readChanges(repo, null, noTargets), /invalid pagination link/);
   assert.equal(offOrigin.requests.length, 1);
+});
+
+test("an issue lane checkpoints the next page without advancing its watermark past unread issues", async (t) => {
+  const { db, project } = setup(t);
+  const pages: number[] = [];
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname !== issuesPath) return Response.json(issue(Number(url.pathname.split("/").at(-1))));
+    const page = Number(url.searchParams.get("page") ?? 1);
+    pages.push(page);
+    const headers: Record<string, string> = page < 8 ? { link: `<?page=${page + 1}>; rel="next"` } : {};
+    return Response.json([issue(page)], { headers });
+  });
+  const sync = () => syncProjectTasks(db, project, {
+    readChanges: (repo, cursor, targets) => source.readChanges(repo, cursor, targets, undefined, () => 1_000,
+      { lane: "issues", intervalMs: 300_000 }),
+  }, { at: start });
+  await sync();
+  assert.deepEqual(pages, [1, 2, 3, 4, 5]);
+  assert.equal(listProjectCards(db, project).length, 5);
+  assert.equal(JSON.parse(getProject(db, project)!.task_cursor!).since, null);
+  await sync();
+  assert.equal(listProjectCards(db, project).length, 7);
+  assert.equal(JSON.parse(getProject(db, project)!.task_cursor!).since, null);
+  await sync();
+  assert.equal(pages.at(-1), 8);
+  assert.equal(listProjectCards(db, project).length, 8);
+  const cursor = JSON.parse(getProject(db, project)!.task_cursor!);
+  assert.equal(cursor.since, start);
+  assert.equal(cursor.issuePage, undefined);
+});
+
+test("a creation-time tie spanning three poll budgets resumes its saved page and reaches later issues", async () => {
+  const tieTime = new Date(start).toISOString();
+  const later = new Date(start + 60_000).toISOString();
+  let requests = 0;
+  const rows = Array.from({ length: 1_600 }, (_, index) => issue(index + 1, { created_at: index < 1_500 ? tieTime : later }));
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === `${issuesPath}/1601`) return Response.json({}, { status: 503 });
+    requests++;
+    const page = Number(url.searchParams.get("page") ?? 1);
+    return Response.json(rows.slice((page - 1) * 100, page * 100),
+      { headers: page < 16 ? { link: `<?page=${page + 1}>; rel="next"` } : undefined });
+  });
+  let cursor: TaskCursor | null = null;
+  const seen = new Set<number>();
+  let completed = false;
+  for (let poll = 0; poll < 8; poll++) {
+    const previous = cursor?.issuePage;
+    requests = 0;
+    const next = await source.readChanges(repo, cursor, { ...noTargets, issues: [1601] }, undefined, undefined,
+      { lane: "issues", intervalMs: 30_000 });
+    cursor = next.cursor;
+    assert.ok(requests <= 5, "the request budget includes replayed pages");
+    assert.equal(cursor.nextIssue, 1601, "a failed tracked issue cannot discard progress through the tie");
+    for (const { number } of next.issues) seen.add(number);
+    if (!cursor.issuePage) {
+      completed = true;
+      break;
+    }
+    assert.equal(cursor.since, null);
+    assert.notEqual(cursor.issuePage.forward ?? cursor.issuePage.anchor, previous?.forward ?? previous?.anchor);
+  }
+  assert.ok(completed, "the overlap and new pages finish within the poll bound");
+  assert.equal(seen.size, 1_600);
+  assert.ok(seen.has(1_600));
+});
+
+for (const change of ["editing", "deleting"] as const) test(`${change} a scanned issue does not skip unread issue 501`, async () => {
+  const rows = Array.from({ length: 700 }, (_, index) => issue(index + 1, {
+    created_at: new Date(start + index * 1_000).toISOString(),
+    updated_at: new Date(start + index * 1_000).toISOString(),
+  }));
+  const { source } = fakeGitHub((url) => {
+    const sortField = url.searchParams.get("sort") === "created" ? "created_at" : "updated_at";
+    const since = url.searchParams.get("since");
+    const ordered = rows.filter((row) => since === null || String(row.updated_at) >= since)
+      .sort((a, b) => String(a[sortField]).localeCompare(String(b[sortField])));
+    const page = Number(url.searchParams.get("page") ?? 1);
+    const next = new URL(url);
+    next.searchParams.set("page", String(page + 1));
+    const headers = page * 100 < ordered.length ? { link: `<${next.href}>; rel="next"` } : undefined;
+    return Response.json(ordered.slice((page - 1) * 100, page * 100), { headers });
+  });
+  const poll = { lane: "issues", intervalMs: 30_000 } as const;
+  const initial = await source.readChanges(repo, null, noTargets, undefined, undefined, poll);
+  assert.equal(initial.cursor.since, null);
+  assert.equal(initial.issues.at(-1)?.number, 500);
+  if (change === "editing") rows[0]!.updated_at = at(59);
+  else rows.shift();
+  const remainder = await source.readChanges(repo, initial.cursor, noTargets, undefined, undefined, poll);
+  assert.equal(remainder.issues[0]?.number, 501);
+  assert.equal(new Set([...initial.issues, ...remainder.issues].map(({ number }) => number)).size, 700);
+  assert.equal(remainder.cursor.issuePage, undefined);
+  const rescanned = await source.readChanges(repo, remainder.cursor, noTargets, undefined, undefined, poll);
+  if (change === "editing") assert.equal(rescanned.issues.find(({ number }) => number === 1)?.updatedAt, Date.parse(at(59)));
+  else assert.equal(rescanned.issues[0]?.number, 2);
+});
+
+test("a deleted issue and reversed creation-time ties preserve unseen members of the checkpoint", async () => {
+  const sharedTime = new Date(start + 499_000).toISOString();
+  const rows = Array.from({ length: 700 }, (_, index) => issue(index + 1, {
+    created_at: index === 500 ? sharedTime : new Date(start + index * 1_000).toISOString(),
+  }));
+  const { source } = fakeGitHub((url) => {
+    const ordered = [...rows].sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || Number(b.number) - Number(a.number));
+    const page = Number(url.searchParams.get("page") ?? 1);
+    const next = new URL(url);
+    next.searchParams.set("page", String(page + 1));
+    const headers = page * 100 < ordered.length ? { link: `<${next.href}>; rel="next"` } : undefined;
+    return Response.json(ordered.slice((page - 1) * 100, page * 100), { headers });
+  });
+  const lane = { lane: "issues", intervalMs: 30_000 } as const;
+  const first = await source.readChanges(repo, null, noTargets, undefined, undefined, lane);
+  assert.equal(first.issues.at(-1)?.number, 501);
+  assert.equal(first.cursor.since, null);
+  assert.deepEqual(first.cursor.issuePage?.boundary.numbers, [501]);
+  rows.shift();
+  const rest = await source.readChanges(repo, first.cursor, noTargets, undefined, undefined, lane);
+  assert.equal(rest.issues[0]?.number, 500);
+  assert.equal(rest.issues.some(({ number }) => number === 501), false);
+  assert.equal(new Set([...first.issues, ...rest.issues].map(({ number }) => number)).size, 700);
+  assert.equal(rest.cursor.issuePage, undefined);
 });
 
 test("posts comments, changes one label at a time, and writes issue state", async () => {
@@ -660,25 +937,31 @@ test("E30: a hanging compare fits inside the poll budget and commits healthy obs
     return new Promise<Response>(() => {});
   };
   const pollTimeout = 750;
-  const sync = (source: GitHubTaskSource) => syncProjectTasks(db, project, {
+  db.exec(`CREATE TRIGGER test_extra_cursor_revision AFTER UPDATE OF task_cursor ON project
+    BEGIN UPDATE project SET task_sync_revision = task_sync_revision + 2 WHERE id = NEW.id; END`);
+  const sync = (source: GitHubTaskSource, rollback = false) => syncProjectTasks(db, project, {
     readChanges(repo, cursor, targets) {
       const deadline = systemClock.now() + pollTimeout;
       return callPort(systemClock, pollTimeout, new AbortController().signal, (signal) =>
         source.readChanges(repo, cursor, targets, signal, () => deadline - systemClock.now()));
     },
-  }, { at: time, applyFact: (fact) => applyTaskFact(db, fact, time, policy) });
+  }, { at: time, applyFact: (fact) => {
+    if (rollback) throw new Error("test observation rollback");
+    return applyTaskFact(db, fact, time, policy);
+  } });
 
-  await sync(fakeGitHub(route, () => time).source);
+  await assert.rejects(sync(fakeGitHub(route, () => time).source, true), /test observation rollback/);
   assert.equal(comparisons, 1);
   assert.ok(requestSignal?.aborted, "the compare's own timer aborts the request");
-  assert.equal(getCard(db, healthy)?.head_sha, healthyHead);
-  assert.equal(getCard(db, healthy)?.title, `Changed at ${time}`);
+  assert.equal(getCard(db, healthy)?.head_sha, reported);
+  assert.equal(getCard(db, healthy)?.title, "Old title");
   assert.equal(getCard(db, waiting)?.pr_number, null);
 
   time += 300_000;
   // A fresh source has no process-local state, so only the committed cursor can suppress the compare.
   await sync(fakeGitHub(route, () => time).source);
   assert.equal(comparisons, 1);
+  assert.equal(getCard(db, healthy)?.head_sha, healthyHead);
   assert.equal(getCard(db, healthy)?.title, `Changed at ${time}`);
 });
 
@@ -702,6 +985,109 @@ test("E30: backoff is armed before a compare can lose its poll", async () => {
   assert.equal(next.reportedPullRequests?.[0]?.containsCommit, false);
 });
 
+test("only a new published PR head containing a reported fix closes its findings", async (t) => {
+  const { db, project } = setup(t);
+  const policy = defaultPolicy("test");
+  const base = "1".repeat(40);
+  const fix = "2".repeat(40);
+  const head = "3".repeat(40);
+  const card = insertCard(db, { project_id: project, source_key: "1", title: "Report a fix", url: `https://github.com/${repo}/issues/1` }, start, "test");
+  setCardStage(db, card, { stage: "fix", waiting_on: "merge", at: start, actor: "test" });
+  setCardPullRequest(db, card, { pr_number: 7, head_sha: base });
+  const review = reserveRun(db, { card_id: card, kind: "review", deadline_at: start }, start);
+  transitionRun(db, review.id, "starting", start, "test");
+  transitionRun(db, review.id, "succeeded", start, "test");
+  const finding = addFinding(db, { run_id: review.id, severity: "major", title: "Fix the input" }, start);
+  const run = reserveRun(db, { card_id: card, kind: "fix", base_sha: base, deadline_at: start }, start);
+  transitionRun(db, run.id, "starting", start, "test");
+  transitionRun(db, run.id, "running", start, "test");
+  const { launch_key } = run;
+  assert.equal(applyFact(db, { type: "RunReported", card_id: card, launch_key,
+    result: { head_sha: fix, addressed: [finding] } }, start, policy, "agent").reason, "applied");
+  let contains = false;
+  let descendsFromBase = false;
+  let malformed = true;
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === issuesPath) return Response.json([issue(1)]);
+    if (url.pathname.endsWith("/pulls/7")) {
+      return Response.json({ number: 7, state: "open", head: malformed ? {} : { sha: head } });
+    }
+    if (url.pathname.endsWith(`/compare/${base}...${fix}`)) {
+      return Response.json({ status: descendsFromBase ? "ahead" : "behind", merge_base_commit: { sha: descendsFromBase ? base : fix } });
+    }
+    assert.ok(url.pathname.endsWith(`/compare/${fix}...${head}`));
+    return Response.json({ status: contains ? "ahead" : "diverged", merge_base_commit: { sha: fix } });
+  });
+  const sync = () => syncProjectTasks(db, project, source, { at: start, applyFact: (fact) => applyTaskFact(db, fact, start, policy) });
+  await sync();
+  await sync();
+  assert.equal(getCard(db, card)?.task_pull_request, null, "malformed responses are not explicit misses");
+  malformed = false;
+  await sync();
+  assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, null);
+  assert.equal(getCard(db, card)?.stage, "fix");
+  contains = true;
+  await sync();
+  assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, null, "an older commit was already on the PR");
+  assert.equal(getCard(db, card)?.stage, "fix");
+  descendsFromBase = true;
+  await sync();
+  assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, run.id);
+  assert.equal(getCard(db, card)?.stage, "review");
+  assert.equal(getCard(db, card)?.head_sha, head);
+});
+
+test("a 503 on the first merged ancestry check keeps the fix pending until GitHub verifies it", async (t) => {
+  const { db, project } = setup(t);
+  const policy = defaultPolicy("test");
+  policy.deadlines.unknown = 60_000;
+  const base = "1".repeat(40);
+  const fix = "2".repeat(40);
+  const head = "3".repeat(40);
+  const card = insertCard(db, { project_id: project, source_key: "1", title: "Merge a fix", url: `https://github.com/${repo}/issues/1` }, start, "test");
+  setCardStage(db, card, { stage: "fix", waiting_on: "merge", at: start, actor: "test" });
+  setCardPullRequest(db, card, { pr_number: 7, head_sha: base });
+  const review = reserveRun(db, { card_id: card, kind: "review", deadline_at: start }, start);
+  transitionRun(db, review.id, "starting", start, "test");
+  transitionRun(db, review.id, "succeeded", start, "test");
+  const finding = addFinding(db, { run_id: review.id, severity: "major", title: "Validate the input" }, start);
+  const run = reserveRun(db, { card_id: card, kind: "fix", base_sha: base, deadline_at: start }, start);
+  transitionRun(db, run.id, "starting", start, "test");
+  transitionRun(db, run.id, "running", start, "test");
+  const { launch_key } = run;
+  assert.equal(applyFact(db, { type: "RunReported", card_id: card, launch_key,
+    result: { head_sha: fix, addressed: [finding] } }, start, policy, "agent").reason, "applied");
+  let time = start;
+  let baseChecks = 0;
+  const { source } = fakeGitHub((url) => {
+    if (url.pathname === issuesPath) return Response.json([issue(1)]);
+    if (url.pathname.endsWith("/pulls/7")) return Response.json({ number: 7, state: "closed", merged: true, head: { sha: head } });
+    if (url.pathname.endsWith(`/compare/${base}...${fix}`)) {
+      return ++baseChecks === 1 ? new Response(null, { status: 503 })
+        : Response.json({ status: "ahead", merge_base_commit: { sha: base } });
+    }
+    assert.ok(url.pathname.endsWith(`/compare/${fix}...${head}`));
+    return Response.json({ status: "ahead", merge_base_commit: { sha: fix } });
+  }, () => time);
+  const sync = () => syncProjectTasks(db, project, source, { at: time, applyFact: (fact) => applyTaskFact(db, fact, time, policy) });
+  await sync();
+  assert.equal(getCard(db, card)?.stage, "fix");
+  assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, null);
+  time += 60_000;
+  assert.equal(applyFact(db, { type: "PublicationDeadlinePassed", card_id: card, run_id: run.id, deadline_at: time },
+    time, policy, "engine").reason, "applied");
+  await sync();
+  assert.equal(baseChecks, 1);
+  assert.ok(db.prepare("SELECT 1 FROM needs_owner WHERE kind = 'fix_not_published' AND resolved_at IS NULL").get());
+  time += 10 * 60_000;
+  await sync();
+  assert.equal(baseChecks, 2);
+  assert.equal(getCard(db, card)?.stage, "done");
+  assert.equal(getCard(db, card)?.publication_run_id, null);
+  assert.equal(listFindings(db, review.id)[0]?.fixed_by_run_id, run.id);
+  assert.equal(db.prepare("SELECT 1 FROM needs_owner WHERE kind = 'fix_not_published' AND resolved_at IS NULL").get(), undefined);
+});
+
 test("E29: a single PR miss preserves the active approval path and only consecutive misses invalidate", async (t) => {
   const { db, project } = setup(t);
   const policy = defaultPolicy("test");
@@ -715,17 +1101,22 @@ test("E29: a single PR miss preserves the active approval path and only consecut
 
   let status = 200;
   let time = start;
-  const { source } = fakeGitHub((url) => {
+  const route: Route = (url) => {
     if (url.pathname === issuesPath) return Response.json([issue(1)]);
     assert.ok(url.pathname.endsWith("/pulls/7"), url.pathname);
     return status === 404 ? new Response(null, { status }) : Response.json({ number: 7, state: "open", head: { sha } });
-  });
+  };
+  let source = fakeGitHub(route, () => time).source;
   const sync = () => syncProjectTasks(db, project, source, {
     at: ++time, applyFact: (fact) => applyTaskFact(db, fact, time, policy),
   });
   await sync();
   status = 404;
   assert.ok(!(await sync()).some(({ fact }) => fact.kind === "PullRequestObserved"));
+  assert.equal(getCard(db, card)?.task_pull_request, JSON.stringify([7, "open", sha]));
+  time += 15 * 60_000 + 1;
+  source = fakeGitHub(route, () => time).source;
+  assert.ok(!(await sync()).some(({ fact }) => fact.kind === "PullRequestObserved"), "a miss expires across a restart");
   assert.equal(getCard(db, card)?.task_pull_request, JSON.stringify([7, "open", sha]));
   const { launch_key } = run;
   assert.equal(applyFact(db, {
@@ -743,4 +1134,19 @@ test("E29: a single PR miss preserves the active approval path and only consecut
   const second = await sync();
   assert.ok(second.some(({ fact }) => fact.kind === "PullRequestObserved" && fact.state === "missing"));
   assert.equal(getCard(db, card)?.task_pull_request, JSON.stringify([7, "missing", null]));
+});
+
+test("PR miss expiry is derived from the configured poll interval", async () => {
+  const intervalMs = 20 * 60_000;
+  const poll = { lane: "pulls", intervalMs } as const;
+  let now = start;
+  const { source } = fakeGitHub(() => new Response(null, { status: 404 }), () => now);
+  const targets = { issues: [], pullRequests: [7] };
+  const first = await source.readChanges(repo, null, targets, undefined, undefined, poll);
+  now += 2.5 * intervalMs;
+  const withinWindow = await source.readChanges(repo, first.cursor, targets, undefined, undefined, poll);
+  assert.deepEqual(withinWindow.missingPullRequests, [7]);
+  now += 3 * intervalMs + 1;
+  const stale = await source.readChanges(repo, withinWindow.cursor, targets, undefined, undefined, poll);
+  assert.deepEqual(stale.missingPullRequests, []);
 });

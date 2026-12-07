@@ -1,5 +1,8 @@
 import type { AgentReport } from "./report-schema.ts";
 
+export const DEFAULT_SAFETY_INTERVAL_MS = 5 * 60_000;
+export type RuntimeStatusCheck = { readonly safetyIntervalMs: number } | "recovery";
+
 export interface RuntimeHandle {
   /** One logical run, even when a later run reuses its thread. Safe to persist. */
   readonly reference: string;
@@ -23,11 +26,14 @@ export interface RuntimeStart {
 }
 
 export type RuntimeStatus = "queued" | "running" | "idle" | "errored" | "gone";
+export type RuntimeIdentityState = "unpaired" | "paired" | "mismatch";
 
 export interface RuntimeObservation {
   /** Stable across reads of the same occurrence, distinct when a later occurrence returns to this status. */
   readonly id: string;
   readonly status: RuntimeStatus;
+  /** Termination evidence required before the loop can release the run's slot. */
+  readonly goneConfirmed?: boolean;
 }
 
 export interface RuntimeRun {
@@ -44,6 +50,8 @@ export interface RuntimeHealth {
   readonly available: boolean;
   /** Whether this runtime is configured to obtain worker-stop evidence. */
   readonly cancelConfirmation?: "configured" | "unchecked";
+  readonly warning?: "missing_threads" | "identity_changed";
+  readonly identityState?: RuntimeIdentityState;
 }
 
 export type ReportReader = (launchKey: string) => AgentReport | undefined;
@@ -54,10 +62,10 @@ export interface AgentRuntime {
   /** Resume a stored start that demonstrably has not been sent. Otherwise leave reconciliation to lookup. */
   recoverPendingStart?(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle | undefined>;
   /** Retrying an outbox dedupe key delivers at most one message to this run. */
-  send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal): Promise<void>;
+  send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]): Promise<void>;
   /** False means the runtime can rule out acceptance, including a still-pending send. */
   wasSent(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
-  status(handle: RuntimeHandle, signal?: AbortSignal): Promise<RuntimeObservation>;
+  status(handle: RuntimeHandle, signal?: AbortSignal, check?: RuntimeStatusCheck): Promise<RuntimeObservation>;
   /** The explicit agent report, if accepted by the app. */
   result(handle: RuntimeHandle): Promise<AgentReport | undefined>;
   /** Idempotent stop of this logical run. Only `workerProcess: "stopped"` confirms worker termination. */

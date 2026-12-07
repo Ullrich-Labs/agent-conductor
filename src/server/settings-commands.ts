@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { createKeyStore, RequestContext } from "../auth/index.ts";
 import {
-  addHostWithSlots, editHostSlots, editProject, enqueueOutbox, getHost, getOutbox, getProject, getSecretRevision, insertProject,
-  listActiveSlots, listHosts, listOpenLeases, listProjects, moveOutbox, recordEvent, setHostEnabled,
-  setHostState, writeSettingValue, type Db,
+  addHostWithSlots, editHostSlots, editProject, enqueueOutbox, getHost, getOutbox, getProject, getSecretRevision, getSettingValue, insertProject,
+  listActiveSlots, listHosts, listOpenLeases, listProjects, moveOutbox, recordAudit, recordEvent, run, setHostEnabled,
+  setHostRuntimeHealth, writeSettingValue, type Db,
 } from "../db/index.ts";
 import { SLOT_ROLES, ROLE_COMMANDS, ROLE_DENIED, type Choices, type CommandName, type RulesDefaults, type SlotRole } from "../settings/contract.ts";
 import { projectName } from "../settings/projection.ts";
-import { isId, refuse } from "./command-error.ts";
-import { CONNECTIONS, projectRulesKey, readSettingsTests, type TestOutcome, type TestRequest } from "./settings-data.ts";
+import { CommandRefusal, isId, refuse } from "./command-error.ts";
+import { CONNECTIONS, projectRulesKey, readSettingsTests, TEST_TIMEOUT_MS, type TestOutcome, type TestRequest } from "./settings-data.ts";
 
 type Body = Record<string, unknown>;
 const COMMAND_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -16,6 +16,9 @@ const REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
 const SERVER_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const COMMAND_NAMES = ROLE_COMMANDS.admin;
 const NOTHING = "Nothing changed.";
+const PAIR_COOLDOWN_MS = 30_000;
+const PAIR_DAILY_LIMIT = 5;
+const UTC_DAY_MS = 86_400_000;
 
 export function settingsCommandId(body: Body): string | undefined {
   if (body.commandId === undefined) return;
@@ -95,7 +98,7 @@ function availableProjectName(repo: string, used: ReadonlySet<string>): string {
   return `${repo} (${suffix})`;
 }
 
-function startTest(db: Db, body: Body, at: number, commandId: string | undefined): void {
+function startTest(db: Db, body: Body, at: number, commandId: string | undefined, pairing?: TestRequest["pairing"]): void {
   const { target, id } = body;
   let keyRevision: number | null = null;
   if (target === "connection") {
@@ -113,15 +116,30 @@ function startTest(db: Db, body: Body, at: number, commandId: string | undefined
   }
   const latest = readSettingsTests(db)(target, id as string | number)?.latest;
   if (latest && latest.sent_at === null) refuse(409, "A test is running.");
-  const request: TestRequest = { target, id: id as string | number, keyRevision, commandId };
+  const request: TestRequest = { target, id: id as string | number, keyRevision, commandId, ...(pairing && { pairing }) };
   enqueueOutbox(db, { kind: "settings_test", dedupe_key: `settings-test:${randomUUID()}`, payload: request }, at);
+}
+
+function limitPairing(db: Db, scope: string, at: number): CommandRefusal | undefined {
+  const day = Math.floor(at / UTC_DAY_MS);
+  const setting = `runtime.pairing_limit:${scope}`;
+  const usage = getSettingValue<{ day: number; accepted: number; lastAcceptedAt: number; refused: number }>(db, setting);
+  const usedToday = usage?.day === day ? usage.accepted : 0;
+  const message = usedToday >= PAIR_DAILY_LIMIT ? "This environment reached its daily pairing limit. Try again tomorrow (UTC)."
+    : usage && at - usage.lastAcceptedAt < PAIR_COOLDOWN_MS ? "Wait 30 seconds between pairing attempts for this environment." : undefined;
+  if (usage && message) {
+    writeSettingValue(db, setting, { ...usage, refused: usage.refused + 1 }, at, null);
+    return new CommandRefusal(429, message);
+  }
+  writeSettingValue(db, setting, { lastAcceptedAt: at, day, accepted: usedToday + 1, refused: usage?.refused ?? 0 }, at, null);
 }
 
 /** The caller holds the write transaction from authorization through validation, writes and publication. */
 export function settingsCommand(db: Db, context: RequestContext, body: Body, current: {
   projects: { id: number; rules: RulesDefaults }[];
 }, choices: Choices, keyStore: ReturnType<typeof createKeyStore> | undefined, at: number,
-commandId: string | undefined, hostChanged?: (id: number, enabled: boolean) => void): void {
+commandId: string | undefined, hostChanged?: (id: number, enabled: boolean) => void,
+pairing?: { scope(hostId: number): string | undefined; issuer: string }): CommandRefusal | void {
   const actor = context.require("viewer");
   const name = body.command as CommandName;
   if (typeof name !== "string" || !COMMAND_NAMES.has(name)) refuse(400, "Unknown command.");
@@ -131,6 +149,17 @@ commandId: string | undefined, hostChanged?: (id: number, enabled: boolean) => v
   const by = actor.userId;
   switch (name) {
     case "test": startTest(db, body, at, commandId); return;
+    case "server.pair": {
+      const host = isId(body.id) ? getHost(db, body.id) : undefined;
+      if (!host) refuse(400, "No server with that id.");
+      const scope = pairing?.scope(host.id);
+      if (!pairing || !scope) refuse(409, "Configure a runtime before pairing this server.");
+      const limited = limitPairing(db, scope, at);
+      if (limited) return limited;
+      const reason = host.runtime_identity_state && host.runtime_identity_state !== "unpaired" ? "replace_identity" : "initial_pairing";
+      startTest(db, { target: "server", id: host.id }, at, commandId, { by, reason, issuer: pairing.issuer });
+      return;
+    }
     case "key.replace": {
       const connection = CONNECTIONS.find((c) => c.id === body.connectionId && body.key === "token");
       if (!connection) refuse(400, "No such key.");
@@ -210,19 +239,33 @@ commandId: string | undefined, hostChanged?: (id: number, enabled: boolean) => v
 }
 
 /** Record a sanitized outcome from the worker or the queue deadline. */
-export function finishSettingsTest(db: Db, id: number, outcome: TestOutcome, at: number): string | undefined {
-  const expired = outcome === "test_timeout";
-  const passed = outcome === "passed";
+export function finishSettingsTest(db: Db, id: number, outcome: TestOutcome, at: number, verifiedIdentity?: string): string | undefined {
   const row = getOutbox(db, id);
-  if (!row || row.kind !== "settings_test" ||
-    (expired ? !["pending", "sending", "unknown"].includes(row.state) : row.state !== "sending")) return;
+  if (!row || row.kind !== "settings_test") return;
   const request = JSON.parse(row.payload) as TestRequest;
+  if (request.pairing) {
+    if (at - row.created_at >= TEST_TIMEOUT_MS) outcome = "test_timeout";
+    else if (outcome === "passed" && (verifiedIdentity === undefined || verifiedIdentity !== request.pairing.expectedIdentity ||
+      request.target !== "server" || typeof request.id !== "number" || !getHost(db, request.id))) outcome = "pairing_failed";
+  }
+  const expired = outcome === "test_timeout";
+  if (expired ? !["pending", "sending", "unknown"].includes(row.state) : row.state !== "sending") return;
+  const passed = outcome === "passed";
   const finishedAt = Math.max(at, row.created_at);
   if (!moveOutbox(db, id, row.state, passed ? "sent" : "failed", {
     sent_at: finishedAt, last_error: passed ? null : outcome,
   })) return;
   if ((passed || outcome === "unreachable") && request.target === "server" && typeof request.id === "number") {
-    setHostState(db, request.id, passed ? "online" : "offline");
+    const paired = passed && request.pairing !== undefined;
+    if (paired) run(db, "UPDATE host SET runtime_identity_fingerprint = :fingerprint WHERE id = :id",
+      { id: request.id, fingerprint: verifiedIdentity! });
+    const mismatch = getHost(db, request.id)?.runtime_identity_state === "mismatch";
+    setHostRuntimeHealth(db, request.id, passed && (paired || !mismatch) ? "online" : "offline", finishedAt, undefined,
+      paired ? "paired" : undefined);
+  }
+  if (request.pairing) {
+    recordAudit(db, { at: finishedAt, user_id: request.pairing.by, action: passed ? "host.paired" : "host.pair_failed",
+      target: `host:${request.id}`, detail: { reason: request.pairing.reason } });
   }
   return request.commandId;
 }

@@ -1,4 +1,5 @@
 import * as db from "../db/index.ts";
+import { coreMergeState, pendingExternalMergeAcks } from "../db/gate.ts";
 import type { BatchInfo, BatchLoad, NeedInfo, NeedKind, RunInfo, SlotInfo, View } from "../engine/index.ts";
 import { hasStartReport } from "../runtime/reports.ts";
 
@@ -60,16 +61,22 @@ export function buildView(
   }));
   const owner = card !== undefined && prNumber !== undefined
     ? db.findCardByPullRequest(conn, card.project_id, prNumber) : undefined;
+  const dependencies = card === undefined ? [] : db.listDependencies(conn, card.id);
+  const pendingMergeAcks = card && dependencies.length > 0 ? pendingExternalMergeAcks(conn, card.id) : undefined;
   return {
     card: card === undefined ? null : { ...card, waiting_on: db.getOpenStageInterval(conn, card.id)?.waiting_on ?? null },
     runs,
     findings: rows.flatMap((r) => db.listFindings(conn, r.id)),
-    needs: card === undefined ? [] : db.listNeedsOwnerFor(conn, { card_id: card.id }).map(need),
-    dependencies: card === undefined ? [] : db.listDependencies(conn, card.id).map((d) => ({
+    // A host incident is visible on the board and has no card decision or scheduling effect.
+    needs: card === undefined ? [] : db.listNeedsOwnerFor(conn, { card_id: card.id })
+      .filter((entry) => entry.kind !== "host_unhealthy").map(need),
+    dependencies: dependencies.map((d) => ({
       card_id: d.depends_on_card_id, stage: d.stage, waived: d.waived_at !== null,
+      awaiting_merge_ack: pendingMergeAcks?.has(d.depends_on_card_id),
     })),
     membership,
     batch,
+    ...(card === undefined ? {} : coreMergeState(conn, card.id, card.project_id)),
     pr_owner_card_id: owner?.id === card?.id ? null : owner?.id ?? null,
   };
 }

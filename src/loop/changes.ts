@@ -1,5 +1,5 @@
 import {
-  acquireLease, addCardToBatch, addDependency, addFinding, alertDedupeKey, enqueueOutbox, getNeedsOwner, getRunByLaunchKey, isOpenRunState,
+  run as execute, acquireLease, addCardToBatch, addDependency, addFinding, alertDedupeKey, enqueueOutbox, getNeedsOwner, getRunByLaunchKey, isOpenRunState,
   markFindingFixed, openNeedsOwner, rearmCancel, recordEvent, recordNudge, reserveRun, resolveLabelDelivery, resolveNeedsOwner, setBatchCardState,
   setBatchState, setPublication, settleClosedStart, settleReportedStart, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, transitionRun, updateRun,
   waiveDependency, type Db,
@@ -34,6 +34,26 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
         break;
       case "card_waiting": setCardWaitingOn(db, change.card_id, change.waiting_on, change.at); break;
       case "card_hold": setCardHold(db, change.card_id, { ...change, actor }); break;
+      case "gate_review": {
+        execute(db, `INSERT INTO gate_review (card_id, review_run_id, pr_number, head_sha)
+          VALUES (:card_id, :review_run_id, :pr_number, :head_sha)`, {
+          card_id: change.card_id, review_run_id: change.review_run_id, pr_number: change.pr_number, head_sha: change.head_sha,
+        });
+        break;
+      }
+      case "core_retry":
+        if (change.kind === "gate_failed") {
+          execute(db, `UPDATE gate_attempt SET invalidated_at = :at WHERE card_id = :card_id
+            AND invalidated_at IS NULL AND state = 'failed'`, { at, card_id: change.card_id });
+        }
+        execute(db, `UPDATE core_wait SET surfaced = 0,
+          deadline_at = CASE
+          WHEN :kind = 'merge_wait' AND (cause = 'candidate' OR (cause = 'merge' AND EXISTS (
+            SELECT 1 FROM merge_intent i JOIN outbox o ON o.id = i.outbox_id
+            WHERE o.card_id = :id AND i.resolved_at IS NULL
+          ))) THEN :at + timeout_ms
+          ELSE NULL END WHERE card_id = :id`, { id: change.card_id, kind: change.kind, at });
+        break;
       case "card_pr": setCardPullRequest(db, change.card_id, change); break;
       case "card_pr_observed": updateCardTaskPullRequest(db, change.card_id, change.observation); break;
       case "card_publication": setPublication(db, change.card_id, change.run_id, change.deadline_at); break;
@@ -60,6 +80,15 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
       }
       case "need_resolve": {
         if (!resolveNeedsOwner(db, change.need_id, change)) break;
+        if (change.owner_decision) {
+          // Inspection can start a gate before a candidate wait exists. Save the boundary without arming a wait.
+          execute(db, `INSERT INTO core_wait(card_id, cause, timeout_ms, gate_restart_after_id)
+            SELECT a.card_id, 'candidate', a.deadline_at - a.started_at, a.id
+            FROM gate_attempt a JOIN needs_owner n ON n.card_id = a.card_id
+            WHERE n.id = :id ORDER BY a.id DESC LIMIT 1
+            ON CONFLICT(card_id) DO UPDATE SET gate_restart_after_id = excluded.gate_restart_after_id`,
+          { id: change.need_id });
+        }
         if (change.resolution === "label_applied" || change.resolution === "label_not_applied") {
           const need = getNeedsOwner(db, change.need_id);
           if (need?.kind !== "label_delivery_unclear" || need.outbox_id === null || need.card_id === null ||

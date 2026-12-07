@@ -11,7 +11,7 @@ import test, { type TestContext } from "node:test";
 import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts";
 import {
   acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getInstallationId, getNeedsOwner, getOpenRun, getRun,
-  getSecretRevision, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listCardRuns,
+  getSecretRevision, getSettingValue, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listCardRuns,
   listOpenNeedsOwner, listOutboxInState, listOwnerActions, moveOutbox, openDatabase, openNeedsOwner, putSecret, readTransaction,
   recordEvent, reserveRun, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, setPublication, transitionRun, writeSettingValue, type Db,
 } from "../src/db/index.ts";
@@ -22,6 +22,7 @@ import {
   createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, T3CodeBridge, type ReportRelayRecovery, type RuntimeStart,
 } from "../src/runtime/index.ts";
 import { applyFact, applyTaskFact } from "../src/loop/facts.ts";
+import type { LoopOptions } from "../src/loop/index.ts";
 import { GitHubTaskSource, syncProjectTasks } from "../src/task-source/index.ts";
 import { defaultPolicy } from "../src/engine/index.ts";
 import { applyOps } from "../src/now/apply.ts";
@@ -33,7 +34,7 @@ import { applySettingsOps } from "../src/settings/apply.ts";
 import type { SettingsMessage, SettingsSnapshot } from "../src/settings/contract.ts";
 import { SETTINGS_SCENARIOS } from "./fixtures/settings/scenarios.ts";
 import { assemble as sampleSettings, CHOICES } from "./fixtures/settings/world.ts";
-import { CONNECTIONS } from "../src/server/settings-data.ts";
+import { CONNECTIONS, TEST_TIMEOUT_MS } from "../src/server/settings-data.ts";
 import { stopServing } from "../src/server/shutdown.ts";
 import { storedTaskSource } from "../src/server/task-source.ts";
 import { dayStartAt } from "../src/server/now-view.ts";
@@ -715,6 +716,96 @@ test("the configured server starts the engine and consumes scoped reports throug
   }
 });
 
+test("configured review publication creates a summary with only the task source credential", async (t) => {
+  await checkConfiguredReviewPublication(t, false);
+});
+
+test("configured native approval uses a separate write-only Settings key when supplied", async (t) => {
+  await checkConfiguredReviewPublication(t, true);
+});
+
+async function checkConfiguredReviewPublication(t: TestContext, nativeApproval: boolean) {
+  const db = openDatabase(":memory:");
+  const at = FIXED_CLOCK;
+  const admin = session(db, "publication-admin", "admin", at);
+  const project = insertProject(db, { name: "work", repo: "example/work" }, at);
+  const card = newCard(db, at, 1, project);
+  const commit = "3".repeat(40);
+  setCardStage(db, card, { stage: "review", waiting_on: "agent", at, actor: "test" });
+  setCardPullRequest(db, card, { pr_number: 4, head_sha: commit });
+  updateCardTaskPullRequest(db, card, JSON.stringify([4, "open", commit]));
+  const review = reserveRun(db, { card_id: card, kind: "review", base_sha: commit, deadline_at: at + 60_000 }, at);
+  transitionRun(db, review.id, "starting", at, "test");
+  transitionRun(db, review.id, "running", at, "test");
+
+  const material = randomBytes(32);
+  const encoded = material.toString("base64");
+  const tasks = randomBytes(20).toString("hex");
+  const reviewer = randomBytes(20).toString("hex");
+  const submissions: string[] = [];
+  const fetcher: typeof fetch = async (input, options) => {
+    const path = new URL(String(input)).pathname;
+    const account = new Headers(options?.headers).get("authorization");
+    if (path === "/user") {
+      assert.equal(account, `Bearer ${reviewer}`);
+      return Response.json({ id: 2 });
+    }
+    if (path === "/repos/example/work/pulls/4") {
+      return Response.json({ number: 4, state: "open", head: { sha: commit }, user: { id: 1 } });
+    }
+    if (options?.method === "POST") {
+      const { body, event, commit_id } = JSON.parse(String(options.body));
+      if (path === "/repos/example/work/issues/4/comments") {
+        assert.equal(account, `Bearer ${tasks}`);
+        assert.match(body, /Approved/);
+        submissions.push("summary");
+        return Response.json({ id: 11, body }, { status: 201 });
+      }
+      assert.equal(path, "/repos/example/work/pulls/4/reviews");
+      assert.equal(account, `Bearer ${reviewer}`);
+      assert.equal(event, "APPROVE");
+      assert.equal(commit_id, commit);
+      submissions.push("approval");
+      return Response.json({ id: 12, body, commit_id, state: "APPROVED", user: { id: 2 } });
+    }
+    return Response.json([]);
+  };
+  const app = createConfiguredApp(db, { origins: [ORIGIN], now: () => at, engine: { runtime: new FakeAgentRuntime() } }, {
+    APP_REPORT_SIGNING_KEY: encoded,
+    APP_SECRET_KEYS: JSON.stringify({ 1: randomBytes(32).toString("base64") }),
+    APP_SECRET_KEY_VERSION: "1",
+    APP_GITHUB_REVIEW_PUBLICATION: "1",
+  }, fetcher);
+  t.after(async () => { await app.close(); db.close(); });
+  const postSettings = (body: unknown) => dispatch(app.handler, "/api/settings/command", { ...admin, method: "POST", body });
+  assert.equal((await postSettings({ command: "key.replace", connectionId: "github", key: "token", value: tasks })).statusCode, 202);
+  if (nativeApproval) {
+    assert.equal((await postSettings({ command: "key.replace", connectionId: "github.reviewer", key: "token", value: reviewer })).statusCode, 202);
+    assert.equal((await postSettings({ command: "test", target: "connection", id: "github.reviewer" })).statusCode, 202);
+  }
+  await app.start();
+  const capability = createAgentReports(db, material).credential(review.id);
+  const { launch_key } = review;
+  assert.equal((await dispatch(app.handler, REPORT_PATH, {
+    method: "POST", headers: { authorization: `Bearer ${capability}` }, sendOrigin: false,
+    body: {
+      version: 1, report_id: randomUUID(), run_id: review.id, card_id: card, launch_key, role: "review",
+      status: "done", result: { verdict: "approve", reviewed_sha: commit, findings: [] },
+    },
+  })).statusCode, 204);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const settings = (await dispatch(app.handler, "/api/settings", admin)).json<SettingsSnapshot>();
+  assert.equal(settings.connections.find(({ id }) => id === "github.reviewer")?.state, nativeApproval ? "connected" : "not_set_up");
+  const now = (await dispatch(app.handler, "/api/now", admin)).json<NowSnapshot>();
+  assert.deepEqual(now.cards[0].detail.runs[0].reviewPublications, [
+    { kind: "summary", text: "Published on GitHub." },
+    ...(nativeApproval ? [{ kind: "approval", text: "Published on GitHub." }] : []),
+  ]);
+  assert.deepEqual(submissions, nativeApproval ? ["summary", "approval"] : ["summary"]);
+  assert.ok(!JSON.stringify({ settings, now }).includes(reviewer));
+  assert.ok(!JSON.stringify({ settings, now }).includes(tasks));
+}
+
 test("configured startup re-derives report capabilities only for the transport's open runs", async (t) => {
   const db = openDatabase(":memory:");
   insertProject(db, { name: "work", repo: "example/work" }, FIXED_CLOCK);
@@ -824,7 +915,8 @@ test("restarting with a new signing key warns in Settings and leaves the open re
     .run(run.launch_key, reference, createHash("sha256").update(originalBearer).digest("hex"));
   let projectionFetches = 0;
   t.mock.method(globalThis, "fetch", async (input: URL) => {
-    if (input.pathname !== "/api/orchestration/shell") projectionFetches++;
+    if (input.pathname.startsWith("/api/orchestration/threads/")) projectionFetches++;
+    if (input.pathname === "/.well-known/t3/environment") return Response.json({ environmentId: "test-environment" });
     return Response.json({});
   });
   const log = t.mock.method(console, "error", () => {});
@@ -839,6 +931,254 @@ test("restarting with a new signing key warns in Settings and leaves the open re
     [["T3 Code report relay recovery could not verify stored credentials. Affected relays remain closed."]]);
   assert.equal(projectionFetches, 0);
   assert.deepEqual(readdirSync(reportDirectory), []);
+});
+
+test("Settings pairing ignores a misrouted first probe and audits a passing re-pair after restart", async (t) => {
+  const db = openDatabase(":memory:");
+  const directory = mkdtempSync(join(tmpdir(), "runtime-pair-"));
+  const file = join(directory, "bridge.db");
+  const host = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+  const operator = session(db, "engine-operator", "operator", FIXED_CLOCK);
+  const viewer = session(db, "engine-viewer", "viewer", FIXED_CLOCK);
+  const signing = Buffer.alloc(32, 2).toString("base64");
+  let environmentId = "misrouted";
+  let shellAvailable = true;
+  let at = FIXED_CLOCK;
+  t.mock.method(globalThis, "fetch", (url: URL) => {
+    if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId });
+    assert.equal(url.pathname, "/api/orchestration/shell");
+    return shellAvailable ? Response.json({}) : new Response(null, { status: 503 });
+  });
+  t.mock.method(console, "error", () => {});
+  let store: DatabaseSync | undefined;
+  let app: ReturnType<typeof createConfiguredApp> | undefined;
+  async function close() {
+    await app?.close();
+    store?.close();
+    app = undefined;
+    store = undefined;
+  }
+  t.after(async () => { await close(); db.close(); rmSync(directory, { recursive: true, force: true }); });
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  async function start() {
+    store = new DatabaseSync(file);
+    const bridge = new T3CodeBridge({ store, installationId: "pairing-fixture", reportDirectory: directory,
+      endpoint: new URL("https://api.github.com"), bearer: "test-session" });
+    app = createConfiguredApp(db, { origins: [ORIGIN], now: () => at, createTransport: () => bridge },
+      { APP_REPORT_SIGNING_KEY: signing });
+    await app.start();
+    await settle();
+  }
+  const post = (actor = operator, headers?: Record<string, string>) => dispatch(app!.handler, "/api/settings/command",
+    { ...actor, method: "POST", headers, body: { command: "server.pair", id: host } });
+  const snapshot = async () => (await dispatch(app!.handler, "/api/settings", operator)).json<SettingsSnapshot>();
+  const fingerprint = () => db.prepare("SELECT runtime_identity_fingerprint AS identity FROM host").get()?.identity;
+
+  await start();
+  assert.equal(fingerprint(), null, "background startup checks may never establish trust");
+  await close();
+  environmentId = "correct-first";
+  await start();
+  assert.equal((await snapshot()).servers[0]?.identityState, "unpaired");
+  assert.equal((await post(viewer)).statusCode, 403);
+  assert.equal((await post(operator, { origin: "https://github.com" })).statusCode, 403);
+  assert.equal(fingerprint(), null);
+  assert.equal((await post()).statusCode, 202);
+  await settle();
+  const first = createHash("sha256").update(environmentId).digest("hex");
+  assert.equal(fingerprint(), first);
+  assert.equal((await snapshot()).servers[0]?.identityState, "paired");
+
+  // Simulate a store from the prior bridge release, with a pin and no confirmation column.
+  await close();
+  const previous = new DatabaseSync(file);
+  previous.prepare("UPDATE t3_bridge_host_evidence SET identity = ? WHERE id = 1").run(first);
+  previous.exec("ALTER TABLE t3_bridge_host_evidence DROP COLUMN identity_confirmed");
+  previous.close();
+  db.exec("UPDATE host SET runtime_identity_fingerprint = NULL");
+  environmentId = "correct-replacement";
+  await start();
+  assert.equal(store!.prepare("SELECT identity FROM t3_bridge_host_evidence").get()?.identity, first);
+  assert.equal(store!.prepare("SELECT identity_confirmed FROM t3_bridge_host_evidence").get()?.identity_confirmed, 1);
+  const mismatched = await snapshot();
+  assert.equal(mismatched.servers[0]?.identityState, "mismatch");
+  assert.equal(mismatched.servers[0]?.state, "unreachable");
+  assert.match(renderSettingsPage({ view: "board", state: mismatched, connection: { kind: "live" },
+    now: FIXED_CLOCK, clockOffset: 0, section: "servers", form: null, pending: new Map(), brand: "" }), /Pair again/);
+  shellAvailable = false;
+  at += 30_000;
+  assert.equal((await post()).statusCode, 202);
+  await settle();
+  assert.equal(store!.prepare("SELECT identity FROM t3_bridge_host_evidence").get()?.identity, first);
+  assert.equal(fingerprint(), null);
+  shellAvailable = true;
+  at += 30_000;
+  assert.equal((await post()).statusCode, 202);
+  await settle();
+  assert.equal(fingerprint(), createHash("sha256").update(environmentId).digest("hex"));
+  assert.equal((await snapshot()).servers[0]?.identityState, "paired");
+  const entry = listAudit(db, 30).find((row) => row.action === "host.paired")!;
+  assert.equal(entry.user_id, operator.id);
+  assert.deepEqual(JSON.parse(entry.detail!), { reason: "replace_identity" });
+});
+
+for (const timeoutBy of ["queue tick", "probe settlement"]) test(`late pairing success cannot replace the trusted pin (${timeoutBy})`, async (t) => {
+  // Control when the queue tick can expire the job.
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const expected = "b".repeat(64);
+  let release!: (passed: boolean) => void;
+  let began!: () => void;
+  const probing = new Promise<void>((resolve) => { began = resolve; });
+  const pending = new Promise<boolean>((resolve) => { release = resolve; });
+  const f = fixture(t, FIXED_CLOCK, undefined, {
+    settingsChecks: { github: () => "passed", project: () => () => "passed", pairing: {
+      scope: () => "test-environment",
+      async identify() { return expected; },
+      async verify(_host, identity) { assert.equal(identity, expected); began(); return pending; },
+    } },
+  });
+  const host = insertHost(f.db, { name: "pair-worker" }, FIXED_CLOCK, null);
+  const original = "a".repeat(64);
+  f.db.prepare("UPDATE host SET runtime_identity_fingerprint = ? WHERE id = ?").run(original, host);
+  const post = await f.request("/api/settings/command", { ...f.admin, method: "POST", body: { command: "server.pair", id: host } });
+  assert.equal(post.statusCode, 202);
+  await probing;
+  const job = () => f.db.prepare("SELECT state, last_error FROM outbox WHERE kind = 'settings_test'").get();
+  assert.equal(job()?.state, "sending");
+  f.setTime(FIXED_CLOCK + TEST_TIMEOUT_MS + 1);
+  if (timeoutBy === "queue tick") f.app.tick();
+  release(true);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(f.db.prepare("SELECT runtime_identity_fingerprint AS fingerprint FROM host").get()?.fingerprint, original);
+  assert.equal(job()?.state, "failed");
+  assert.equal(job()?.last_error, "test_timeout");
+  assert.equal(listAudit(f.db, 20).filter((row) => row.action === "host.pair_failed").length, 1);
+  assert.equal(listAudit(f.db, 20).filter((row) => row.action === "host.paired").length, 0);
+});
+
+test("startup cannot bind an untouched pairing request issued by the previous process", async (t) => {
+  let probes = 0;
+  const f = fixture(t, FIXED_CLOCK, (db) => {
+    const host = insertHost(db, { name: "pair-worker" }, FIXED_CLOCK, null);
+    const operator = session(db, "pair-operator", "operator", FIXED_CLOCK);
+    enqueueOutbox(db, { kind: "settings_test", dedupe_key: "old-pairing", payload: {
+      target: "server", id: host, keyRevision: null,
+      pairing: { by: operator.id, reason: "initial_pairing", issuer: "previous-process" },
+    } }, FIXED_CLOCK);
+  }, { settingsChecks: { github: () => "passed", project: () => () => "passed", pairing: {
+    scope: () => "test-environment",
+    async identify() { probes++; return "b".repeat(64); },
+    async verify() { return true; },
+  } } });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(probes, 0);
+  assert.equal(f.db.prepare("SELECT state FROM outbox WHERE kind = 'settings_test'").get()?.state, "failed");
+  assert.equal(f.db.prepare("SELECT runtime_identity_fingerprint AS fingerprint FROM host").get()?.fingerprint, null);
+});
+
+for (const changed of [false, true]) test(`a crash between pairing settlement writes rolls back the pin and replays ${changed ? "against a changed environment" : "the same identity once"}`, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "runtime-pair-crash-"));
+  const file = join(directory, "bridge.db");
+  const appFile = join(directory, "app.db");
+  let db = openDatabase(appFile);
+  const host = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+  const operator = session(db, "engine-operator", "operator", FIXED_CLOCK);
+  const signing = Buffer.alloc(32, 2).toString("base64");
+  const original = "a".repeat(64);
+  db.prepare("UPDATE host SET runtime_identity_fingerprint = ? WHERE id = ?").run(original, host);
+  db.exec(`CREATE TRIGGER interrupt_pairing BEFORE INSERT ON audit
+    WHEN NEW.action = 'host.paired' BEGIN SELECT RAISE(ABORT, 'pair settlement interrupted'); END`);
+  let environmentId = "first-probed";
+  t.mock.method(globalThis, "fetch", (url: URL) => url.pathname === "/.well-known/t3/environment"
+    ? Response.json({ environmentId }) : Response.json({}));
+  const errorLog = t.mock.method(console, "error", () => {});
+  let store: DatabaseSync | undefined;
+  let app: ReturnType<typeof createConfiguredApp> | undefined;
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  async function close() {
+    await app?.close();
+    store?.close();
+    app = undefined;
+    store = undefined;
+  }
+  t.after(async () => { await close(); db.close(); rmSync(directory, { recursive: true, force: true }); });
+  async function start() {
+    store = new DatabaseSync(file);
+    const bridge = new T3CodeBridge({ store, installationId: "pair-crash", reportDirectory: directory,
+      endpoint: new URL("https://api.github.com"), bearer: "test-session" });
+    app = createConfiguredApp(db, { origins: [ORIGIN], now: () => FIXED_CLOCK, createTransport: () => bridge },
+      { APP_REPORT_SIGNING_KEY: signing });
+    await app.start();
+    await settle();
+  }
+  const fingerprint = () => db.prepare("SELECT runtime_identity_fingerprint AS fingerprint FROM host").get()?.fingerprint;
+  const job = () => db.prepare(`SELECT state, last_error, json_extract(payload, '$.pairing.expectedIdentity') AS expected
+    FROM outbox WHERE kind = 'settings_test'`).get();
+  await start();
+  assert.equal((await dispatch(app!.handler, "/api/settings/command",
+    { ...operator, method: "POST", body: { command: "server.pair", id: host } })).statusCode, 202);
+  await settle();
+  assert.equal(fingerprint(), original);
+  assert.equal(store!.prepare("SELECT identity FROM t3_bridge_host_evidence").get()?.identity, original);
+  assert.equal(job()?.state, "sending");
+  const expected = createHash("sha256").update(environmentId).digest("hex");
+  assert.equal(job()?.expected, expected);
+  assert.equal(listAudit(db, 20).filter((row) => row.action === "host.paired").length, 0);
+  assert.ok(errorLog.mock.calls.some(({ arguments: args }) => String(args[0]).includes("Settings test queue")));
+  await close();
+  db.close();
+  db = openDatabase(appFile);
+  db.exec("DROP TRIGGER interrupt_pairing");
+  if (changed) environmentId = "different-after-restart";
+  await start();
+  assert.equal(job()?.state, changed ? "failed" : "sent");
+  assert.equal(job()?.last_error, changed ? "pairing_failed" : null);
+  assert.equal(fingerprint(), changed ? original : expected);
+  await close();
+  await start();
+  assert.equal(listAudit(db, 20).filter((row) => row.action.startsWith("host.pair")).length, 1);
+});
+
+test("pairing cooldown and UTC daily cap share one refusal counter for the configured environment", async (t) => {
+  const expected = "a".repeat(64);
+  const f = fixture(t, FIXED_CLOCK, undefined, {
+    settingsChecks: { github: () => "passed", project: () => () => "passed", pairing: {
+      scope: (host) => host === 3 ? "separate" : "shared",
+      async identify() { return expected; },
+      async verify() { return true; },
+    } },
+  });
+  const hosts = ["test-worker", "test-alias", "other-worker"].map((name) => insertHost(f.db, { name }, FIXED_CLOCK, null));
+  const post = (id: number) => f.request("/api/settings/command", { ...f.admin, method: "POST", body: { command: "server.pair", id } });
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  let at = FIXED_CLOCK;
+  assert.equal((await post(hosts[0]!)).statusCode, 202);
+  const cooling = await post(hosts[1]!);
+  assert.equal(cooling.statusCode, 429);
+  assert.match(cooling.json<{ error: string }>().error, /Wait 30 seconds/);
+  await settle();
+  assert.equal((await post(hosts[2]!)).statusCode, 202);
+  await settle();
+  for (let attempt = 1; attempt < 5; attempt++) {
+    at += 30_000;
+    f.setTime(at);
+    assert.equal((await post(hosts[1]!)).statusCode, 202);
+    await settle();
+  }
+  f.setTime(at + 30_000);
+  for (let refused = 0; refused < 3; refused++) {
+    const response = await post(hosts[0]!);
+    assert.equal(response.statusCode, 429);
+    assert.match(response.json<{ error: string }>().error, /daily pairing limit/);
+  }
+  const usage = getSettingValue<{ accepted: number; refused: number }>(f.db, "runtime.pairing_limit:shared");
+  assert.equal(usage?.accepted, 5);
+  assert.equal(usage?.refused, 4);
+  assert.equal(listAudit(f.db, 30).filter((row) => row.action.startsWith("host.pair")).length, 6);
+  f.setTime((Math.floor(at / 86_400_000) + 1) * 86_400_000);
+  assert.equal((await post(hosts[0]!)).statusCode, 202);
+  await settle();
+  assert.equal(getSettingValue<{ accepted: number }>(f.db, "runtime.pairing_limit:shared")?.accepted, 1);
 });
 
 for (const hook of ["restoreReportRelays", "recoverPendingStart"] as const) {
@@ -860,7 +1200,9 @@ for (const hook of ["restoreReportRelays", "recoverPendingStart"] as const) {
   });
 }
 
-function engineServer(t: TestContext, options: { now?: () => number; startupWaitMs?: number } = {}) {
+function engineServer(t: TestContext, options: {
+  now?: () => number; startupWaitMs?: number; policy?: LoopOptions["policy"];
+} = {}) {
   const db = openDatabase(":memory:");
   const admin = session(db, "engine-admin", "admin", FIXED_CLOCK);
   const project = insertProject(db, { name: "example", repo: "example/work" }, FIXED_CLOCK);
@@ -875,7 +1217,7 @@ function engineServer(t: TestContext, options: { now?: () => number; startupWait
   const encoded = material.toString("base64");
   const app = createConfiguredApp(db, {
     origins: [ORIGIN], now: options.now ?? (() => FIXED_CLOCK),
-    engine: { runtime: new FakeAgentRuntime(), startupWaitMs: options.startupWaitMs },
+    engine: { runtime: new FakeAgentRuntime(), startupWaitMs: options.startupWaitMs, policy: options.policy },
   }, { APP_REPORT_SIGNING_KEY: encoded });
   t.after(async () => { await app.close(); db.close(); });
   const post = (url: string, body: unknown) => dispatch(app.handler, url, { ...admin, method: "POST", body });
@@ -893,6 +1235,43 @@ function engineServer(t: TestContext, options: { now?: () => number; startupWait
   }
   return { db, project, card, worker, batch, app, post, settle, report };
 }
+
+test("batch stop uses the running engine's project cancellation deadline", async (t) => {
+  const cancel = 123_000;
+  const f = engineServer(t, { policy(id, projectId) {
+    const base = defaultPolicy(id);
+    return projectId === undefined ? base : { ...base, deadlines: { ...base.deadlines, cancel } };
+  } });
+  await f.app.start();
+  const path = `/api/batches/${f.batch}/command`;
+  assert.equal((await f.post(path, { command: "start" })).statusCode, 202);
+  await f.settle();
+  const run = getOpenRun(f.db, f.card);
+  assert.equal(run?.state, "running");
+  assert.equal((await f.post(path, { command: "stop" })).statusCode, 202);
+  assert.equal(getRun(f.db, run!.id)?.deadline_at, FIXED_CLOCK + cancel);
+});
+
+test("Release hold uses the running engine's project publication deadline", async (t) => {
+  const unknown = 123_000;
+  const f = engineServer(t, { policy(id, projectId) {
+    const base = defaultPolicy(id);
+    return projectId === undefined ? base : { ...base, deadlines: { ...base.deadlines, unknown } };
+  } });
+  f.app.write(() => {
+    const head = "1".repeat(40);
+    const run = reserveRun(f.db, { card_id: f.card, kind: "work", base_sha: null, deadline_at: FIXED_CLOCK }, FIXED_CLOCK);
+    transitionRun(f.db, run.id, "starting", FIXED_CLOCK, "test");
+    transitionRun(f.db, run.id, "succeeded", FIXED_CLOCK, "test", { head_sha: head,
+      result: { pr_number: 1, head_sha: head, summary: "Ready for review" } });
+    setCardStage(f.db, f.card, { stage: "working", waiting_on: "owner", at: FIXED_CLOCK, actor: "test" });
+    setPublication(f.db, f.card, run.id, null);
+    setCardHold(f.db, f.card, { hold: "blocked", reason: "held by the owner", owner_held: 1, at: FIXED_CLOCK, actor: "test" });
+  });
+  await f.app.start();
+  assert.equal((await f.post(`/api/cards/${f.card}/command`, { command: "release_hold" })).statusCode, 202);
+  assert.equal(getCard(f.db, f.card)?.publication_deadline_at, FIXED_CLOCK + unknown);
+});
 
 test("configured startup waits for a stale lease and caps the wait for a live owner", async (t) => {
   let now = FIXED_CLOCK;
@@ -1042,6 +1421,7 @@ test("E31: Now hides and HTTP rejects PR decisions when the head is unavailable"
       const need = snapshot.needs.find(({ id }) => id === entryId)!;
       assert.deepEqual(need.pullRequest, { number: 8, headSha: null });
       assert.ok(!need.options.some(({ id }) => id === optionId));
+      assert.ok(!need.options.some(({ id }) => id === "merge_on_github"));
       const rejected = await f.post(`/api/needs/${entryId}/decide`, { optionId, pullRequest: need.pullRequest, note: "Fix the input" });
       assert.equal(rejected.statusCode, 422);
       assert.match(rejected.json<{ error: string }>().error, /known pull request head/i);

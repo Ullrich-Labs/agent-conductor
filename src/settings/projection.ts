@@ -40,6 +40,7 @@ export interface ServerFact {
   reachable: boolean;
   cancelConfirmation?: "configured" | "unchecked" | null;
   reportRelayWarning?: boolean;
+  identityState?: SettingsServer["identityState"];
   checkedAt: Ms | null;
   slots: SlotCounts;
   test: TestView | null;
@@ -111,12 +112,19 @@ function serverView(s: ServerFact): SettingsServer {
   const details = [line];
   if (s.cancelConfirmation === "unchecked") details.push("Cancel cannot be confirmed automatically");
   if (s.reportRelayWarning) details.push("Report relay recovery could not verify an open run");
+  if (s.identityState === "unpaired") details.push("Pair the runtime environment to verify its identity");
+  if (s.identityState === "mismatch") details.push("The runtime answered with a different environment identity");
+  const commands = [testCommand(s.test), command("server.edit"), command("server.set_enabled")];
+  if (s.identityState === "unpaired" || s.identityState === "mismatch") {
+    commands.push(command("server.pair", s.test?.state === "running" ? "A test is running." : null));
+  }
   return {
     id: s.id, name: s.name, enabled: s.enabled, state, checkedAt: s.checkedAt,
+    ...(s.identityState && { identityState: s.identityState }),
     slots: Object.fromEntries(SLOT_ROLES.map((role) => [role, { ...s.slots[role] }])) as SlotCounts,
     line: details.join(" · "),
     test: s.test && { ...s.test },
-    commands: [testCommand(s.test), command("server.edit"), command("server.set_enabled")],
+    commands,
   };
 }
 

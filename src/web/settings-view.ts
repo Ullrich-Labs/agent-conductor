@@ -343,6 +343,9 @@ function renderServer(m: SettingsModel, s: SettingsSnapshot, srv: SettingsServer
   const testKey = pendingKey.test("server", srv.id);
   const enableKey = pendingKey.enable(srv.id);
   const form: Form = { kind: "server.edit", id: srv.id };
+  const pair = srv.identityState === "unpaired" || srv.identityState === "mismatch"
+    ? button(m, cmd(srv.commands, "server.pair"), srv.identityState === "mismatch" ? "Pair again" : "Pair environment",
+      { act: "pair", id: srv.id }, testKey) : "";
   const checked = srv.checkedAt === null ? "not checked yet" : `checked <span data-since="${srv.checkedAt}">${span(m.now - srv.checkedAt)}</span> ago`;
   return `<li class="conn${srv.enabled ? "" : " off"}" data-server="${srv.id}">
   <div class="main">
@@ -351,7 +354,7 @@ function renderServer(m: SettingsModel, s: SettingsSnapshot, srv: SettingsServer
     ${clipped(srv.line)}
     ${testLine(m, s.timezone, srv.test)}
   </div>
-  <div class="acts">${button(m, cmd(srv.commands, "test"), "Test", { act: "test", target: "server", id: srv.id }, testKey, `Test ${srv.name}`)}${button(m, cmd(srv.commands, "server.edit"), "Edit slots", { act: "open", form: formKey(form) }, null, `Edit slots on ${srv.name}`)}${button(m, cmd(srv.commands, "server.set_enabled"), srv.enabled ? "Disable" : "Enable", { act: "enable", id: srv.id, enabled: srv.enabled ? "false" : "true" }, enableKey, `${srv.enabled ? "Disable" : "Enable"} ${srv.name}`)}</div>
+  <div class="acts">${button(m, cmd(srv.commands, "test"), "Test", { act: "test", target: "server", id: srv.id }, testKey, `Test ${srv.name}`)}${pair}${button(m, cmd(srv.commands, "server.edit"), "Edit slots", { act: "open", form: formKey(form) }, null, `Edit slots on ${srv.name}`)}${button(m, cmd(srv.commands, "server.set_enabled"), srv.enabled ? "Disable" : "Enable", { act: "enable", id: srv.id, enabled: srv.enabled ? "false" : "true" }, enableKey, `${srv.enabled ? "Disable" : "Enable"} ${srv.name}`)}</div>
   ${failedText(m, testKey)}${failedText(m, enableKey)}${reasons(s, srv.commands)}
   ${isOpen(m, form) ? serverForm(m, s, srv) : ""}
 </li>`;

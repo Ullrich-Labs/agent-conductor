@@ -26,6 +26,7 @@ export interface ProjectRow {
   default_branch: string;
   task_cursor: string | null;
   task_sync_revision: number;
+  task_validator_revision: number;
   enabled: 0 | 1;
   created_at: number;
 }

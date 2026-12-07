@@ -1,5 +1,6 @@
 // Instance configuration for the built app's trusted T3 Code transport hook.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -42,6 +43,7 @@ export function createTransport(host) {
   let db;
   let keys;
   let closed = false;
+  let readCommittedIdentity;
 
   function connect() {
     if (bridge) return;
@@ -57,6 +59,7 @@ export function createTransport(host) {
         reportDirectory: config.reportDirectory,
         store,
       });
+      if (readCommittedIdentity) bridge.setPairingIdentitySource(readCommittedIdentity);
     } catch (error) {
       closeConnections();
       throw error;
@@ -92,12 +95,21 @@ export function createTransport(host) {
     ensureRun: (request, signal) => startWithKey("ensureRun", request, signal),
     recoverPendingStart: (request, signal) => startWithKey("recoverPendingStart", request, signal),
     restoreReportRelays: (recover, signal) => withKey(() => bridge.restoreReportRelays(recover, signal)),
-    findRun: (key) => withKey(() => bridge.findRun(key)),
-    readRun: (reference) => withKey(() => bridge.readRun(reference)),
-    stopRun: (reference) => withKey(() => bridge.stopRun(reference)),
+    findRun: (...args) => withKey(() => bridge.findRun(...args)),
+    readRun: (...args) => withKey(() => bridge.readRun(...args)),
+    stopRun: (...args) => withKey(() => bridge.stopRun(...args)),
     sendToRun: (...args) => withKey(() => bridge.sendToRun(...args)),
     wasSentToRun: (...args) => withKey(() => bridge.wasSentToRun(...args)),
-    checkHealth: () => withKey(() => bridge.checkHealth()),
+    checkHealth: (...args) => withKey(() => bridge.checkHealth(...args)),
+    readPairingIdentity: (...args) => withKey(() => bridge.readPairingIdentity(...args)),
+    verifyPairingIdentity: (...args) => withKey(() => bridge.verifyPairingIdentity(...args)),
+    setPairingIdentitySource(read) {
+      readCommittedIdentity = read;
+      bridge?.setPairingIdentitySource(read);
+    },
+    get pairingScope() { return target && createHash("sha256").update(target.endpoint.origin).digest("hex"); },
+    get healthWarning() { return bridge?.healthWarning; },
+    get identityState() { return bridge?.identityState ?? "unpaired"; },
     cancelConfirmation: "unchecked",
     close() {
       closed = true;

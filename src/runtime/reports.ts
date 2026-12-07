@@ -122,7 +122,6 @@ export function createAgentReports(db: Db, key: Uint8Array, now: () => number = 
     if (!Number.isSafeInteger(id)) return;
     const run = getRun(db, id);
     if (!run || !isReportRole(run.kind)) return;
-    if (prefix && CLOSED_RUN_STATES.includes(run.state)) return;
     const signer = prefix ? bridgeTokens : tokens;
     if (signer.verifies(identity(run), signature)) return { id, scope: prefix ? "bridge" : "report" };
   }

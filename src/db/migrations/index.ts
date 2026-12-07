@@ -13,6 +13,11 @@ import { sql as cancelAndReportReview } from "./0012-cancel-and-report-review.ts
 import { sql as reportApplicationAttempts } from "./0013-report-application-attempts.ts";
 
 import { sql as publication } from "./0014-publication-waits.ts";
+import { sql as hostHealthTime } from "./0015-host-health-time.ts";
+import { sql as runtimeIdentityState } from "./0016-runtime-identity-state.ts";
+import { sql as runtimePairing } from "./0017-runtime-pairing.ts";
+import { sql as reviewPublication } from "./0018-review-publication.ts";
+import { sql as gateAndMerge } from "./0019-gate-and-merge.ts";
 
 export interface Migration {
   readonly version: number;
@@ -36,4 +41,9 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 12, name: "cancel-and-report-review", sql: cancelAndReportReview },
   { version: 13, name: "report-application-attempts", sql: reportApplicationAttempts },
   { version: 14, name: "publication-waits", sql: publication },
+  { version: 15, name: "host-health-time", sql: hostHealthTime },
+  { version: 16, name: "runtime-identity-state", sql: runtimeIdentityState },
+  { version: 17, name: "runtime-pairing", sql: runtimePairing },
+  { version: 18, name: "review-publication", sql: reviewPublication },
+  { version: 19, name: "gate-and-merge", sql: gateAndMerge },
 ];

@@ -1,15 +1,15 @@
 import { findCardByPullRequest, getNeedsOwner, recordEvent, recordOwnerAction, type Db } from "../db/index.ts";
-import { apply, LINK_OPTIONS, type BatchCommand, type OwnerDecision, type PullRequestSelection, type ReleaseHold } from "../engine/index.ts";
+import { apply, LINK_OPTIONS, type BatchCommand, type OwnerDecision, type Policy, type PullRequestSelection, type ReleaseHold } from "../engine/index.ts";
 import { publicationReviewHead } from "../engine/want.ts";
 import { readBoardRows } from "./board-rows.ts";
 import { isId, refuse } from "./command-error.ts";
 import { notifyDependents } from "../loop/facts.ts";
 import { writeEngineChanges } from "../loop/changes.ts";
-import { projectPolicy } from "./settings-data.ts";
 
 type Body = Record<string, unknown>;
+type PolicyFor = (projectId?: number) => Policy;
 
-export function decide(db: Db, id: number, body: Body, userId: number, at: number): void {
+export function decide(db: Db, id: number, body: Body, userId: number, at: number, policyFor: PolicyFor): void {
   if (typeof body.optionId !== "string") refuse(400, "Choose an option.", "optionId");
   if (body.note !== undefined && (typeof body.note !== "string" || body.note.length > 4000)) {
     refuse(422, "A note must be 4,000 characters or fewer.", "note");
@@ -21,7 +21,7 @@ export function decide(db: Db, id: number, body: Body, userId: number, at: numbe
   if (!row) refuse(404, "No decision with that id.");
   const pullRequest = readPullRequestSelection(body.pullRequest);
   const fact: OwnerDecision = { type: "OwnerDecision", need_id: id, option: body.optionId, pull_request: pullRequest, note, user_id: userId };
-  applyCommand(db, fact, row.card_id ?? undefined, row.batch_id ?? undefined, userId, at);
+  applyCommand(db, fact, row.card_id ?? undefined, row.batch_id ?? undefined, userId, at, policyFor);
 }
 
 function readPullRequestSelection(value: unknown): PullRequestSelection | undefined {
@@ -35,7 +35,7 @@ function readPullRequestSelection(value: unknown): PullRequestSelection | undefi
   return { number, headSha };
 }
 
-export function batchCommand(db: Db, id: number, body: Body, userId: number, at: number): void {
+export function batchCommand(db: Db, id: number, body: Body, userId: number, at: number, policyFor: PolicyFor): void {
   const command = body.command;
   switch (command) {
     case "start": case "pause": case "resume": case "stop":
@@ -48,19 +48,18 @@ export function batchCommand(db: Db, id: number, body: Body, userId: number, at:
   }
   const cardId = isId(body.cardId) ? body.cardId : undefined;
   const fact: BatchCommand = { type: "BatchCommand", batch_id: id, command, card_id: cardId };
-  applyCommand(db, fact, cardId, id, userId, at);
+  applyCommand(db, fact, cardId, id, userId, at, policyFor);
 }
 
-export function cardCommand(db: Db, id: number, body: Body, userId: number, at: number): void {
+export function cardCommand(db: Db, id: number, body: Body, userId: number, at: number, policyFor: PolicyFor): void {
   if (body.command !== "release_hold") refuse(400, "Unknown card command.", "command");
-  applyCommand(db, { type: "ReleaseHold", card_id: id, user_id: userId }, id, undefined, userId, at);
+  applyCommand(db, { type: "ReleaseHold", card_id: id, user_id: userId }, id, undefined, userId, at, policyFor);
 }
 
 function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold, cardId: number | undefined,
-  batchId: number | undefined, userId: number, at: number): void {
-  const rows = readBoardRows(db);
-  const view = rows.view(cardId, batchId);
-  const policy = projectPolicy(db, rows.policy, view.card?.project_id ?? view.batch?.project_id);
+  batchId: number | undefined, userId: number, at: number, policyFor: PolicyFor): void {
+  const view = readBoardRows(db).view(cardId, batchId);
+  const policy = policyFor(view.card?.project_id ?? view.batch?.project_id);
   if (fact.type === "OwnerDecision" && fact.option === "review_current_head" && view.card !== null) {
     const pr = publicationReviewHead(view);
     if (pr !== null) view.pr_owner_card_id = findCardByPullRequest(db, view.card.project_id, pr.number)?.id ?? null;
@@ -91,5 +90,5 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold, 
     needs_owner_id: decision ? fact.need_id : null, at, detail });
   recordEvent(db, { at, kind, card_id: cardId, actor, data: detail });
   writeEngineChanges(db, result.changes, at, actor);
-  notifyDependents(db, result.changes, at, (projectId) => projectPolicy(db, rows.policy, projectId));
+  notifyDependents(db, result.changes, at, policyFor);
 }

@@ -12,7 +12,7 @@ import {
 } from "../src/loop/index.ts";
 import { FakeT3CodeTransport, RuntimeError, T3CodeBridge, T3CodeRuntime, T3CodeTransportError } from "../src/runtime/index.ts";
 import type { Checkpoint } from "../src/loop/outbox.ts";
-import { GitHubRequestError, type TaskSourceBatch } from "../src/task-source/index.ts";
+import { GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskSourceBatch } from "../src/task-source/index.ts";
 import { readBoardRows } from "../src/server/board-rows.ts";
 import { batchCommand } from "../src/server/now-commands.ts";
 import { readNow } from "../src/server/now-view.ts";
@@ -189,6 +189,303 @@ function report(loop: EngineLoop, run: db.RunRow, result: unknown) {
   const { card_id, launch_key } = run;
   return loop.accept({ type: "RunReported", card_id, launch_key, result });
 }
+
+function publicationGitHub(clock: FakeClock) {
+  const comments: { id: number; body: string }[] = [];
+  const reviews: { id: number; body: string; commit_id: string; state: string; user: { id: number } }[] = [];
+  const writes: { path: string; payload: Record<string, unknown>; authorization: string | null }[] = [];
+  const remote = {
+    comments, reviews, writes, head: SHA1, author: 1, reviewer: 2, status: 200, showReviews: true, showComments: true,
+    timeout: undefined as "summary" | "approval" | undefined,
+    preflightTimeout: undefined as "summary" | "approval" | undefined,
+    pullClosed: false,
+  };
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const path = url.pathname;
+    if (init?.method === "POST") {
+      const payload = JSON.parse(String(init.body)) as Record<string, unknown>;
+      writes.push({ path, payload, authorization: new Headers(init.headers).get("authorization") });
+      if (path === "/repos/example/tasks/issues/17/comments") {
+        const row = { id: 11, body: String(payload.body) };
+        comments.push(row);
+        return remote.timeout === "summary" ? new Promise<Response>(() => {}) : Response.json(row, { status: 201 });
+      }
+      assert.equal(path, "/repos/example/tasks/pulls/17/reviews");
+      if (remote.status !== 200) return Response.json({ message: "Private provider response" }, { status: remote.status });
+      const row = {
+        id: 12, body: String(payload.body), commit_id: String(payload.commit_id), state: "APPROVED", user: { id: remote.reviewer },
+      };
+      reviews.push(row);
+      return remote.timeout === "approval" ? new Promise<Response>(() => {}) : Response.json(row);
+    }
+    if (path === "/user") {
+      if (remote.preflightTimeout === "approval") return new Promise<Response>(() => {});
+      return Response.json({ id: remote.reviewer });
+    }
+    if (path === "/repos/example/tasks/pulls/17") {
+      return Response.json({
+        number: 17, state: remote.pullClosed ? "closed" : "open", merged: false, head: { sha: remote.head }, user: { id: remote.author },
+      });
+    }
+    if (path === "/repos/example/tasks/issues/17/comments") {
+      if (remote.preflightTimeout === "summary") return new Promise<Response>(() => {});
+      return Response.json(remote.showComments ? comments : []);
+    }
+    if (path === "/repositories/7/pulls/17/reviews" && url.searchParams.get("page") === "2") {
+      return Response.json(remote.showReviews ? reviews : []);
+    }
+    assert.equal(path, "/repos/example/tasks/pulls/17/reviews");
+    return Response.json([], {
+      headers: { link: '<https://api.github.com/repositories/7/pulls/17/reviews?page=2>; rel="next"' },
+    });
+  };
+  const taskSource = new GitHubTaskSource("task-credential", { fetch: fetcher, now: clock.now });
+  taskSource.readChanges = async () => emptyTasks();
+  const reviewer = new GitHubTaskSource("reviewer-credential", { fetch: fetcher, now: clock.now });
+  return { remote, taskSource, reviewer };
+}
+
+async function startPublicationReview(conn: db.Db, loop: EngineLoop, batchId: number, first: number) {
+  startBatch(loop, batchId);
+  await drain();
+  report(loop, running(conn, first), { pr_number: 17, head_sha: SHA1, summary: "Private work summary" });
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 17, state: "open", head_sha: SHA1 });
+  await drain();
+  return running(conn, first);
+}
+
+function reviewStatuses(conn: db.Db, run: db.RunRow) {
+  const snapshot = readNow(conn, readBoardRows(conn), { timezone: "UTC", dayStart: 0, runtimes: [] });
+  return snapshot.cards.find((card) => card.id === run.card_id)?.detail.runs.find(({ id }) => id === run.id)?.reviewPublications;
+}
+
+test("an accepted changes verdict posts a structured PR summary without a native approval", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const { remote, taskSource, reviewer } = publicationGitHub(clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime(), {
+    taskSource, reviewPublication: { reviewer },
+  });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const review = await startPublicationReview(conn, loop, batchId, first);
+  persistReport(conn, review, {
+    verdict: "changes", reviewed_sha: SHA1, findings: [{ severity: "major", title: "Handle an empty list" }],
+  });
+  loop.wake();
+  await drain();
+  assert.deepEqual(remote.writes.map((item) => item.path), ["/repos/example/tasks/issues/17/comments"]);
+  const { body } = remote.comments[0];
+  assert.match(body, /agent review/i);
+  assert.match(body, /Changes requested/);
+  assert.ok(body.includes(SHA1) && body.includes("Handle an empty list"));
+  assert.ok(!body.includes("Private work summary"));
+  assert.deepEqual(reviewStatuses(conn, review), [{ kind: "summary", text: "Published on GitHub." }]);
+  assert.deepEqual(errors, []);
+});
+
+test("GitHub approval uses the reviewer credential and exact head, then a push requires another review", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const { remote, taskSource, reviewer } = publicationGitHub(clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime(), { taskSource, reviewPublication: { reviewer } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const review = await startPublicationReview(conn, loop, batchId, first);
+  report(loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+  await drain();
+  assert.deepEqual(remote.writes.map(({ path, authorization }) => [path, authorization]), [
+    ["/repos/example/tasks/issues/17/comments", "Bearer task-credential"],
+    ["/repos/example/tasks/pulls/17/reviews", "Bearer reviewer-credential"],
+  ]);
+  assert.equal(remote.writes[1].payload.event, "APPROVE");
+  assert.equal(remote.writes[1].payload.commit_id, SHA1);
+  assert.deepEqual(reviewStatuses(conn, review), [
+    { kind: "summary", text: "Published on GitHub." }, { kind: "approval", text: "Published on GitHub." },
+  ]);
+  assert.equal(db.getCard(conn, first)?.stage, "merge", "the existing owner merge decision is still required");
+  remote.head = SHA2;
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 17, state: "open", head_sha: SHA2 });
+  await drain();
+  assert.equal(running(conn, first).base_sha, SHA2);
+  assert.equal(db.listOpenNeedsOwner(conn).some(({ kind }) => kind === "ready_to_merge"), false);
+  assert.equal(remote.reviews.length, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("a newer head discovered before the GitHub write skips the approval and starts re-review", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const { remote, taskSource, reviewer } = publicationGitHub(clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime(), { taskSource, reviewPublication: { reviewer } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const review = await startPublicationReview(conn, loop, batchId, first);
+  let completeOldPoll!: (batch: TaskSourceBatch) => void;
+  const prior = new Promise<TaskSourceBatch>((resolve) => { completeOldPoll = resolve; });
+  const projectId = db.getCard(conn, first)!.project_id;
+  const oldPoll = syncProjectTasks(conn, projectId, { readChanges: () => prior }, { at: clock.now() });
+  remote.head = SHA2;
+  report(loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+  await drain();
+  assert.equal(remote.comments.length, 1, "the summary records the accepted verdict at its reviewed commit");
+  assert.ok(remote.comments[0].body.includes(SHA1));
+  assert.equal(remote.writes.length, 1);
+  assert.equal(running(conn, first).base_sha, SHA2);
+  assert.match(reviewStatuses(conn, review)?.[1].text ?? "", /Skipped/);
+  completeOldPoll({ ...emptyTasks(), pullRequests: [{ number: 17, state: "open", headSha: SHA1 }] });
+  await assert.rejects(oldPoll, StaleTaskSyncError);
+  assert.deepEqual(errors, []);
+});
+
+test("summary-only publication and skipped or rejected native approvals leave the owner merge decision available", async (t) => {
+  for (const scenario of ["summary only", "same as author", "GitHub rejection"] as const) {
+    await t.test(scenario, async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:", { now: clock.now });
+      const { batchId, first } = fixture(conn, clock);
+      const { remote, taskSource, reviewer } = publicationGitHub(clock);
+      if (scenario === "same as author") remote.author = remote.reviewer;
+      if (scenario === "GitHub rejection") remote.status = 422;
+      const { loop, errors } = setup(conn, clock, new FakeRuntime(), {
+        taskSource, reviewPublication: { reviewer: scenario === "summary only" ? undefined : reviewer },
+      });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      const review = await startPublicationReview(conn, loop, batchId, first);
+      report(loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+      await drain();
+      const statuses = reviewStatuses(conn, review);
+      assert.deepEqual(statuses?.[0], { kind: "summary", text: "Published on GitHub." });
+      const approval = statuses?.[1]?.text ?? "";
+      if (scenario === "summary only") assert.equal(statuses?.length, 1);
+      else assert.match(approval, scenario === "same as author" ? /Skipped.*GitHub.*own pull request/ : /HTTP 422.*Check/);
+      assert.ok(db.listOpenNeedsOwner(conn).some(({ kind }) => kind === "ready_to_merge"));
+      assert.doesNotMatch(approval, /Private provider response|reviewer-credential/);
+      assert.equal(remote.reviews.length, 0);
+      assert.equal(remote.writes.length, scenario === "GitHub rejection" ? 2 : 1);
+      assert.deepEqual(errors, []);
+    });
+  }
+});
+
+test("a GitHub timeout during preflight allows the unsent artifact to retry", async (t) => {
+  for (const kind of ["summary", "approval"] as const) {
+    await t.test(kind, async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:", { now: clock.now });
+      const { batchId, first } = fixture(conn, clock);
+      const { remote, taskSource, reviewer } = publicationGitHub(clock);
+      const { loop, errors } = setup(conn, clock, new FakeRuntime(), { taskSource, reviewPublication: { reviewer }, portTimeoutMs: 10 });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      const review = await startPublicationReview(conn, loop, batchId, first);
+      remote.preflightTimeout = kind;
+      report(loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+      await drain();
+      clock.advance(10);
+      await drain();
+      assert.match(reviewStatuses(conn, review)?.find((status) => status.kind === kind)?.text ?? "", /will try again/);
+      assert.equal(kind === "summary" ? remote.comments.length : remote.reviews.length, 0);
+      remote.preflightTimeout = undefined;
+      clock.advance(10);
+      await drain();
+      assert.equal(remote.comments.length, 1);
+      assert.equal(remote.reviews.length, 1);
+      assert.deepEqual(errors, []);
+    });
+  }
+});
+
+test("a closed PR can receive its waiting approval after it reopens at the same commit", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const { remote, taskSource, reviewer } = publicationGitHub(clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime(), { taskSource, reviewPublication: { reviewer } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const review = await startPublicationReview(conn, loop, batchId, first);
+  remote.pullClosed = true;
+  report(loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+  await drain();
+  assert.equal(remote.reviews.length, 0);
+  assert.match(reviewStatuses(conn, review)?.[1].text ?? "", /if this pull request reopens/);
+  remote.pullClosed = false;
+  clock.advance(100);
+  await drain();
+  assert.equal(remote.reviews.length, 1);
+  assert.equal(remote.reviews[0].commit_id, SHA1);
+  assert.deepEqual(errors, []);
+});
+
+test("GitHub timeouts and uncommitted delivery receipts reconcile across restart without a second write", async (t) => {
+  for (const interruption of ["summary timeout", "approval timeout", "approval crash"] as const) {
+    await t.test(interruption, async (t) => {
+      const kind = interruption.startsWith("summary") ? "summary" : "approval";
+      const crash = interruption.endsWith("crash");
+      const directory = mkdtempSync(join(tmpdir(), "review-publication-"));
+      const file = join(directory, "state.db");
+      const clock = new FakeClock();
+      const { remote, taskSource, reviewer } = publicationGitHub(clock);
+      const runtime = new FakeRuntime();
+      const options = { taskSource, reviewPublication: { reviewer }, portTimeoutMs: 10 };
+      let conn = db.openDatabase(file, { now: clock.now });
+      let engine = setup(conn, clock, runtime, {
+        ...options,
+        checkpoint: (point, row) => {
+          if (!crash || point !== "delivery_returned" || row.kind !== "review_approval") return;
+          void engine.loop.stop();
+          throw new Error("fixture interrupted after GitHub accepted the approval");
+        },
+      });
+      t.after(async () => {
+        await engine.loop.stop();
+        conn.close();
+        rmSync(directory, { force: true, recursive: true });
+      });
+      const { batchId, first } = fixture(conn, clock);
+      const review = await startPublicationReview(conn, engine.loop, batchId, first);
+      remote.timeout = crash ? undefined : kind;
+      remote.showComments = kind !== "summary";
+      remote.showReviews = kind !== "approval";
+      report(engine.loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+      await drain();
+      if (!crash) {
+        clock.advance(10);
+        await drain();
+      }
+      assert.match(reviewStatuses(conn, review)?.find((status) => status.kind === kind)?.text ?? "",
+        crash ? /Publishing/ : /Checking GitHub/);
+      assert.equal(remote.comments.length, 1);
+      assert.equal(remote.reviews.length, 1);
+      await engine.loop.stop();
+      conn.close();
+
+      remote.showComments = true;
+      remote.showReviews = true;
+      if (kind === "approval") remote.reviews[0].state = "DISMISSED";
+      clock.advance(100);
+      conn = db.openDatabase(file, { now: clock.now });
+      if (interruption === "approval timeout") {
+        engine = setup(conn, clock, runtime, { ...options, reviewPublication: {} });
+        engine.loop.start();
+        for (let attempt = 0; attempt < 5; attempt++) {
+          await drain();
+          clock.advance(100);
+        }
+        assert.match(reviewStatuses(conn, review)?.[1].text ?? "", /Configure.*reviewer token/);
+        await engine.loop.stop();
+      }
+      engine = setup(conn, clock, runtime, options);
+      engine.loop.start();
+      await drain();
+      assert.equal(remote.writes.length, 2);
+      assert.deepEqual(reviewStatuses(conn, review), [
+        { kind: "summary", text: "Published on GitHub." }, { kind: "approval", text: "Published on GitHub." },
+      ]);
+      assert.deepEqual(engine.errors, []);
+    });
+  }
+});
 
 test("start survives a crash at each persistence and delivery boundary", async (t) => {
   const states: Record<Checkpoint, [db.OutboxState, db.RunState, number]> = {
@@ -1571,7 +1868,7 @@ test("batch stop cancels a lost start even after its valid report exhausted appl
       if (entryPoint === "loop") {
         assert.equal(loop.accept({ type: "BatchCommand", batch_id: batchId, command: "stop" }).reason, "applied");
       } else {
-        db.transaction(conn, () => batchCommand(conn, batchId, { command: "stop" }, owner, clock.now()));
+        db.transaction(conn, () => batchCommand(conn, batchId, { command: "stop" }, owner, clock.now(), loop.policyFor));
         loop.wake();
       }
       const key = `cancel:${run.launch_key}`;
@@ -1669,6 +1966,228 @@ test("a reminder with a lost reply is reconciled by its original dedupe key", as
   assert.equal(db.getOutboxByKey(conn, marker)?.state, "sent");
   await loop.stop();
   conn.close();
+});
+
+test("a permanent reminder refusal offers cancellation choices and keeps the worker slot", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  runtime.send = async () => { throw new RuntimeError("permanent", { reason: "resume-unavailable" }); };
+  const { loop } = setup(conn, clock, runtime);
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  loop.accept({ type: "RunObserved", run_id: run.id, observation_id: "idle", status: "idle" });
+  await drain();
+  assert.equal(db.getOutboxByKey(conn, `nudge:${run.launch_key}:1`)?.state, "failed");
+  const [need] = db.listOpenNeedsOwner(conn);
+  assert.equal(need?.kind, "run_overdue");
+  assert.equal(need.run_id, run.id);
+  assert.match(need.reason, /runtime refused the reminder/i);
+  assert.deepEqual(JSON.parse(need.options!), ["cancel_retry", "cancel_hold"]);
+  assert.ok(db.getOpenLease(conn, run.id));
+});
+
+test("startup repairs a failed reminder and an old Wait longer choice from a pre-upgrade database", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "reminder-upgrade-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "state.db");
+  const clock = new FakeClock();
+  const old = db.openDatabase(file, { migrations: db.MIGRATIONS.slice(0, 14) });
+  const { first, worker } = fixture(old, clock);
+  const run = db.reserveRun(old, { card_id: first, kind: "work", host_id: worker, deadline_at: clock.now() + 100 }, clock.now());
+  db.transitionRun(old, run.id, "starting", clock.now(), "test");
+  db.transitionRun(old, run.id, "running", clock.now(), "test", { external_ref: "old-run" });
+  const { launch_key } = run;
+  const key = `nudge:${launch_key}:1`;
+  const failed = db.enqueueOutbox(old, { kind: "send", dedupe_key: key, card_id: first, run_id: run.id,
+    payload: { launch_key, external_ref: "old-run", message: "report" } }, clock.now())!;
+  db.moveOutbox(old, failed, "pending", "failed", { last_error: "permanent" });
+  const cause = db.recordEvent(old, { kind: "need.opened", at: clock.now(), card_id: first, actor: "engine" });
+  const previous = db.openNeedsOwner(old, { card_id: first, run_id: run.id, kind: "run_overdue", reason: "Over time",
+    options: ["wait_longer", "cancel_retry", "cancel_hold"], recommended_action: "wait_longer", cause_event_id: cause }, clock.now());
+  old.close();
+
+  const conn = db.openDatabase(file);
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.start();
+  await drain();
+  const entry = db.listOpenNeedsOwner(conn).find((need) => need.kind === "run_overdue")!;
+  assert.notEqual(entry.id, previous);
+  assert.deepEqual(JSON.parse(entry.options!), ["cancel_retry", "cancel_hold"]);
+  await loop.stop();
+  loop.start();
+  await drain();
+  assert.equal(db.listOpenNeedsOwner(conn).find((need) => need.kind === "run_overdue")?.id, entry.id);
+  assert.equal(db.listCardHistory(conn, first).filter((event) => event.kind === "ReminderRefused").length, 1);
+  assert.equal(db.getOutbox(conn, failed)?.state, "failed");
+});
+
+test("a host-wide runtime warning opens one visible entry and healthy recovery closes it", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first, worker } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let available = true;
+  runtime.health = async () => available ? { available } : { available, warning: "missing_threads" };
+  const { loop } = setup(conn, clock, runtime, { safetyIntervalMs: 10 });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  available = false;
+  clock.advance(10);
+  await drain();
+  const entry = db.listOpenNeedsOwner(conn).find((need) => need.kind === "host_unhealthy")!;
+  assert.equal(entry.run_id, run.id);
+  assert.equal(db.getHost(conn, worker)?.state, "offline");
+  const now = readNow(conn, readBoardRows(conn), { timezone: "UTC", dayStart: 0, runtimes: [] });
+  assert.equal(now.needs.find((need) => need.id === entry.id)?.kind, "host_unhealthy");
+  clock.advance(10);
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwner(conn).filter((need) => need.kind === "host_unhealthy").map(({ id }) => id), [entry.id]);
+  assert.ok(db.getOpenLease(conn, run.id));
+  available = true;
+  clock.advance(10);
+  await drain();
+  assert.equal(db.getNeedsOwner(conn, entry.id)?.resolution, "host_recovered");
+  assert.equal(db.getHost(conn, worker)?.state, "online");
+});
+
+test("a refusal arriving after the deadline replaces the overdue choices", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let rejectSend!: (error: RuntimeError) => void;
+  runtime.send = () => new Promise((_resolve, reject) => { rejectSend = reject; });
+  const { loop } = setup(conn, clock, runtime);
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  loop.accept({ type: "RunObserved", run_id: run.id, observation_id: "idle", status: "idle" });
+  await drain();
+  clock.advance(50);
+  await drain();
+  const earlier = db.listOpenNeedsOwner(conn).find((need) => need.kind === "run_overdue")!;
+  assert.ok(JSON.parse(earlier.options!).includes("wait_longer"));
+  rejectSend(new RuntimeError("permanent"));
+  await drain();
+  const [replacement] = db.listOpenNeedsOwner(conn).filter((need) => need.kind === "run_overdue");
+  assert.notEqual(replacement?.id, earlier.id);
+  assert.match(replacement?.reason ?? "", /runtime refused the reminder/i);
+  assert.deepEqual(JSON.parse(replacement!.options!), ["cancel_retry", "cancel_hold"]);
+  assert.equal(db.getNeedsOwner(conn, earlier.id)?.resolution, "reminder_refused");
+  assert.ok(db.listCardHistory(conn, first).some((event) => event.kind === "ReminderRefused"));
+});
+
+test("temporary or unconfirmed reminder delivery ends in the same owner entry after the retry budget", async (t) => {
+  for (const failure of ["refused", "unclear"] as const) await t.test(failure, async (t) => {
+    const clock = new FakeClock();
+    const conn = db.openDatabase(":memory:");
+    const { batchId, first } = fixture(conn, clock);
+    const runtime = new FakeRuntime();
+    let deliveries = 0;
+    runtime.send = async () => { deliveries++; throw new RuntimeError(failure); };
+    runtime.wasSent = async () => { throw new RuntimeError("unclear"); };
+    const { loop } = setup(conn, clock, runtime, { maxOutboxAttempts: 2, maxLookupAttempts: 2, safetyIntervalMs: 15 });
+    t.after(async () => { await loop.stop(); conn.close(); });
+    startBatch(loop, batchId);
+    await drain();
+    const run = running(conn, first);
+    loop.accept({ type: "RunObserved", run_id: run.id, observation_id: "idle", status: "idle" });
+    await drain();
+    assert.equal(db.listOpenNeedsOwner(conn).length, 0);
+    clock.advance(15);
+    await drain();
+    clock.advance(15);
+    await drain();
+    assert.equal(db.getOutboxByKey(conn, `nudge:${run.launch_key}:1`)?.state, "failed");
+    assert.equal(deliveries, failure === "refused" ? 2 : 1);
+    const [need] = db.listOpenNeedsOwner(conn);
+    assert.equal(need?.kind, "run_overdue");
+    assert.match(need.reason, failure === "refused" ? /repeated attempts/i : /could not confirm delivery/i);
+    assert.deepEqual(JSON.parse(need.options!), ["cancel_retry", "cancel_hold"]);
+    assert.ok(db.getOpenLease(conn, run.id));
+  });
+});
+
+test("a runtime's unconfirmed gone observation cannot release a worker slot", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let goneConfirmed = false;
+  runtime.status = async () => ({ status: "gone", id: `gone:${goneConfirmed}`, goneConfirmed });
+  const { loop } = setup(conn, clock, runtime, { safetyIntervalMs: 10 });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  clock.advance(10);
+  await drain();
+  assert.equal(db.getRun(conn, run.id)?.state, "running");
+  assert.ok(db.getOpenLease(conn, run.id));
+  assert.deepEqual(db.listRunObservations(conn, run.id), []);
+  goneConfirmed = true;
+  clock.advance(10);
+  await drain();
+  assert.equal(db.getRun(conn, run.id)?.error_class, "gone");
+  assert.equal(db.getOpenLease(conn, run.id), undefined);
+});
+
+test("pull request verification commits before a slow issue lane can exhaust its own budget", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { first } = fixture(conn, clock);
+  db.setCardStage(conn, first, { stage: "fix", waiting_on: "merge", at: clock.now(), actor: "test" });
+  db.setCardPullRequest(conn, first, { pr_number: 1, head_sha: SHA1 });
+  const calls: string[] = [];
+  let issueSignal: AbortSignal | undefined;
+  const taskSource: TaskSource = {
+    separatePolls: true,
+    async readChanges(_repo, cursor, _targets, signal, _remaining, poll) {
+      calls.push(poll?.lane ?? "shared");
+      if (poll?.lane !== "pulls") {
+        issueSignal = signal;
+        return new Promise(() => {});
+      }
+      return { ...emptyTasks(), cursor: cursor ?? emptyTasks().cursor,
+        pullRequests: [{ number: 1, state: "open", headSha: SHA2 }] };
+    },
+    findComment: async () => null, postComment: async () => {}, setLabel: async () => {}, setState: async () => {},
+  };
+  const { loop } = setup(conn, clock, new FakeRuntime(), { taskSource, portTimeoutMs: 20 });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.start();
+  await drain();
+  assert.deepEqual(calls, ["pulls", "issues"]);
+  assert.equal(db.getCard(conn, first)?.head_sha, SHA2);
+  assert.equal(issueSignal?.aborted, false);
+  clock.advance(20);
+  await drain();
+  assert.equal(issueSignal?.aborted, true);
+  assert.equal(db.getCard(conn, first)?.head_sha, SHA2);
+});
+
+test("Settings displays the automatic health state with its own observation time", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { worker } = fixture(conn, clock);
+  db.setHostRuntimeHealth(conn, worker, "offline", clock.now());
+  clock.advance(10);
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.start();
+  await drain();
+  const settings = readSettings(conn, readBoardRows(conn), "UTC", DEFAULT_CHOICES);
+  const server = settings.servers.find(({ id }) => id === worker);
+  assert.equal(server?.state, "ok");
+  assert.equal(server.checkedAt, clock.now());
 });
 
 test("the inbox records a late engine outcome without applying the report to a closed run", async (t) => {
@@ -2187,12 +2706,14 @@ function bridgeFixture(t: TestContext, conn: db.Db, withWorkerProbe = true) {
   let terminalReads = 0;
   let probes = 0;
   let workerStopped = false;
+  let archivedAt: string | null = null;
   t.mock.method(globalThis, "fetch", async (url: URL) => {
+    if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId: "test-environment" });
     if (url.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
     if (url.pathname.endsWith("/shell")) return Response.json({});
     assert.equal(decodeURIComponent(url.pathname), `/api/orchestration/threads/${threadId}`);
     if (interrupted) terminalReads++;
-    return Response.json({ projection: { thread: { id: threadId, projectId: "example/tasks" }, runs: [{
+    return Response.json({ projection: { thread: { id: threadId, projectId: "example/tasks", archivedAt }, runs: [{
       id: "native-run", threadId, userMessageId: messageId,
       status: interrupted ? "interrupted" : "running", completedAt: interrupted ? "2026-12-06T12:00:00Z" : null,
     }] } });
@@ -2238,6 +2759,7 @@ function bridgeFixture(t: TestContext, conn: db.Db, withWorkerProbe = true) {
   });
   return { runtime: new T3CodeRuntime(bridge, () => undefined),
     get probes() { return probes; }, get terminalReads() { return terminalReads; },
+    archiveThread() { archivedAt = "earlier"; },
     stopWorker() { workerStopped = true; } };
 }
 
@@ -2325,9 +2847,41 @@ test("a bridge without a worker probe warns in Settings, retries unchecked stops
   const [need] = db.listOpenNeedsOwnerFor(conn, { card_id: first }).filter((entry) => entry.kind === "cancel_unclear");
   assert.equal(need?.run_id, run.id);
   assert.match(need!.reason, /worker may still be running/i);
-  assert.deepEqual(await runtime.health(), { available: true, cancelConfirmation: "unchecked" });
+  assert.deepEqual(await runtime.health(), { available: true, cancelConfirmation: "unchecked", identityState: "unpaired" });
   const settings = readSettings(conn, readBoardRows(conn), "UTC", DEFAULT_CHOICES);
   assert.match(settings.servers.find((host) => host.id === worker)!.line, /cancel cannot be confirmed automatically/i);
+});
+
+test("an archived active turn reaches the audited cancel decision without a polling loop", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const owner = db.insertUser(conn, "owner", clock.now());
+  const bridge = bridgeFixture(t, conn);
+  const { loop } = setup(conn, clock, bridge.runtime, { policy: (id) => {
+    const policy = defaultPolicy(id);
+    policy.routing.work.model = "codex/example-model";
+    return policy;
+  } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  bridge.archiveThread();
+  clock.advance(run.deadline_at! - clock.now());
+  await drain();
+  const overdue = db.listOpenNeedsOwner(conn).find((need) => need.kind === "run_overdue")!;
+  assert.equal(loop.accept({ type: "OwnerDecision", need_id: overdue.id, option: "cancel_retry", user_id: owner }).reason, "applied");
+  await drain();
+  const key = `cancel:${run.launch_key}`;
+  assert.equal(db.getOutboxByKey(conn, key)?.state, "failed");
+  assert.equal(db.getOutboxByKey(conn, key)?.attempts, 1);
+  assert.equal(bridge.terminalReads, 0);
+  assert.ok(db.getOpenLease(conn, run.id));
+  const cancel = db.listOpenNeedsOwner(conn).find((need) => need.kind === "cancel_unclear")!;
+  assert.equal(loop.accept({ type: "OwnerDecision", need_id: cancel.id, option: "treat_as_gone", user_id: owner }).reason, "applied");
+  assert.deepEqual(JSON.parse(db.listOwnerActions(conn, first).at(-1)!.detail!), { option: "treat_as_gone" });
+  assert.equal(db.getOpenLease(conn, run.id), undefined);
 });
 
 test("look again re-arms one capped cancel round, keeps one entry, and lets the owner release the slot", async (t) => {

@@ -61,9 +61,35 @@ opens its start-unclear entry at the existing deadline and can continue looking 
 The outbox can replay a reservation before the bridge crosses its durable WebSocket send boundary.
 The replay uses the original command and message IDs. After that boundary, recovery uses lookup
 through the original message ID. The bridge retains definite pre-send and API refusals on the
-original key. A known thread that disappears or is archived produces a gone observation for its
+original key. A confirmed missing or archived thread produces a gone observation for its
 active run. A visible queued run has an explicit queued observation. The loop uses its existing
 running deadline and opens the overdue entry if the turn stays queued.
+
+A reminder for a missing report sends a keyed turn into the same thread. It keeps the
+original app run and uses a new socket scoped to the reminder turn. Status follows it once
+acceptance is verified. Cancellation interrupts the parent and each dispatched reminder by its own turn ID.
+The worker slot stays occupied until the parent and every dispatched reminder have stop evidence.
+An invisible reminder stays unresolved through the existing capped retries and audited owner decision.
+A refusal or exhausted retry budget offers Cancel and retry and Cancel and
+hold, replacing any existing Wait longer entry. If the run closes during dispatch, the
+report transaction rejects any late relay submission.
+
+Only periodic status checks count toward absence. Two matching observations of a thread 404 or
+archive must be at least one configured safety interval apart and within three intervals, with
+a healthy host probe or known thread read between them. A successful post-sweep health check
+verifies the pair, and the next status check can consume it for three intervals after the
+second observation. Provisional evidence survives restart. An available turn clears its
+thread's absence evidence.
+
+Operators use **Pair environment** or **Pair again** in Settings. The app records the environment
+identity in the same transaction as the successful test. The request retains the first observed
+identity so recovery cannot pair a different one. The bridge uses the committed pin and retains
+existing pins as confirmed until an operator replaces them.
+Matching identity is required to verify and consume absence.
+An identity change or concurrent 404s across threads makes the host unavailable and opens
+one informational Needs you entry when there is an affected run. A healthy check closes the
+entry. An archived thread with stale active work cannot confirm cancellation. The owner can
+use the audited Treat as gone decision after independently confirming the worker stopped.
 
 The reporter subprocess gets `APP_REPORT_URL` and `APP_REPORT_TOKEN` in its environment. The
 agent submits JSON through an owner-only local socket and receives an HTTP status. A hostile

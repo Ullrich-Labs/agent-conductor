@@ -23,7 +23,8 @@ Done when: one real batch runs from start to review to fix without anyone asking
 Content:
 
 - The core runs the test gate on the exact commit.
-- Merge train: one card at a time, in order, through GitHub. See the [gate and merge acceptance checks](design/gate-and-merge.md).
+- Merge train: one card at a time, in order, through GitHub.
+- Publish accepted review summaries in the pull request conversation, with optional native GitHub approvals for the exact reviewed head.
 - A deadline on every wait.
 - Servers read over SSH: load, disk, worktrees, branches, containers. See the [inventory prototype](operations/ssh-inventory.md).
 - Cleanup proposals that the owner approves. See the [worktree and branch preview](operations/cleanup-preview.md).
@@ -42,6 +43,7 @@ Content:
 - A weekly report.
 - Test-failure triage by a language model, in a fresh context each time.
 - A second agent runtime: Claude Code and Codex on the command line over SSH.
+- Alert channel: owner alerts for "Needs you" entries reach the owner reliably (issue #27).
 
 Done when: the forecast error is shown and falls, and a second person runs a batch on their own machine.
 

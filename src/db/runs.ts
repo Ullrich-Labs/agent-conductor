@@ -21,6 +21,7 @@ export interface RunRow {
   external_ref: string | null;
   state: RunState;
   base_sha: string | null;
+  review_pr_number: number | null;
   head_sha: string | null;
   started_at: number | null;
   ended_at: number | null;
@@ -104,6 +105,7 @@ export interface NewRun {
   model?: string | null;
   effort?: string | null;
   base_sha?: string | null;
+  review_pr_number?: number | null;
 }
 
 /**
@@ -120,12 +122,13 @@ export function reserveRun(db: Db, newRun: NewRun, at: number, cause = "granted"
         { card_id: newRun.card_id, kind: newRun.kind },
       )?.next ?? 1;
     const launch = launchKey(getInstallationId(db), newRun.card_id, newRun.kind, attempt);
+    const reviewPr = newRun.review_pr_number ?? null;
     const id = insert(
       db,
       `INSERT INTO run (card_id, kind, attempt, parent_run_id, host_id, runtime, model, effort, launch_key,
-                        state, base_sha, deadline_at, created_at)
+                        state, base_sha, deadline_at, created_at${reviewPr === null ? "" : ", review_pr_number"})
        VALUES (:card_id, :kind, :attempt, :parent_run_id, :host_id, :runtime, :model, :effort, :launch_key,
-               'reserved', :base_sha, :deadline_at, :at)`,
+               'reserved', :base_sha, :deadline_at, :at${reviewPr === null ? "" : ", :review_pr_number"})`,
       {
         card_id: newRun.card_id,
         kind: newRun.kind,
@@ -137,6 +140,7 @@ export function reserveRun(db: Db, newRun: NewRun, at: number, cause = "granted"
         effort: newRun.effort ?? null,
         launch_key: launch,
         base_sha: newRun.base_sha ?? null,
+        ...(reviewPr === null ? {} : { review_pr_number: reviewPr }),
         deadline_at: newRun.deadline_at,
         at,
       },

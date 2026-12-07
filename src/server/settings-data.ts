@@ -2,6 +2,12 @@ import { all, getSettingValue, one, type Db, type ProjectRow } from "../db/index
 import type { Policy } from "../engine/index.ts";
 import type { Choices, ConnectionView, RulesDefaults, TestTarget, TestView } from "../settings/contract.ts";
 
+export const GITHUB_REVIEWER_CONNECTION = {
+  id: "github.reviewer", kind: "github", name: "GitHub reviewer", secretName: "github.reviewer.token", label: "Reviewer token",
+  okLine: "The reviewer account can authenticate with GitHub.",
+  setupLine: "Optional. Add a reviewer token with pull request write access to publish native GitHub approvals.",
+} as const;
+
 export const CONNECTIONS = [
   {
     id: "github", kind: "github", name: "GitHub", secretName: "github.token", label: "Token",
@@ -13,6 +19,7 @@ export const CONNECTIONS = [
     label: "Access token", okLine: "The runtime health endpoint is reachable.",
     setupLine: "Add the runtime's access token.",
   },
+  GITHUB_REVIEWER_CONNECTION,
 ] as const satisfies readonly {
   id: string; kind: ConnectionView["kind"]; name: string; secretName: string; label: string; okLine: string; setupLine: string;
 }[];
@@ -41,7 +48,10 @@ export interface TestRequest {
   id: string | number;
   keyRevision: number | null;
   commandId?: string;
+  pairing?: { by: number; reason: "initial_pairing" | "replace_identity"; issuer: string; expectedIdentity?: string };
 }
+
+export const TEST_TIMEOUT_MS = 60_000;
 
 const TEST_MESSAGES = {
   passed: "The check passed.",
@@ -54,6 +64,7 @@ const TEST_MESSAGES = {
   server_check_not_connected: "Configure the runtime’s server health endpoint to test this server.",
   key_unavailable: "The key required for this check is unavailable.",
   superseded: "The key changed before the check could run. Test again.",
+  pairing_failed: "Pairing failed. Check the server address and credentials, then try again.",
 } as const;
 
 export type TestOutcome = keyof typeof TEST_MESSAGES;

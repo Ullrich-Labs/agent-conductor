@@ -6,12 +6,14 @@
 // up tries or fix rounds, the end of the membership and of the batch, the hold that mirrors the open entries
 // (E16), and the stage move with its `waiting_on`. A fact that changes nothing returns no change and a reason.
 
+import { hasReportedMerge } from "./gate.ts";
 import { LINK_OPTIONS, NEED_OPTIONS } from "./policy.ts";
 import {
   canReleaseHold,
   canonical,
   decisionHeadAvailable,
   decisionPullRequest,
+  dependencyDone,
   exhaustion,
   isFinalStage,
   isOpen,
@@ -49,6 +51,7 @@ import type {
   OutboxKind,
   OwnerDecision,
   Policy,
+  PipelineFact,
   ReviewResult,
   RunFields,
   RunInfo,
@@ -61,7 +64,7 @@ import type {
 const SEVERITIES: readonly FindingSeverity[] = ["blocker", "major", "minor", "nit"];
 const RUN_SCOPED: readonly NeedKind[] = ["run_overdue", "start_unclear", "cancel_unclear"];
 /** Decisions that remain actionable after a card ends. */
-const KEEP_ON_END: readonly NeedKind[] = ["start_unclear", "cancel_unclear", "label_delivery_unclear", "report_application_failed"];
+const KEEP_ON_END: readonly NeedKind[] = ["start_unclear", "cancel_unclear", "label_delivery_unclear", "report_application_failed", "merge_conflict"];
 const STAGES: readonly CardStage[] = ["up_next", "working", "review", "fix", "gate", "merge", "done", "dropped"];
 
 function isSha(value: unknown): value is string {
@@ -89,6 +92,9 @@ class Draft {
   readonly now: Ms;
   readonly policy: Policy;
   readonly fact: Fact;
+  coreMerge: boolean;
+  readonly mergeIntentOpen: boolean;
+  readonly mergeIntentCardId: Id | undefined;
   readonly card: CardInfo | null;
   readonly runs: RunInfo[];
   readonly findings: FindingInfo[];
@@ -113,6 +119,9 @@ class Draft {
     this.policy = policy;
     this.fact = fact;
     this.card = view.card;
+    this.coreMerge = view.core_merge === true || view.card?.stage === "gate";
+    this.mergeIntentOpen = view.merge_intent_open === true;
+    this.mergeIntentCardId = view.merge_intent_card_id;
     this.runs = view.runs as RunInfo[];
     this.findings = view.findings as FindingInfo[];
     this.needs = view.needs as NeedInfo[];
@@ -135,6 +144,9 @@ class Draft {
       membership: this.membership,
       batch: this.batch,
       pr_owner_card_id: this.prOwner,
+      core_merge: this.coreMerge,
+      merge_intent_open: this.mergeIntentOpen,
+      merge_intent_card_id: this.mergeIntentCardId,
     };
   }
 
@@ -293,7 +305,7 @@ class Draft {
 
   // Entries ---------------------------------------------------------------------------------------------------------
 
-  openNeed(kind: NeedKind, reason: string, scope: NeedScope = {}, at = this.now): boolean {
+  openNeed(kind: NeedKind, reason: string, scope: NeedScope = {}, at = this.now, choices = NEED_OPTIONS[kind]): boolean {
     if (this.card === null) return false;
     const exists = kind === "report_application_failed"
       ? this.needs.some((n) => n.kind === kind && n.run_id === scope.run_id)
@@ -302,7 +314,7 @@ class Draft {
     // Nothing to merge without a pull request number: `finish` asks for one (awaiting_pr) instead.
     if (kind === "ready_to_merge" && this.card.pr_number === null) return false;
     const ref = this.newRef();
-    const options = [...NEED_OPTIONS[kind]];
+    const options = [...choices];
     this.needs.push({ id: ref, card_id: this.card.id, batch_id: null, kind, options, opened_at: at, resolved_at: null, resolution: null, ...scope });
     this.changes.push({ type: "need_open", ref, card_id: this.card.id, batch_id: null, kind, reason, options, ...scope, at });
     return true;
@@ -318,8 +330,10 @@ class Draft {
     return true;
   }
 
-  resolveNeed(need: NeedInfo, resolution: string, by: number | null): void {
+  resolveNeed(need: NeedInfo, resolution: string, by: number | null, ownerDecision = false): void {
     if (need.resolved_at !== null) return;
+    // An outstanding merge owns its alert. The owner can rearm its deadline with Check merge.
+    if (need.kind === "merge_wait" && this.mergeIntentOpen && resolution !== "check_merge") return;
     if (need.id < 0) {
       // Opened in this same list: take the opening back instead.
       const i = this.changes.findIndex((c) => c.type === "need_open" && c.ref === need.id);
@@ -330,7 +344,8 @@ class Draft {
       }
       return;
     }
-    this.changes.push({ type: "need_resolve", need_id: need.id, resolution, resolved_by: by, at: this.now });
+    this.changes.push({ type: "need_resolve", need_id: need.id, resolution, resolved_by: by, at: this.now,
+      ...(ownerDecision && { owner_decision: true }) });
     need.resolved_at = this.now;
     need.resolution = resolution;
   }
@@ -438,7 +453,14 @@ class Draft {
    * `working`): dependencies hold back work only (E4).
    */
   checkDroppedDependencies(): void {
-    if (this.card === null || this.stage === null || needOfStage(this.stage) !== "work") return;
+    if (this.card === null || this.stage === null) return;
+    for (const need of openNeedsOf(this.needs)) {
+      if (need.kind === "blocked" && need.dependency_ids?.length &&
+          need.dependency_ids.every((id) => this.dependencies.some((dep) => dep.card_id === id && dependencyDone(dep)))) {
+        this.resolveNeed(need, "dependencies_done", null);
+      }
+    }
+    if (needOfStage(this.stage) !== "work") return;
     const dropped = unwaivedDropped(this.view());
     if (dropped.length > 0) this.openNeed("blocked", `dependency dropped: ${dropped.join(", ")}`, { dependency_ids: dropped });
   }
@@ -575,6 +597,8 @@ function handle(d: Draft, fact: Fact): Outcome {
       return runFact(d, fact);
     case "RunReported":
       return report(d, fact);
+    case "CorePipeline":
+      return pipeline(d, fact);
     case "PullRequestObserved":
       return pullRequest(d, fact);
     case "PublicationDeadlinePassed": {
@@ -663,6 +687,21 @@ function handle(d: Draft, fact: Fact): Outcome {
       }
       return null;
     }
+    case "ReminderRefused": {
+      const run = openRunOf(d.runs);
+      if (run?.id !== fact.run_id || run.state !== "running" || run.cancel_requested_at !== null) return "wrong_state";
+      if (!isId(fact.outbox_id)) return "invalid";
+      const existing = openNeedsOf(d.needs).find((need) => need.kind === "run_overdue");
+      if (existing) {
+        if (!(existing.options ?? NEED_OPTIONS.run_overdue).includes("wait_longer")) return "duplicate";
+        d.resolveNeed(existing, "reminder_refused", null);
+      }
+      const reason = fact.reason === "refused" ? "The runtime refused the reminder to submit a report."
+        : fact.reason === "attempts_exhausted" ? "The reminder to submit a report failed after repeated attempts."
+        : "The runtime could not confirm delivery of the reminder to submit a report.";
+      d.openNeed("run_overdue", reason, runScope(run), d.now, ["cancel_retry", "cancel_hold"]);
+      return null;
+    }
     case "OwnerDecision":
       return decision(d, fact);
     case "BatchCommand":
@@ -715,7 +754,8 @@ function runFact(d: Draft, fact: RunFact): Outcome {
   switch (fact.type) {
     case "StartSending":
       if (run.state !== "reserved") return run.state === "starting" ? "duplicate" : "wrong_state";
-      if (run.kind === "review" && (run.base_sha !== d.card.head_sha || !isObservedHead(d.card, run.base_sha))) {
+      if (run.kind === "review" && (run.base_sha !== d.card.head_sha || !isObservedHead(d.card, run.base_sha) ||
+          ((d.coreMerge || d.policy.merge === "core") && run.review_pr_number !== d.card.pr_number))) {
         d.runState(run, "cancelled", { error_class: "stale_commit" });
         return null;
       }
@@ -904,7 +944,10 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
       return null;
     }
     const stale = d.stage === "review" && run.base_sha !== card.head_sha;
-    const counts = d.stage === "review" && !stale && isObservedHead(card, run.base_sha);
+    const coreApproval = d.coreMerge || (d.policy.gate === "core" && d.policy.merge === "core");
+    const reviewPr = run.review_pr_number;
+    const matchesPr = !coreApproval || (reviewPr != null && reviewPr === card.pr_number);
+    const counts = d.stage === "review" && !stale && matchesPr && isObservedHead(card, run.base_sha);
     const notCounted = stale ? "stale_commit" : "stage_moved";
     d.runState(run, "succeeded", { ...handle, result, head_sha: result.reviewed_sha, ...(counts ? {} : { error_class: notCounted }) });
     if (counts) {
@@ -913,9 +956,23 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
           d.changes.push({ type: "finding_add", run_id: run.id, severity: f.severity, title: f.title, location: f.location ?? null, at: d.now });
         }
       }
+      if (d.policy.review_publication) {
+        const payload = { pull: card.pr_number };
+        d.outbox("review_summary", `review-summary:${run.launch_key}`, payload, run, card.id);
+        if (result.verdict === "approve" && d.policy.review_publication === "summary_and_approval") {
+          d.outbox("review_approval", `review-approval:${run.launch_key}`, payload, run, card.id);
+        }
+      }
       if (result.verdict === "approve") {
-        d.stage = "merge";
-        d.openNeed("ready_to_merge", "review approved");
+        if (coreApproval && reviewPr != null) {
+          d.coreMerge = true;
+          d.stage = "gate";
+          d.changes.push({ type: "gate_review", card_id: card.id, review_run_id: run.id,
+            pr_number: reviewPr, head_sha: result.reviewed_sha });
+        } else {
+          d.stage = "merge";
+          d.openNeed("ready_to_merge", "review approved");
+        }
       } else {
         d.stage = "fix";
       }
@@ -933,9 +990,86 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
       d.acceptPublication(run);
     }
     else if (newHead) d.waitForPublication(run.id);
-    else if (inFix) d.markAddressed(run, result);
   } else {
     return "invalid";
+  }
+  return null;
+}
+
+function openMergeEvidenceNeed(d: Draft, choices: readonly string[]): void {
+  d.openNeed("merge_conflict", `GitHub reports pull request #${d.card!.pr_number} merged without confirmation of a gated merge.`,
+    {}, d.now, choices);
+}
+
+function openMergeRetryNeed(d: Draft): void {
+  const next = d.policy.merge === "core" ? "Check again to start a fresh review."
+    : "Restore the GitHub admission ports before checking again.";
+  d.openNeed("merge_wait", `Repeated GitHub delivery failures used the automatic merge retries. ${next}`);
+}
+
+function pipeline(d: Draft, fact: PipelineFact): Outcome {
+  if (d.card?.id !== fact.card_id) return "no_card";
+  const resolve = (kind: NeedKind) => {
+    for (const n of openNeedsOf(d.needs)) if (n.kind === kind) d.resolveNeed(n, fact.state, null);
+  };
+  const final = isFinalStage(d.stage!);
+  const canRecordMerge = !final || (d.stage === "dropped" && d.mergeIntentOpen);
+  if (fact.state === "external" || fact.state === "external_notice") {
+    if (fact.state === "external" && canRecordMerge) {
+      resolve("merge_conflict");
+      d.end("done", "merged");
+    }
+    d.openNeed("merge_conflict", fact.reason, {}, d.now, ["acknowledge"]);
+    return null;
+  }
+  if (fact.state === "train_resolved") {
+    resolve("train_stalled");
+    return null;
+  }
+  if (fact.state === "merge_resolved") {
+    const wait = openNeedsOf(d.needs).find((need) => need.kind === "merge_wait");
+    // The retry budget alert also uses merge_wait and survives settlement of the confirmation wait.
+    if (wait?.options.length === 1 && wait.options[0] === "check_merge") d.resolveNeed(wait, fact.state, null);
+    return null;
+  }
+  if (fact.state === "waiting" && (!final || d.mergeIntentOpen)) {
+    d.openNeed("merge_wait", fact.reason, {}, d.now, ["check_merge"]);
+    return null;
+  }
+  if (!final && fact.state === "retry_exhausted") {
+    openMergeRetryNeed(d);
+    return null;
+  }
+  if (!final && fact.state === "evidence_missing" && d.coreMerge && hasReportedMerge(d.card)) {
+    openMergeEvidenceNeed(d, ["check_merge", "drop"]);
+    return null;
+  }
+  if (fact.state === "merged" && canRecordMerge) {
+    d.end("done", "merged");
+    return null;
+  }
+  if (final) return "card_final";
+  if (fact.state === "stalled") {
+    d.openNeed("train_stalled", fact.reason);
+    return null;
+  }
+  if (d.stage !== "gate" && d.stage !== "merge") return "wrong_state";
+  switch (fact.state) {
+    case "passed":
+      d.stage = "merge";
+      break;
+    case "changed":
+      resolve("gate_failed");
+      resolve("merge_wait");
+      if (fact.review === "confirm_head") d.observePr(null);
+      d.stage = fact.review ? "review" : "gate";
+      break;
+    case "candidate_ready":
+      resolve("merge_wait");
+      break;
+    case "failed":
+      d.openNeed("gate_failed", fact.reason);
+      break;
   }
   return null;
 }
@@ -948,6 +1082,18 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
     : !isSha(fact.head_sha) || !["open", "merged", "closed"].includes(fact.state))) return "invalid";
   if (isFinalStage(card.stage)) return "card_final";
   const observation = JSON.stringify([fact.number, fact.state, fact.head_sha]);
+  if (fact.state === "merged" && d.coreMerge) {
+    // Reconcile a pending delivery through its intent. Otherwise retain the task report for exact inspection.
+    if (d.mergeIntentOpen || card.task_pull_request === observation) return "unchanged";
+    if (card.pr_number !== fact.number) return "invalid";
+    d.setPr(fact.number, fact.head_sha);
+    d.observePr(observation);
+    if (d.stage === "gate" || d.stage === "merge") {
+      pipeline(d, { type: "CorePipeline", card_id: card.id, state: "changed", review: "current_head" });
+    }
+    openMergeEvidenceNeed(d, NEED_OPTIONS.merge_conflict);
+    return null;
+  }
   if (fact.state === "missing") {
     if (card.pr_number !== fact.number && publicationPullRequestNumber(d.view()) !== fact.number) return "invalid";
     d.observePr(observation);
@@ -967,26 +1113,33 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
   const headChanged = card.head_sha !== fact.head_sha;
   d.setPr(fact.number, fact.head_sha);
   d.observePr(observation);
-  if (fact.state === "merged") {
-    d.end("done", "merged");
-    return null;
-  }
-  if (headChanged && d.stage === "merge") {
-    // A new head voids the approval, also when the pull request is closed at it (E17).
-    for (const n of openNeedsOf(d.needs)) if (n.kind === "ready_to_merge") d.resolveNeed(n, "head_changed", null);
-    d.stage = "review";
-  }
   if (d.stage === "fix" && card.publication_run_id != null) {
     const run = d.runs.find((candidate) => candidate.id === card.publication_run_id);
-    if (run !== undefined && validFix(run.result) && run.result.head_sha === fact.head_sha) {
+    if (fact.state === "merged" && fact.fix_ancestry_pending && run !== undefined && validFix(run.result)) return null;
+    if (run !== undefined && validFix(run.result) && run.result.head_sha !== run.base_sha && fact.head_sha !== run.base_sha &&
+      (run.result.head_sha === fact.head_sha || (run.result.head_sha === fact.contains_sha &&
+        run.base_sha !== null && run.base_sha === fact.fix_base_sha))) {
       d.markAddressed(run, run.result);
       d.acceptPublication(run);
     }
   }
+  if (fact.state === "merged") {
+    d.end("done", "merged");
+    return null;
+  }
+  if (headChanged && (d.stage === "merge" || d.stage === "gate")) {
+    // A new head voids the approval, also when the pull request is closed at it (E17).
+    for (const n of openNeedsOf(d.needs)) {
+      if (n.kind === "ready_to_merge" || n.kind === "gate_failed" || n.kind === "merge_wait") {
+        d.resolveNeed(n, "head_changed", null);
+      }
+    }
+    d.stage = "review";
+  }
   if (fact.state === "open") {
     for (const n of openNeedsOf(d.needs)) if (n.kind === "pr_closed") d.resolveNeed(n, "pr_reopened", null);
     // A replacement pull request at the approved head (after "continue with a new pull request"): ready again.
-    if (d.stage === "merge") d.openNeed("ready_to_merge", "review approved");
+    if (d.stage === "merge" && !d.coreMerge) d.openNeed("ready_to_merge", "review approved");
   } else {
     d.openNeed("pr_closed", `pull request ${fact.number} closed without a merge`);
   }
@@ -1053,12 +1206,12 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
       d.changes.push({ type: "cancel_retry", run_id: open.id });
     } else {
       if (!isId(by)) return "invalid";
-      d.resolveNeed(need, option, by);
+      d.resolveNeed(need, option, by, true);
       d.runState(open, "cancelled");
     }
     return null;
   }
-  d.resolveNeed(need, option, by);
+  d.resolveNeed(need, option, by, true);
   switch (need.kind) {
     case "pr_not_observed":
     case "fix_not_published": {
@@ -1082,6 +1235,25 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
       }
       break;
     }
+    case "merge_conflict":
+      if ((option === "acknowledge" || option === "check_merge") && d.coreMerge &&
+          !isFinalStage(d.stage!) && hasReportedMerge(d.card!)) {
+        openMergeEvidenceNeed(d, ["check_merge", "drop"]);
+      }
+      break;
+    case "gate_failed":
+    case "merge_wait":
+    case "train_stalled":
+      if (need.kind === "merge_wait" && option === "check_merge" && need.options.includes("hold") && d.policy.merge !== "core") {
+        openMergeRetryNeed(d);
+        break;
+      }
+      if (option === "retry_gate" || option === "check_merge" || option === "check_train" ||
+          (need.kind === "gate_failed" && option === "hold")) {
+        d.changes.push({ type: "core_retry", card_id: d.card!.id, kind: need.kind, at: d.now });
+      }
+      if (option === "hold") d.ownerHeld = true;
+      break;
     case "ready_to_merge": {
       // send_back: the note becomes a finding of the latest review, and the card goes to fix.
       const review = [...d.runs].reverse().find((r) => r.kind === "review" && r.id > 0) ?? [...d.runs].reverse().find((r) => r.id > 0);
@@ -1109,7 +1281,17 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
       // (E13 allows no move back to `working`). In `merge`, and whenever the card reaches `merge` later, the final
       // pass replaces ready_to_merge with awaiting_pr until the task source reports the pull request it finds for
       // the card's head (engine.md section 5).
-      if (option === "continue_new_pr" && d.card !== null && !isFinalStage(d.stage!)) d.setPr(null, d.card.head_sha);
+      if (option === "continue_new_pr" && d.card !== null && !isFinalStage(d.stage!)) {
+        if (d.coreMerge) {
+          if (d.stage === "gate" || d.stage === "merge") d.stage = "review";
+          for (const n of openNeedsOf(d.needs)) {
+            if (n.kind === "gate_failed" || (n.kind === "merge_wait" && !d.mergeIntentOpen)) {
+              d.resolveNeed(n, "pr_replaced", null);
+            }
+          }
+        }
+        d.setPr(null, d.card.head_sha);
+      }
       break;
     case "blocked":
       if (option === "remove_dependency") d.waiveDropped(need);
@@ -1210,6 +1392,7 @@ function granted(d: Draft, fact: Granted): Outcome {
 
   const { launch_key } = fact;
   const deadline = d.now + d.policy.deadlines.reserved;
+  const reviewPr = fact.kind === "review" ? card.pr_number : null;
   d.changes.push({
     type: "run_reserve",
     card_id: card.id,
@@ -1223,6 +1406,7 @@ function granted(d: Draft, fact: Granted): Outcome {
     model: fact.model,
     effort: fact.effort,
     base_sha: plan.base_sha,
+    review_pr_number: reviewPr,
     deadline_at: deadline,
     at: d.now,
   });
@@ -1238,6 +1422,7 @@ function granted(d: Draft, fact: Granted): Outcome {
     external_ref: null,
     state: "reserved",
     base_sha: plan.base_sha,
+    review_pr_number: reviewPr,
     head_sha: null,
     deadline_at: deadline,
     cancel_requested_at: null,

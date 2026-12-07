@@ -88,6 +88,7 @@ export class DbMirror implements Mirror {
                 model: c.model,
                 effort: c.effort,
                 base_sha: c.base_sha,
+                review_pr_number: c.review_pr_number,
               },
               c.at,
             );

@@ -28,6 +28,7 @@ export interface WRun {
   errorClass: string | null;
   verdict: "approve" | "changes" | null;
   reviewedSha: string | null;
+  reviewPublications?: RunView["reviewPublications"];
   tokensIn: number | null;
   tokensOut: number | null;
   cost: number | null;
@@ -50,6 +51,7 @@ export interface WCard {
   stage: Stage;
   hold: Hold;
   holdReason: string | null;
+  awaitingMergeAck?: boolean;
   canReleaseHold?: boolean;
   reason: WaitReason;
   waitingOn?: WaitingOn;
@@ -58,6 +60,7 @@ export interface WCard {
   maxFixRounds?: number;
   since: Ms;                  // the open interval's enteredAt
   past: [Stage, WaitingOn, Ms][];   // closed intervals, oldest first; each ends where the next begins
+  waitDeadlineAt?: Ms;
   waitText: string | null;    // null: a default sentence for the reason
   line: string | null;        // null: the waiting text
   happening: string | null;
@@ -122,6 +125,7 @@ export interface NowFacts {
 
 const WAITING_ON: Record<WaitReason, WaitingOn> = {
   owner_decision: "owner", held: "owner",
+  gate_pending: "gate", merge_pending: "merge", merge_train: "merge",
   fix_publication: "merge", work_publication: "merge", pr_unobserved: "merge",
   cancel_pending: "agent", run_unclear: "agent", run_starting: "agent", agent_working: "agent",
   dependency_open: "dependency",
@@ -138,6 +142,9 @@ function defaultWaitText(card: WCard, run: WRun | null): string {
   switch (card.reason) {
     case "work_publication": return "Waiting to verify the reported pull request and commit.";
     case "fix_publication": return "Waiting for the pull request to show the reported fix commit.";
+    case "gate_pending": return "Waiting for the full gate on the current candidate.";
+    case "merge_pending": return "Waiting for GitHub to confirm the gated merge.";
+    case "merge_train": return "Waiting for the card at the front of the merge train.";
     case "pr_unobserved": return "Waiting to confirm the pull request head before review.";
     case "agent_working":
       return run?.kind === "review" ? "A second agent is reviewing the pull request."
@@ -183,10 +190,15 @@ const DEFAULT_NEXT_TEXT: Record<Stage, string> = {
 };
 
 const NEED_OPTIONS: Record<NeedKind, string[]> = {
+  gate_failed: ["retry_gate", "hold", "drop"],
+  merge_wait: ["check_merge", "hold", "drop"],
+  merge_conflict: ["acknowledge", "check_merge", "drop"],
+  train_stalled: ["check_train", "hold", "drop"],
   ready_to_merge: ["merge_on_github", "send_back"],
   run_overdue: ["wait_longer", "cancel_retry", "cancel_hold"],
   start_unclear: ["look_again", "confirm_missing", "hold"],
   cancel_unclear: ["look_again", "treat_as_gone"],
+  host_unhealthy: [],
   fix_not_published: ["check_publication", "rerun_fix", "hold", "review_current_head"],
   pr_not_observed: ["check_publication", "rerun_work", "hold", "review_current_head"],
   review_head_churn: ["retry_review", "hold"],
@@ -225,6 +237,9 @@ function optionLabel(kind: NeedKind, id: string): string {
     case "hold": return kind === "fix_not_published" ? "Hold" : "Hold the card";
     case "treat_as_gone": return "Release after you confirm the worker stopped";
     case "retry": return "Retry";
+    case "retry_gate": return "Retry the full gate";
+    case "check_merge": return "Check GitHub again";
+    case "check_train": return "Check the train again";
     case "check_publication": return "I published it, check again";
     case "rerun_fix": return "Run the fix again";
     case "rerun_work": return "Run the work again";
@@ -273,8 +288,9 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
   const inUnfinishedBatch = (card: WCard) =>
     card.batch !== null && (card.batch.state === "queued" || card.batch.state === "active")
     && UNFINISHED_BATCH.has(batchById(card.batch.id).state);
+  const dependencyDone = (card: WCard) => card.stage === "done" && !card.awaitingMergeAck;
   const isReady = (card: WCard) =>
-    card.stage === "up_next" && card.hold === "none" && card.deps.every((d) => cardById(d).stage === "done");
+    card.stage === "up_next" && card.hold === "none" && card.deps.every((d) => dependencyDone(cardById(d)));
 
   function laneOf(card: WCard): Lane | null {
     switch (card.stage) {
@@ -322,6 +338,7 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
       nudges: run.nudges, cancelRequestedAt: run.cancelRequestedAt, errorClass: run.errorClass,
       agentUrl: run.agentUrl ?? null,
       verdict: run.verdict, reviewedSha: run.reviewedSha,
+      ...(run.reviewPublications && { reviewPublications: run.reviewPublications }),
       tokensIn: run.tokensIn, tokensOut: run.tokensOut, cost: run.cost, typicalMs: null,
     };
   }
@@ -330,6 +347,7 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
     return {
       on: card.waitingOn ?? WAITING_ON[card.reason], reason: card.reason, since: card.since,
       text: card.waitText ?? defaultWaitText(card, run),
+      ...(card.waitDeadlineAt === undefined ? {} : { deadlineAt: card.waitDeadlineAt }),
     };
   }
 
@@ -407,7 +425,7 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
         dependencies: card.deps.map((d) => {
           const dep = cardById(d);
           return { cardId: dep.id, key: keyOf(dep), title: dep.title, url: issueUrl(dep), stage: dep.stage,
-            done: dep.stage === "done" };
+            done: dependencyDone(dep) };
         }),
         actions,
         similar: null,
@@ -454,7 +472,9 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
   const needs: Need[] = openNeeds.map((n) => {
     const card = n.cardId === null ? null : cardById(n.cardId);
     const prUrl = card?.pr ? `${project(card.projectId).url}/pull/${card.pr.number}` : null;
-    const options: NeedOption[] = (n.options ?? NEED_OPTIONS[n.kind]).map((id, i) => {
+    const choices = (n.options ?? NEED_OPTIONS[n.kind])
+      .filter((id) => id !== "merge_on_github" || n.pullRequest?.headSha !== null);
+    const options: NeedOption[] = choices.map((id, i) => {
       const href = id === "merge_on_github" ? prUrl : id === "change_settings" ? "/settings"
         : id === "open_pr_on_github" ? n.newPrUrl ?? null : null;
       const link = id === "merge_on_github" || id === "change_settings" || id === "open_pr_on_github";
@@ -529,7 +549,7 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
     up_next: ["Up next", "ready, queued or held"],
     working: ["Working", "agents writing code"],
     review_fix: ["Review & fix", "checked by a second agent"],
-    gate_merge: ["Gate & merge", "waiting for you to merge"],
+    gate_merge: ["Gate & merge", world.policy.merge === "core" ? "full gate and GitHub merge" : "waiting for you to merge"],
     done_today: ["Done today", median === null ? "nothing merged yet today"
       : `median ${Math.round(median / MINUTE)} min start to merge`],
   };

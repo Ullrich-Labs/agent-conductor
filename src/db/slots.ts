@@ -5,6 +5,7 @@
 import { all, insert, one, run, transaction, type Db } from "./connection.ts";
 import { SLOT_ROLES, type HostState, type SlotRole } from "./enums.ts";
 import { recordAudit } from "./settings.ts";
+import type { RuntimeIdentityState } from "../runtime/runtime.ts";
 
 export interface HostRow {
   id: number;
@@ -12,6 +13,9 @@ export interface HostRow {
   enabled: 0 | 1;
   state: HostState;
   cancel_confirmation: "configured" | "unchecked" | null;
+  health_checked_at: number | null;
+  runtime_identity_state: RuntimeIdentityState | null;
+  runtime_identity_fingerprint: string | null;
   created_at: number;
 }
 
@@ -56,12 +60,17 @@ export function setHostEnabled(db: Db, hostId: number, enabled: boolean, at: num
 
 /** Records the health state of a host, as seen by the health check. Not a settings change, so not audited. */
 export function setHostState(db: Db, hostId: number, state: HostState): void {
-  run(db, "UPDATE host SET state = :state WHERE id = :id", { id: hostId, state });
+  run(db, "UPDATE host SET state = :state, health_checked_at = NULL WHERE id = :id", { id: hostId, state });
 }
 
-export function setHostRuntimeHealth(db: Db, hostId: number, state: HostState, confirmation: HostRow["cancel_confirmation"]): void {
-  run(db, `UPDATE host SET state = :state, cancel_confirmation = :confirmation WHERE id = :id
-    AND (state IS NOT :state OR cancel_confirmation IS NOT :confirmation)`, { id: hostId, state, confirmation });
+export function setHostRuntimeHealth(db: Db, hostId: number, state: HostState, at: number, confirmation?: HostRow["cancel_confirmation"],
+  identityState?: RuntimeIdentityState): void {
+  run(db, `UPDATE host SET state = :state, health_checked_at = :at,
+      cancel_confirmation = CASE WHEN :set_confirmation THEN :confirmation ELSE cancel_confirmation END,
+      runtime_identity_state = coalesce(:identity_state, runtime_identity_state)
+    WHERE id = :id AND (health_checked_at IS NULL OR health_checked_at <= :at)`,
+  { id: hostId, state, at, confirmation: confirmation ?? null, set_confirmation: confirmation === undefined ? 0 : 1,
+    identity_state: identityState ?? null });
 }
 
 export function getHost(db: Db, id: number): HostRow | undefined {

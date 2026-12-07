@@ -3,12 +3,14 @@ import { compareBatches } from "../now/apply.ts";
 import { AUDIT_LIMIT, PROJECT_TEST_PASSED, type AuditEntry, type Choices, type SettingsSnapshot, type SlotCounts } from "../settings/contract.ts";
 import { assembleNeutral } from "../settings/projection.ts";
 import type { readBoardRows } from "./board-rows.ts";
-import { CONNECTIONS, lastReachability, projectRules, readSettingsTests, testView, type TestRequest } from "./settings-data.ts";
+import { CONNECTIONS, GITHUB_REVIEWER_CONNECTION, projectRules, readSettingsTests, testView, type TestRequest } from "./settings-data.ts";
 
 const AUDIT_ACTIONS = new Map([
   ["secret.set", "Replaced key"], ["secret.rotate", "Rotated key encryption"], ["setting.set", "Changed a setting"],
   ["project.create", "Added project"], ["project.enabled", "Changed project"], ["project.edit", "Changed project"],
   ["host.create", "Added server"], ["host.enabled", "Changed server availability"], ["host.slots", "Changed slots"],
+  ["host.pair_requested", "Requested runtime pairing"], ["host.paired", "Paired runtime environment"],
+  ["host.pair_failed", "Runtime pairing failed"],
   ["slot.add", "Added slot"], ["slot.retire", "Retired slot"],
   ["user.create", "Added account"], ["user.role", "Changed role"], ["user.enabled", "Changed account availability"],
   ["user.password.change", "Changed password"], ["user.password.reset", "Reset password"],
@@ -17,7 +19,8 @@ const AUDIT_ACTIONS = new Map([
 
 function auditEntry(row: AuditRow, user: string, names: Map<string, string>): AuditEntry {
   const detail = row.detail === null ? null : JSON.parse(row.detail) as
-    Partial<{ enabled: boolean; from: string; to: string; slots: Partial<Record<keyof SlotCounts, number>> }> | null;
+    Partial<{ enabled: boolean; from: string; to: string; slots: Partial<Record<keyof SlotCounts, number>>;
+      reason: NonNullable<TestRequest["pairing"]>["reason"] }> | null;
   let action = AUDIT_ACTIONS.get(row.action) ?? "Recorded an account or settings change";
   if (row.action === "host.enabled" && typeof detail?.enabled === "boolean") {
     action = detail.enabled ? "Enabled server" : "Disabled server";
@@ -26,15 +29,18 @@ function auditEntry(row: AuditRow, user: string, names: Map<string, string>): Au
   const slotText = slots && (row.action === "host.slots" || row.action === "host.create")
     ? (["worker", "reviewer", "gate"] as const).filter((role) => Number.isSafeInteger(slots[role]))
       .map((role) => `${role} ${slots[role]}`).join(", ") : null;
+  const pairingReason = detail?.reason === "initial_pairing" ? "Initial environment pairing"
+    : detail?.reason === "replace_identity" ? "Replace the paired environment identity" : null;
   return {
     id: row.id, at: row.at, user, action, target: names.get(row.target) ?? "The app",
-    detail: slotText || null,
+    detail: slotText || pairingReason,
   };
 }
 
 export function readSettings(
   db: Db, rows: ReturnType<typeof readBoardRows>, timezone: string, choices: Choices,
   blockedReportRelays?: ReadonlySet<number>,
+  githubReviewPublication = false,
 ): SettingsSnapshot {
   const relayWarningHosts = new Set(blockedReportRelays?.size
     ? listOpenRuns(db).filter((run) => blockedReportRelays.has(run.id)).map((run) => run.host_id) : []);
@@ -58,17 +64,18 @@ export function readSettings(
   }
   return assembleNeutral({
     boot: "", seq: 0, now: 0, timezone,
-    connections: CONNECTIONS.map((c) => {
+    connections: CONNECTIONS.filter((c) => githubReviewPublication || c.id !== GITHUB_REVIEWER_CONNECTION.id).map((c) => {
       const keyInfo = secrets.get(c.secretName);
       const history = tests("connection", c.id);
       const checkedKey = history?.finished ? (JSON.parse(history.finished.payload) as TestRequest).keyRevision : null;
+      const success = c.id === GITHUB_REVIEWER_CONNECTION.id ? c.okLine : undefined;
       return {
         ...c,
         keys: [{
           name: "token", label: c.label, set: keyInfo !== undefined,
           updatedAt: keyInfo?.updated_at ?? null, updatedBy: userNames.get(keyInfo?.updated_by ?? 0) ?? null,
         }],
-        test: testView(history?.latest), lastFinished: testView(history?.finished),
+        test: testView(history?.latest, success), lastFinished: testView(history?.finished, success),
         staleTest: checkedKey !== null && checkedKey !== keyInfo?.replacement_revision,
       };
     }),
@@ -87,7 +94,8 @@ export function readSettings(
       return {
         id: h.id, name: h.name, enabled: Boolean(h.enabled), reachable: h.state === "online", cancelConfirmation: h.cancel_confirmation,
         reportRelayWarning: relayWarningHosts.has(h.id),
-        checkedAt: lastReachability(db, "server", h.id)?.checkedAt ?? null, test: testView(history?.latest), slots: counts.get(h.id) ?? emptyCounts(),
+        identityState: h.runtime_identity_state ?? undefined,
+        checkedAt: h.health_checked_at, test: testView(history?.latest), slots: counts.get(h.id) ?? emptyCounts(),
       };
     }),
     audit: listAudit(db, AUDIT_LIMIT).map((row) => auditEntry(row, userNames.get(row.user_id ?? 0) ?? "The app", names)),
