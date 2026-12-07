@@ -17,21 +17,35 @@ export interface MergeCandidate extends MergeTarget {
   candidate_sha: string;
 }
 
+export interface PullHeadObservation {
+  pr_number: number;
+  head_sha: string;
+  state?: "open" | "closed";
+}
+
 export type PullRequestState =
   | { state: "open"; target: MergeTarget; candidate_sha: string | null }
   | { state: "merged"; candidate: MergeCandidate }
   | { state: "closed"; pr_number: number; head_sha: string }
-  | { state: "unavailable" };
+  | { state: "unavailable"; observed_head?: PullHeadObservation };
 
 export type GateResult =
   | { state: "passed"; attempt_id: number; checked_out_sha: string; full_gate: true }
-  | { state: "failed"; attempt_id: number };
+  | { state: "failed"; attempt_id: number; checked_out_sha?: string; reason?: string }
+  | { state: "cancelled"; attempt_id: number; checked_out_sha?: string };
 
-export type MergeResult =
-  | { state: "merged"; candidate: MergeCandidate }
+export type MergeResult = (
+  // The REST key identifies the intent whose tested content matched the landing.
+  | { state: "merged"; candidate: MergeCandidate; external?: true; rest_intent_key?: string }
   | { state: "changed"; observed_target?: MergeTarget }
   | { state: "pending" | "unknown" }
-  | { state: "absent" };
+  | { state: "absent" }
+  | { state: "invalid_success_evidence" }
+) & {
+  observed_head?: PullHeadObservation;
+  /** The landing SHA supplied by a successful REST reply. */
+  rest_accepted_sha?: string;
+};
 
 export type GateAttempt = MergeCandidate & {
   id: number;

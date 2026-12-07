@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import * as db from "../src/db/index.ts";
 import { updateCardTaskPullRequest, updateProjectTaskCursor } from "../src/db/task-source.ts";
@@ -11,14 +13,18 @@ import { EngineLoop, type Clock, type GateRunner, type GitHubAdmission, type Loo
 import type { NowSnapshot } from "../src/now/contract.ts";
 import { personalizeSnapshot } from "../src/now/projection.ts";
 import { FakeAgentRuntime } from "../src/runtime/fake.ts";
+import { createQueueAdmission, createQueueAdmissionForFixture, createRestAdmission,
+  createRestAdmissionForFixture, type MergeQueueChecks } from "../src/pipeline/github-admission.ts";
 import { createApp } from "../src/server/app.ts";
 import { readBoardRows } from "../src/server/board-rows.ts";
 import { decide } from "../src/server/now-commands.ts";
 import { readNow } from "../src/server/now-view.ts";
 import { CONNECTIONS } from "../src/server/settings-data.ts";
-import { storedTaskSource } from "../src/server/task-source.ts";
+import { storedGitHubBearer, storedTaskSource } from "../src/server/task-source.ts";
 import { GitHubTaskSource } from "../src/task-source/github.ts";
+import { GitHubDispatchCancelled, GitHubHttp, SINGLE_SEND, type SingleSendTransport } from "../src/task-source/github-http.ts";
 import type { ApprovalPublication, TaskSourceBatch } from "../src/task-source/source.ts";
+import { gateFixture, gateSandboxUnavailable } from "./support/gate-runner.ts";
 import { dispatch, ORIGIN, session } from "./support/server-http.ts";
 
 const H1 = "1".repeat(40);
@@ -142,6 +148,7 @@ async function drain(): Promise<void> {
 
 function setup(t: TestContext, opts: {
   cards?: number; parallelLimit?: number; file?: boolean; safetyIntervalMs?: number;
+  admission?: GitHubAdmission;
   checkpoint?: LoopOptions["checkpoint"];
   runtime?: LoopOptions["runtime"];
   reviewPublication?: LoopOptions["reviewPublication"];
@@ -169,7 +176,7 @@ function setup(t: TestContext, opts: {
   function engineOptions(withPipeline = true): Omit<LoopOptions, "db"> {
     const taskSource = typeof opts.taskSource === "function" ? opts.taskSource(conn) : opts.taskSource;
     return { clock, runtime: opts.runtime ?? new FakeAgentRuntime(), retryBaseMs: 10, safetyIntervalMs: opts.safetyIntervalMs ?? 1_000,
-      portTimeoutMs: 100, corePipeline: withPipeline ? { github, runner, gateTimeoutMs: 90, waitTimeoutMs: 50 } : undefined,
+      portTimeoutMs: 100, corePipeline: withPipeline ? { github: opts.admission ?? github, runner, gateTimeoutMs: 90, waitTimeoutMs: 50 } : undefined,
       checkpoint: opts.checkpoint, taskSource, reviewPublication: opts.reviewPublication,
       onError: (error) => { errors.push(error); },
     };
@@ -2595,4 +2602,1074 @@ test("M5 each blocked merge train offers an owner action again if a check cannot
     await advance();
     assert.notEqual(action(f, kind).id, first.id, "a failed check reopens the owner action");
   }
+});
+
+const OFFLINE_REPO = "example/tasks";
+const REPO_ID = 1357;
+const TEST_BEARER = "fixture";
+
+interface CommitEvidence {
+  sha: string;
+  parents?: { sha: string }[];
+  tree?: { sha: string };
+  message?: string;
+}
+
+const GATE_CHECK_NAME = "Full gate";
+const OPEN_HEAD = { pr_number: 1, head_sha: H1, state: "open" };
+
+class OfflineGitHub {
+  readonly state = new GitHubDouble();
+  readonly commits = new Map<string, CommitEvidence>();
+  readonly requests: { path: string; key: string | null; method: string; authorization: string | null; body: unknown }[] = [];
+  readonly options = {
+    repositoryIds: new Map([[OFFLINE_REPO, REPO_ID]]),
+    fetch: this.fetch.bind(this),
+    singleSend: Object.assign((url: URL, init: RequestInit, stillEligible: () => boolean) => {
+      if (!stillEligible()) throw new GitHubDispatchCancelled();
+      return this.fetch(url, init);
+    }, { [SINGLE_SEND]: true as const }),
+    now: () => 1_000,
+  };
+  reply: "normal" | "lose-after-merge" | "not-mergeable" | "rate-limit" | "server-error" | "timeout" | "already-merged" = "normal";
+  beforePut?: () => Response | void;
+  beforePull?: (pr: number) => Response | void;
+  beforeCheck?: (commitSha: string, key: string | null) => Response | void;
+  beforeEnqueue?: () => Response | void;
+  repositoryId = REPO_ID;
+
+  get puts() { return this.requests.filter(({ method }) => method === "PUT"); }
+  get graph() { return this.requests.filter(({ path }) => path === "/graphql"); }
+  get checks() { return this.requests.filter(({ path }) => path.endsWith("/check-runs")); }
+
+  commit(candidate: MergeCandidate, evidence: Partial<CommitEvidence> = {}): CommitEvidence {
+    const { base_sha, head_sha, candidate_sha } = candidate;
+    const treeSha = createHash("sha1").update(JSON.stringify([base_sha, head_sha])).digest("hex");
+    return { sha: candidate_sha, parents: [{ sha: base_sha }, { sha: head_sha }], tree: { sha: treeSha }, ...evidence };
+  }
+
+  confirm(candidate: MergeCandidate, evidence?: Partial<CommitEvidence>): void {
+    this.commits.set(candidate.candidate_sha, this.commit(candidate, evidence));
+    this.state.confirm(candidate);
+  }
+
+  async fetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+    const url = new URL(String(input));
+    const path = url.pathname;
+    const method = init?.method ?? "GET";
+    const headers = new Headers(init?.headers);
+    const requestKey = headers.get("idempotency-key");
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    this.requests.push({ path, key: requestKey, method, authorization: headers.get("authorization"), body });
+    if (url.origin !== "https://api.github.com" || init?.redirect !== "manual") return Response.json({}, { status: 500 });
+    if (path === "/graphql" && method === "POST") {
+      return this.beforeEnqueue?.() ?? Response.json({ data: { enqueuePullRequest: {
+        clientMutationId: body.variables.key, mergeQueueEntry: { id: "queue-entry" },
+      } } });
+    }
+    if (path === `/repositories/${REPO_ID}/check-runs` && method === "POST") {
+      return this.beforeCheck?.(body.head_sha, requestKey) ?? Response.json(body, { status: 201 });
+    }
+    const commit = new RegExp(`^/repositories/${REPO_ID}/git/commits/([a-f0-9]{40})$`).exec(path);
+    if (commit) {
+      const found = this.commits.get(commit[1]!);
+      return found ? Response.json(found) : Response.json({}, { status: 404 });
+    }
+    const pull = new RegExp(`^/repositories/${REPO_ID}/pulls/([1-3])(/merge)?$`).exec(path);
+    if (!pull || !this.state.readable.has(Number(pull[1]))) return Response.json({}, { status: 404 });
+    const pr = Number(pull[1]);
+    if (method === "PUT" && pull[2]) {
+      const override = this.beforePut?.();
+      if (override) return override;
+      if (this.reply === "timeout") {
+        return new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")), { once: true }));
+      }
+      if (this.reply === "server-error") return Response.json({}, { status: 503 });
+      if (this.reply === "rate-limit") return Response.json({}, { status: 429, headers: { "retry-after": "10" } });
+      if (this.reply === "not-mergeable") return Response.json({ message: "Pull Request is not mergeable" }, { status: 405 });
+      const candidate = this.state.candidate(pr);
+      if (this.reply === "already-merged") {
+        this.confirm(candidate);
+        return Response.json({ message: "Pull Request is already merged" }, { status: 405 });
+      }
+      if (body.sha !== candidate.head_sha) return Response.json({ message: "Head sha was modified" }, { status: 409 });
+      const landed = { ...candidate, candidate_sha: createHash("sha1").update(`landed:${candidate.candidate_sha}`).digest("hex") };
+      this.confirm(landed, { tree: this.commits.get(candidate.candidate_sha)?.tree ?? this.commit(candidate).tree });
+      if (this.reply === "lose-after-merge") throw new Error("delivery reply lost");
+      return Response.json({ merged: true, sha: landed.candidate_sha });
+    }
+    if (method !== "GET" || pull[2]) return Response.json({}, { status: 404 });
+    const override = this.beforePull?.(pr);
+    if (override) return override;
+    const landed = this.state.merged.get(pr);
+    const current = landed ?? this.state.candidate(pr);
+    const mergeable = !this.state.unmergeable.has(pr);
+    if (!landed && mergeable && !this.commits.has(current.candidate_sha)) {
+      this.commits.set(current.candidate_sha, this.commit(current));
+    }
+    return Response.json({
+      number: pr, node_id: `pull-${pr}`, state: landed ? "closed" : "open", merged: !!landed,
+      head: { sha: current.head_sha },
+      base: { ref: current.target_branch, sha: this.state.bases.get(current.target_branch), repo: { id: this.repositoryId } },
+      mergeable, merge_commit_sha: mergeable ? current.candidate_sha : null,
+    });
+  }
+}
+
+function restFixture(t: TestContext, options: Parameters<typeof setup>[1] = {}, beforeBearer?: () => void) {
+  const http = new OfflineGitHub();
+  const credentials: string[] = [];
+  const admission = createRestAdmissionForFixture(storedGitHubBearer({
+    useStored: async (name, use) => {
+      beforeBearer?.();
+      credentials.push(name);
+      if (name !== CONNECTIONS[0].secretName) return;
+      // The same synchronous credential consumption used by the encrypted settings store.
+      const value = Buffer.from(TEST_BEARER);
+      const result = use(value);
+      value.fill(0);
+      return result;
+    },
+  }), http.options);
+  const f = setup(t, { ...options, admission });
+  return { f, http, credentials, admission };
+}
+
+test("offline G1 and M1 record the exact candidate and deliver only in train order", async (t) => {
+  const { f, http, credentials } = restFixture(t, { cards: 2 });
+  f.approve(1);
+  f.approve(2);
+  await f.start();
+  const initialA = http.state.candidate(1);
+  const initialB = http.state.candidate(2);
+  assert.equal(f.attempts()[0]!.candidate_sha, initialA.candidate_sha);
+  assert.equal(f.attempts(2)[0]!.candidate_sha, initialB.candidate_sha);
+  f.runner.pass(1);
+  await f.tick();
+  assert.equal(http.puts.length, 0);
+  assert.equal(f.intentCount(), 0);
+  f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+  assert.equal(http.puts.length, 1);
+  const firstMerge = http.puts[0]!.body as Record<string, unknown>;
+  assert.equal(firstMerge.sha, H1);
+  assert.equal(firstMerge.merge_method, "merge");
+  assert.equal(firstMerge.commit_message, undefined);
+  assert.equal(f.stage(), "done");
+  assert.equal(f.stage(2), "gate");
+  const landedA = http.state.merged.get(1)!;
+  assert.notEqual(landedA.candidate_sha, initialA.candidate_sha);
+  assert.equal(f.attempts(2)[1]!.base_sha, landedA.candidate_sha);
+  assert.notEqual(f.attempts(2)[1]!.candidate_sha, initialB.candidate_sha);
+  f.runner.pass(2);
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(http.puts.map(({ path }) => path), [1, 2].map((n) => `/repositories/${REPO_ID}/pulls/${n}/merge`));
+  assert.equal(f.stage(2), "done");
+  assert.deepEqual(db.all<{ gated: number; candidate_sha: string }>(f.conn,
+    "SELECT gated, candidate_sha FROM merge_observation ORDER BY card_id").map((row) => ({ ...row })),
+  [1, 2].map((pr) => ({ gated: 1, candidate_sha: http.state.merged.get(pr)!.candidate_sha })));
+  assert.equal(f.needs("merge_conflict").length, 0);
+  assert.ok(http.requests.every(({ authorization }) => authorization === `Bearer ${TEST_BEARER}`));
+  assert.ok(credentials.every((name) => name === CONNECTIONS[0].secretName));
+  assert.ok(http.puts.every(({ key }) => key?.startsWith("merge:")));
+});
+
+test("offline G2 and M2 feed the REST head rejection through the single head recorder", async (t) => {
+  const { f, http } = restFixture(t);
+  f.approve(1);
+  await f.start();
+  f.runner.pass(0);
+  http.beforePut = () => { http.state.heads.set(1, H2); };
+  await f.tick();
+  await f.tick();
+  assert.equal(http.puts.length, 1);
+  assert.equal(http.state.merged.size, 0);
+  assert.equal(f.stage(), "review");
+  assert.equal(db.getCard(f.conn, 1)?.head_sha, H2);
+  assert.equal(db.getCard(f.conn, 1)?.task_pull_request, JSON.stringify([1, "open", H2]));
+  assert.notEqual(f.attempts()[0]!.invalidated_at, null);
+  assert.equal(db.one<{ resolution: string }>(f.conn, "SELECT resolution FROM merge_intent")?.resolution, "changed");
+});
+
+for (const status of [409, 422]) {
+  test(`offline M2 HTTP ${status} voids the approval even when a reread sees H1 on a new base`, async (t) => {
+    const { f, http } = restFixture(t);
+    f.approve(1);
+    await f.start();
+    f.runner.pass(0);
+    http.beforePut = () => {
+      http.state.heads.set(1, H2);
+      const rejection = Response.json({ message: "Head sha was modified" }, { status });
+      http.state.heads.set(1, H1);
+      http.state.bases.set("main", B2);
+      return rejection;
+    };
+    await f.tick();
+    await f.tick();
+    assert.equal(http.puts.length, 1);
+    assert.equal(f.stage(), "review");
+    assert.equal(db.getCard(f.conn, 1)?.head_sha, H1);
+    assert.equal(db.one(f.conn, "SELECT * FROM gate_review WHERE invalidated_at IS NULL"), undefined);
+    assert.equal(f.attempts().length, 1, "the new base cannot use the old approval to start a gate");
+  });
+}
+
+for (const during of ["REST pull", "REST credential", "queue group"] as const) {
+  test(`offline M2 a head round trip during the adapter's ${during} prevents dispatch`, async (t) => {
+    let claimed = false;
+    let observed = false;
+    const options = { checkpoint: (point, row) => {
+      if (point === "claim_committed" && row.kind === "merge") claimed = true;
+    } } satisfies Parameters<typeof setup>[1];
+    let reads = 0;
+    const fixture = during === "queue group" ? undefined : restFixture(t, options, () => {
+      if (during === "REST credential" && claimed && ++reads === 2) observe();
+    });
+    const http = fixture?.http ?? new OfflineGitHub();
+    const queue = createQueueAdmissionForFixture((use) => use(TEST_BEARER), http.options, {
+      observe: async () => {
+        if (during === "queue group") observe();
+        return http.state.candidate(1);
+      },
+      checkName: GATE_CHECK_NAME,
+    });
+    const f = fixture?.f ?? setup(t, { ...options, admission: queue });
+    if (during === "REST pull") http.beforePull = observe;
+    function observe() {
+      if (!claimed || observed) return;
+      observed = true;
+      for (const head_sha of [H2, H1]) {
+        http.state.heads.set(1, head_sha);
+        f.loop.accept({ type: "PullRequestObserved", card_id: 1, number: 1, state: "open", head_sha });
+      }
+    }
+
+    f.approve(1);
+    await f.start();
+    f.runner.pass(0);
+    await f.tick();
+    await f.tick();
+    assert.equal(observed, true);
+    assert.equal(http.puts.length + http.checks.length, 0);
+    assert.equal(f.stage(), "review");
+    assert.equal(db.getCard(f.conn, 1)?.head_sha, H1);
+    assert.equal(db.listOutboxInState(f.conn, "cancelled").filter(({ kind }) => kind === "merge").length, 1);
+  });
+}
+
+test("offline G3 and M2 cancel a superseded gate and regate base and target changes before PUT", async (t) => {
+  let retarget = () => {};
+  const { f, http } = restFixture(t, { checkpoint: (point, row) => {
+    if (point === "claim_committed" && row.kind === "merge") retarget();
+  } });
+  f.approve(1);
+  await f.start();
+  http.state.bases.set("main", B2);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.runner.jobs[0]?.signal.aborted, true);
+  assert.equal(f.attempts()[1]!.base_sha, B2);
+  f.runner.pass(1);
+  retarget = () => http.state.branches.set(1, "release");
+  await f.tick();
+  await f.tick();
+  assert.equal(http.puts.length, 0);
+  assert.equal(f.attempts()[2]!.target_branch, "release");
+  assert.equal(db.getCard(f.conn, 1)?.head_sha, H1);
+  assert.equal(f.stage(), "gate");
+});
+
+test("offline G4 a real GitHub candidate still needs a full passing gate before any delivery", async (t) => {
+  const { f, http } = restFixture(t);
+  f.approve(1);
+  await f.start();
+  await f.tick(90);
+  f.runner.pass(0);
+  await f.tick();
+  assert.equal(f.runner.jobs[0]?.signal.aborted, true);
+  assert.equal(f.attempts()[0]!.state, "failed");
+  assert.equal(f.needs("gate_failed").length, 1);
+  assert.equal(http.puts.length, 0);
+});
+
+test("offline M3 confirm a lost delivery after restart without a second PUT", async (t) => {
+  const { f, http } = restFixture(t, { file: true });
+  http.reply = "lose-after-merge";
+  f.approve(1);
+  await f.start();
+  f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.stage(), "merge");
+  assert.equal(http.puts.length, 1);
+  await f.restart();
+  await f.tick();
+  assert.equal(f.stage(), "done");
+  assert.equal(http.puts.length, 1);
+  const evidence = db.one<{ gated: number; rest_intent_key: string }>(f.conn, "SELECT gated, rest_intent_key FROM merge_observation");
+  assert.equal(evidence?.gated, 1);
+  assert.equal(evidence?.rest_intent_key, http.puts[0]?.key);
+});
+
+for (const reply of ["truncated JSON", "invalid SHA", "empty 2xx"] as const) {
+  test(`offline REST success with ${reply} needs owner acknowledgment after restart`, async (t) => {
+    let recordedReply: string | null | undefined;
+    let recordedOutcome: string | null | undefined;
+    const { f, http } = restFixture(t, { file: true, checkpoint(point, row) {
+      if (point !== "delivery_returned" || row.kind !== "merge") return;
+      recordedReply = db.one<{ rest_accepted_sha: string | null }>(f.conn,
+        "SELECT rest_accepted_sha FROM merge_intent WHERE outbox_id = :id", { id: row.id })?.rest_accepted_sha;
+      recordedOutcome = db.getOutbox(f.conn, row.id)?.last_error;
+      if (reply === "truncated JSON") void f.loop.stop();
+    } });
+    f.approve(1);
+    await f.start();
+    const tested = http.state.candidate(1);
+    http.beforePut = () => {
+      if (reply === "truncated JSON") return new Response('{"merged":', { status: 200 });
+      if (reply === "invalid SHA") return Response.json({ merged: true, sha: "invalid" });
+      return new Response(null, { status: 204 });
+    };
+    f.runner.pass(0);
+    await f.tick();
+    await f.tick();
+    assert.equal(f.stage(), "merge");
+    assert.equal(http.puts.length, 1);
+    if (reply === "truncated JSON") {
+      assert.equal(db.listOutboxInState(f.conn, "sending").filter(({ kind }) => kind === "merge").length, 1);
+    } else {
+      assert.deepEqual(f.errors, []);
+    }
+    await f.restart();
+
+    http.confirm({ ...tested, candidate_sha: reply === "invalid SHA" ? tested.candidate_sha : "f".repeat(40) });
+    await f.tick();
+    assert.equal(f.stage(), "done");
+    assert.equal(http.puts.length, 1);
+    assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 0);
+    assert.equal(f.needs("merge_conflict").length, 1);
+    assert.equal(recordedReply, "", "invalid success evidence is durable when delivery_returned runs");
+    assert.equal(recordedOutcome, "merge_reply_invalid_success_evidence");
+    f.decide("merge_conflict", "acknowledge");
+    assert.equal(f.needs("merge_conflict").length, 0);
+  });
+}
+
+for (const landing of ["same tree", "different tree", "contradictory PUT SHA", "contradictory PUT SHA after restart",
+  "missing PUT SHA", "squash or rebase", "new base", "different second parent", "missing tested tree"] as const) {
+  test(`offline REST settles a ${landing} landing using tested content and PUT evidence`, async (t) => {
+    const delayed = landing === "contradictory PUT SHA after restart";
+    const contradiction = landing === "contradictory PUT SHA" || delayed;
+    const { f, http, admission } = restFixture(t, { file: delayed });
+    f.approve(1);
+    await f.start();
+    const tested = http.state.candidate(1);
+    const landed = { ...tested, candidate_sha: "f".repeat(40) };
+    const tree = http.commits.get(tested.candidate_sha)!.tree!;
+    function ownerMerge() {
+      const key = http.puts[0]!.key!;
+      http.confirm(landed, {
+        // The old marker is attacker-controlled and supplies no evidence.
+        message: landing === "same tree" ? "Manual merge" : `Merge intent: ${createHash("sha256").update(key).digest("hex")}`,
+        parents: landing === "squash or rebase" ? [{ sha: B1 }] :
+          [{ sha: landing === "new base" ? B2 : B1 }, { sha: landing === "different second parent" ? H2 : H1 }],
+        tree: landing === "different tree" ? { sha: B2 } : tree,
+      });
+      if (landing === "missing tested tree") http.commits.delete(tested.candidate_sha);
+    }
+    http.beforePut = () => {
+      if (!delayed) ownerMerge();
+      if (contradiction) return Response.json({ merged: true, sha: H2 });
+      if (landing === "missing PUT SHA") return Response.json({ merged: true });
+      return Response.json({}, { status: 503 });
+    };
+    f.runner.pass(0);
+    await f.tick();
+    await f.tick();
+    if (delayed) {
+      assert.equal(f.stage(), "merge");
+      assert.equal(db.one<{ rest_accepted_sha: string }>(f.conn, "SELECT rest_accepted_sha FROM merge_intent")?.rest_accepted_sha, H2);
+      await f.restart();
+      ownerMerge();
+    }
+    await f.tick();
+    // An owner merge with the exact tested tree and parents is credited by design.
+    const credited = landing === "same tree";
+    assert.equal(f.stage(), "done");
+    assert.equal(http.puts.length, 1);
+    assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, Number(credited));
+    assert.equal(f.needs("merge_conflict").length, credited ? 0 : 1);
+    if (landing === "new base") {
+      const result = await admission.lookup(OFFLINE_REPO, tested, http.puts[0]!.key!, new AbortController().signal);
+      assert.equal(result.state === "merged" && result.external, true);
+    }
+  });
+}
+
+for (const interruption of ["shutdown", "settlement exception"] as const) {
+  test(`offline REST gives no gated credit after a ${interruption} before persistence`, async (t) => {
+    let interrupted = false;
+    const { f, http } = restFixture(t, { file: true, checkpoint(step, row) {
+      if (step !== "delivery_returned" || row.kind !== "merge") return;
+      interrupted = true;
+      if (interruption === "shutdown") void f.loop.stop();
+      throw new Error("Interrupted before reply persistence");
+    } });
+    f.approve(1);
+    await f.start();
+    const tested = http.state.candidate(1);
+    http.beforePut = () => Response.json({ merged: true, sha: H2 });
+    f.runner.pass(0);
+    await f.tick();
+    await f.tick();
+    assert.equal(interrupted, true);
+    assert.equal(db.one<{ rest_accepted_sha: string | null }>(f.conn,
+      "SELECT rest_accepted_sha FROM merge_intent")?.rest_accepted_sha, null);
+    if (interruption === "shutdown") {
+      assert.equal(db.listOutboxInState(f.conn, "sending").filter(({ kind }) => kind === "merge").length, 1);
+    }
+    await f.restart();
+    http.confirm({ ...tested, candidate_sha: "f".repeat(40) });
+    await f.tick();
+    assert.equal(f.stage(), "done");
+    assert.equal(http.puts.length, 1);
+    assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 0);
+    assert.equal(f.needs("merge_conflict").length, 1);
+  });
+}
+
+test("offline M4 and M5 open PRs and outages retain ambiguous delivery until conflicting landing evidence arrives", async (t) => {
+  const { f, http } = restFixture(t, { cards: 2, file: true });
+  http.reply = "server-error";
+  f.approve(1);
+  f.approve(2);
+  await f.start();
+  f.runner.pass(0);
+  f.runner.pass(1);
+  await f.tick();
+  await f.tick();
+  assert.equal(db.listOutboxInState(f.conn, "unknown").find(({ kind }) => kind === "merge")?.attempts, 1);
+  await f.tick();
+  http.state.readable.delete(1);
+  await f.tick(50);
+  await f.restart();
+  assert.equal(f.needs("merge_wait").length, 1);
+  assert.equal(f.intentCount(), 1);
+  assert.equal(http.puts.length, 1);
+  http.state.readable.add(1);
+  const different = { ...http.state.candidate(1), candidate_sha: "f".repeat(40) };
+  http.confirm(different, { tree: { sha: B2 } });
+  await f.tick();
+  assert.equal(f.stage(), "done");
+  assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 0);
+  assert.equal(f.needs("merge_conflict").length, 1);
+  assert.equal(f.needs("merge_wait").length, 0);
+  assert.equal(http.puts.length, 1);
+});
+
+for (const response of ["open", "incomplete", "missing repo ID", "conflicting repo ID", "wrong PR number"] as const) {
+  test(`offline M4 reconciliation preserves a changed head in a PR reply with ${response} evidence`, async (t) => {
+    const { f, http, admission } = restFixture(t);
+    // Exercise the returned observation used by ports that do not report an early head.
+    const lookup = admission.lookup;
+    admission.lookup = (repo, candidate, key, signal) => lookup(repo, candidate, key, signal);
+    http.reply = "server-error";
+    f.approve(1);
+    await f.start();
+    f.runner.pass(0);
+    await f.tick();
+    await f.tick();
+    assert.equal(http.puts.length, 1);
+    http.state.heads.set(1, H2);
+    if (response !== "open") http.beforePull = () => Response.json({
+      number: response === "wrong PR number" ? 2 : 1, head: { sha: H2 },
+      base: { repo: response === "missing repo ID" ? {} : { id: response === "conflicting repo ID" ? REPO_ID + 1 : REPO_ID } },
+    });
+    await f.tick();
+    const invalidated = f.attempts()[0]!.invalidated_at;
+    http.beforePull = undefined;
+    http.state.heads.set(1, H1);
+    await f.tick();
+
+    const reviewed = db.one(f.conn, "SELECT * FROM gate_review WHERE invalidated_at IS NULL");
+    if (response === "wrong PR number") {
+      assert.equal(invalidated, null);
+      assert.ok(reviewed);
+    } else {
+      assert.notEqual(invalidated, null, "the lookup itself witnessed H2 and voided the pass");
+      assert.equal(reviewed, undefined);
+    }
+    assert.equal(db.listOutboxInState(f.conn, "unknown").filter(({ kind }) => kind === "merge").length, 1);
+    assert.equal(http.puts.length, 1);
+  });
+}
+
+test("a GitHub admission write sends once when a loopback server replies 421", async (t) => {
+  const connections: (string | undefined)[] = [];
+  let eligibilityChecks = 0;
+  const server = createServer((request, response) => {
+    request.resume();
+    connections.push(request.headers.connection);
+    if (connections.length === 1) response.writeHead(421);
+    else response.writeHead(200);
+    response.end("{}");
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const client = new GitHubHttp(TEST_BEARER, {});
+  const url = new URL(`http://127.0.0.1:${address.port}/merge`);
+  const response = await client.request(url, {
+    method: "PUT", body: { sha: H1 }, singleSend: true,
+    stillEligible: () => ++eligibilityChecks === 1,
+  });
+  await response.text();
+  assert.equal(connections.length, 1, "one eligibility decision must authorize only one physical request");
+  assert.deepEqual(connections, ["close"]);
+  assert.equal(eligibilityChecks, 1);
+  assert.equal(response.status, 421);
+  await assert.rejects(client.request(url, {
+    method: "PUT", body: { sha: H1 }, singleSend: true, stillEligible: () => false,
+  }), GitHubDispatchCancelled);
+  assert.equal(connections.length, 1, "a failed eligibility check cannot send any HTTP bytes");
+});
+
+test("offline REST refuses an unmarked retrying write transport", async () => {
+  const http = new OfflineGitHub();
+  let sends = 0;
+  const fetchWithRetry: typeof fetch = async (input, init) => {
+    if (init?.method !== "PUT") return http.fetch(input, init);
+    sends += 2;
+    return Response.json({}, { status: 503 });
+  };
+  const admission = createRestAdmissionForFixture((use) => use(TEST_BEARER), {
+    repositoryIds: http.options.repositoryIds, fetch: fetchWithRetry,
+    singleSend: fetchWithRetry as unknown as SingleSendTransport, // Simulate an untyped caller bypassing the compile-time check.
+  });
+  const candidate = http.state.candidate(1);
+  await admission.merge(OFFLINE_REPO, candidate, "fixture", new AbortController().signal, () => true);
+  assert.equal(sends, 0);
+});
+
+test("offline queue never invokes a caller-supplied check publisher that can replay writes", async () => {
+  const http = new OfflineGitHub();
+  const candidate = http.state.candidate(1);
+  let sends = 0;
+  const retryingChecks = {
+    checkName: GATE_CHECK_NAME,
+    observe: async () => candidate,
+    pass: async () => { sends += 2; return "accepted" as const; },
+  };
+  const admission = createQueueAdmissionForFixture((use) => use(TEST_BEARER), http.options, retryingChecks);
+  await admission.merge(OFFLINE_REPO, candidate, "fixture", new AbortController().signal, () => true);
+  assert.equal(sends, 0);
+  assert.equal(http.checks.length, 1);
+});
+
+for (const operation of ["enqueue", "publish"] as const) {
+  test(`offline queue rechecks eligibility after credentials are prepared for ${operation}`, async () => {
+    const http = new OfflineGitHub();
+    const candidate = http.state.candidate(1);
+    const signal = new AbortController().signal;
+    let credentials = 0;
+    let eligible = true;
+    const admission = createQueueAdmissionForFixture(async (use) => {
+      if (++credentials === 2) eligible = false;
+      return use(TEST_BEARER);
+    }, http.options, {
+      checkName: GATE_CHECK_NAME,
+      observe: async () => operation === "publish" ? candidate : null,
+    });
+    const result = operation === "publish"
+      ? await admission.merge(OFFLINE_REPO, candidate, "fixture", signal, () => eligible)
+      : await admission.enqueue(OFFLINE_REPO, candidate, "fixture", signal, () => eligible);
+    assert.deepEqual(result, { state: "absent", observed_head: OPEN_HEAD });
+    assert.equal(credentials, 2);
+    assert.equal(http.graph.length + http.checks.length, 0);
+  });
+}
+
+for (const operation of ["merge", "enqueue", "publish"] as const) {
+  for (const behavior of ["revokes eligibility on connect", "skips eligibility check"] as const) {
+    test(`offline ${operation} fails closed when an injected write ${behavior}`, async () => {
+      const http = new OfflineGitHub();
+      const candidate = http.state.candidate(1);
+      let eligible = true;
+      const options = {
+        ...http.options,
+        singleSend: Object.assign(async (url: URL, init: RequestInit, stillEligible: () => boolean) => {
+          await Promise.resolve(); // Connection setup completes after dispatch begins.
+          if (behavior === "revokes eligibility on connect") {
+            eligible = false;
+            if (!stillEligible()) throw new GitHubDispatchCancelled();
+          }
+          return http.fetch(url, init);
+        }, { [SINGLE_SEND]: true as const }),
+      };
+      const signal = new AbortController().signal;
+      const bearer = (use: (token: string) => Promise<Response>) => use(TEST_BEARER);
+      const queue = createQueueAdmissionForFixture(bearer, options, {
+        checkName: GATE_CHECK_NAME,
+        observe: async () => operation === "publish" ? candidate : null,
+      });
+      const attempt = operation === "merge" ? createRestAdmissionForFixture(bearer, options).merge
+        : operation === "enqueue" ? queue.enqueue : queue.merge;
+      const result = await attempt(OFFLINE_REPO, candidate, "fixture", signal, () => eligible);
+      if (behavior === "revokes eligibility on connect") {
+        assert.equal(http.puts.length + http.graph.length + http.checks.length, 0);
+        assert.deepEqual(result, { state: "absent", observed_head: OPEN_HEAD });
+      } else {
+        assert.equal(http.puts.length + http.graph.length + http.checks.length, 1);
+        assert.deepEqual(result, { state: "unknown", observed_head: OPEN_HEAD });
+      }
+    });
+  }
+}
+
+test("offline production admission does not use a marked fixture write transport", async () => {
+  const http = new OfflineGitHub();
+  const candidate = http.state.candidate(1);
+  const bearer = (use: (token: string) => Promise<Response>) => use(TEST_BEARER);
+  const rest = createRestAdmission(bearer, http.options);
+  let group: MergeCandidate | null = null;
+  const queue = createQueueAdmission(bearer, http.options, {
+    checkName: GATE_CHECK_NAME, observe: async () => group,
+  });
+  const signal = new AbortController().signal;
+  assert.deepEqual(await rest.merge(OFFLINE_REPO, candidate, "fixture", signal, () => true), { state: "absent", observed_head: OPEN_HEAD });
+  assert.deepEqual(await queue.enqueue(OFFLINE_REPO, candidate, "fixture", signal, () => true), { state: "absent", observed_head: OPEN_HEAD });
+  group = candidate;
+  assert.deepEqual(await queue.merge(OFFLINE_REPO, candidate, "fixture", signal, () => true), { state: "absent", observed_head: OPEN_HEAD });
+  assert.equal(http.puts.length + http.graph.length + http.checks.length, 0);
+});
+
+for (const identity of ["missing", "conflicting"] as const) {
+  test(`offline enqueue preserves a changed head after an ambiguous reply with ${identity} repository identity`, async () => {
+    const http = new OfflineGitHub();
+    const target = http.state.candidate(1);
+    http.beforeEnqueue = () => {
+      http.beforePull = () => Response.json({
+        number: 1, head: { sha: H2 },
+        base: { repo: identity === "missing" ? {} : { id: REPO_ID + 1 } },
+      });
+      return Response.json({ errors: [{ message: "Unknown outcome" }] });
+    };
+    const queue = createQueueAdmissionForFixture((use) => use(TEST_BEARER), http.options, {
+      checkName: GATE_CHECK_NAME, observe: async () => null,
+    });
+    const result = await queue.enqueue(OFFLINE_REPO, target, "fixture", new AbortController().signal, () => true);
+    assert.equal(http.graph.length, 1);
+    assert.deepEqual(result, { state: "unknown", observed_head: { pr_number: 1, head_sha: H2 } });
+  });
+}
+
+test("offline enqueue refuses a target with no base SHA even when the pull reply also lacks it", async () => {
+  const http = new OfflineGitHub();
+  const target = { ...http.state.candidate(1), base_sha: "" };
+  http.state.bases.delete(target.target_branch);
+  const queue = createQueueAdmissionForFixture((use) => use(TEST_BEARER), http.options, {
+    checkName: GATE_CHECK_NAME, observe: async () => null,
+  });
+  const result = await queue.enqueue(OFFLINE_REPO, target, "fixture", new AbortController().signal, () => true);
+  assert.equal(http.graph.length, 0);
+  assert.deepEqual(result, { state: "absent" });
+});
+
+test("offline REST retries a definite refusal with the same key after fresh inspection", async (t) => {
+  const { f, http } = restFixture(t);
+  http.reply = "not-mergeable";
+  f.approve(1);
+  await f.start();
+  f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+  assert.equal(http.puts.length, 1);
+  assert.equal(db.listOutboxInState(f.conn, "pending").find(({ kind }) => kind === "merge")?.dedupe_key, http.puts[0]!.key);
+  http.state.unmergeable.add(1);
+  await f.tick();
+  assert.equal(http.puts.length, 1);
+  http.state.unmergeable.delete(1);
+  http.reply = "normal";
+  await f.tick();
+  assert.equal(http.puts.length, 2);
+  assert.equal(http.puts[0]!.key, http.puts[1]!.key);
+  assert.equal(f.stage(), "done");
+});
+
+test("offline REST handles rate limiting, mismatched repository identity, and cancellation", async (t) => {
+  const { admission, http } = restFixture(t);
+  const candidate = http.state.candidate(1);
+  const signal = new AbortController().signal;
+  assert.deepEqual(await admission.inspect("example/renamed", 1, signal), { state: "unavailable" });
+  assert.equal(http.requests.length, 0);
+  http.repositoryId = REPO_ID + 1;
+  const observed_head = { pr_number: 1, head_sha: H1 };
+  assert.deepEqual(await admission.inspect(OFFLINE_REPO, 1, signal), { state: "unavailable", observed_head });
+  assert.deepEqual(await admission.merge(OFFLINE_REPO, candidate, "fixture", signal, () => true), { state: "absent", observed_head });
+  assert.equal(http.puts.length, 0);
+  http.repositoryId = REPO_ID;
+  http.reply = "timeout";
+  const stop = new AbortController();
+  const pending = admission.merge(OFFLINE_REPO, candidate, "fixture", stop.signal, () => true);
+  await drain();
+  assert.equal(http.puts.length, 1);
+  stop.abort();
+  assert.deepEqual(await pending, { state: "unknown", observed_head: OPEN_HEAD });
+  assert.deepEqual(await admission.lookup(OFFLINE_REPO, candidate, "fixture", signal), {
+    state: "unknown", observed_head: { pr_number: 1, head_sha: H1, state: "open" },
+  });
+  http.reply = "rate-limit";
+  assert.deepEqual(await admission.merge(OFFLINE_REPO, candidate, "fixture", signal, () => true),
+    { state: "absent", observed_head: OPEN_HEAD });
+  assert.equal(http.puts.length, 2);
+  assert.deepEqual(await admission.merge(OFFLINE_REPO, candidate, "fixture", signal, () => true), { state: "absent" });
+  assert.equal(http.puts.length, 2);
+});
+
+for (const mismatch of ["intent key", "base"] as const) {
+  test(`offline REST landing evidence with a different ${mismatch} stays external`, async (t) => {
+    const f = setup(t);
+    const merge = f.github.merge;
+    f.github.merge = async (...args) => {
+      const result = await merge(...args);
+      if (result.state !== "merged") return result;
+      return {
+        ...result,
+        candidate: mismatch === "base" ? { ...result.candidate, base_sha: B2 } : result.candidate,
+        rest_accepted_sha: result.candidate.candidate_sha,
+        rest_intent_key: mismatch === "intent key" ? "foreign" : args[2],
+      };
+    };
+    f.approve(1);
+    await f.start();
+    f.runner.pass(0);
+    await f.tick();
+    await f.tick();
+    assert.equal(f.stage(), "done");
+    assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 0);
+    assert.equal(f.needs("merge_conflict").length, 1);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test("SQLite requires the REST intent key, matching pull target, and consistent PUT evidence for a fresh landed SHA", async (t) => {
+  let assertGuard = () => {};
+  const f = setup(t, { checkpoint: (point, row) => {
+    if (point === "claim_committed" && row.kind === "merge") assertGuard();
+  } });
+  f.approve(1);
+  await f.start();
+  const tested = f.attempts()[0]!;
+  let verified = false;
+  assertGuard = () => {
+    const intent = db.one<{ outbox_id: number; dedupe_key: string }>(f.conn,
+      "SELECT i.outbox_id, o.dedupe_key FROM merge_intent i JOIN outbox o ON o.id = i.outbox_id")!;
+    const insert = f.conn.prepare(`INSERT INTO merge_observation
+      (card_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, outbox_id, gated, observed_at, rest_intent_key)
+      VALUES (1, 1, ?, 'main', ?, ?, ?, 1, ?, ?)`);
+    for (const [base, key] of [[tested.base_sha, null], [tested.base_sha, "foreign"], [B2, intent.dedupe_key]] as const) {
+      assert.throws(() => insert.run(tested.head_sha, base, B1, intent.outbox_id, f.clock.now(), key),
+        /merge confirmation must match/);
+    }
+    db.run(f.conn, "UPDATE merge_intent SET rest_accepted_sha = :sha WHERE outbox_id = :id",
+      { id: intent.outbox_id, sha: tested.candidate_sha });
+    assert.throws(() => insert.run(tested.head_sha, tested.base_sha, B1, intent.outbox_id, f.clock.now(), intent.dedupe_key),
+      /merge confirmation must match/);
+    assert.throws(() => db.run(f.conn, "UPDATE merge_intent SET rest_accepted_sha = :sha", { sha: B1 }), /append-only/);
+    verified = true;
+  };
+  f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+  assert.equal(verified, true);
+  assert.equal(f.stage(), "done");
+  assert.deepEqual(f.errors, []);
+});
+
+test("offline REST already-merged refusal stays external even if the observed candidate matches", async (t) => {
+  const { f, http } = restFixture(t);
+  http.reply = "already-merged";
+  f.approve(1);
+  await f.start();
+  f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.stage(), "done");
+  assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 0);
+  assert.equal(f.needs("merge_conflict").length, 1);
+});
+
+test("offline queue prepares one reviewed PR and admits only the gated group SHA", async (t) => {
+  for (const landing of ["matching", "different"] as const) {
+    await t.test(landing, async (t) => {
+      const http = new OfflineGitHub();
+      const target = http.state.candidate(1);
+      const group = { ...target, candidate_sha: "d".repeat(40) };
+      let active: MergeCandidate | null = null;
+      const checks: MergeQueueChecks = {
+        checkName: GATE_CHECK_NAME,
+        observe: async (id) => id === REPO_ID ? active : null,
+      };
+      const admission = createQueueAdmissionForFixture((use) => use(TEST_BEARER), http.options, checks);
+      const f = setup(t, { admission, cards: 2 });
+      const signal = new AbortController().signal;
+      f.approve(1);
+      await f.start();
+      assert.equal(f.attempts().length, 0);
+      assert.deepEqual(await admission.enqueue(OFFLINE_REPO, target, "prepare-1", signal, () => true), { state: "pending" });
+      assert.equal(http.graph.length, 1);
+      const enqueue = http.graph[0]!.body as { query: string; variables: Record<string, string> };
+      assert.match(enqueue.query, /expectedHeadOid: \$head/);
+      assert.deepEqual(enqueue.variables, { pull: "pull-1", head: H1, key: "prepare-1" });
+      assert.equal(http.graph[0]!.key, "prepare-1");
+      active = group;
+      await f.tick();
+      assert.equal(f.attempts()[0]!.candidate_sha, group.candidate_sha);
+      assert.equal(http.checks.length, 0);
+      f.runner.pass(0);
+      await f.tick();
+      await f.tick();
+      assert.equal(f.stage(), "merge");
+      assert.equal(http.checks.length, 1);
+      const check = http.checks[0]!;
+      assert.deepEqual(check.body, {
+        name: GATE_CHECK_NAME, head_sha: group.candidate_sha, external_id: check.key, status: "completed", conclusion: "success",
+      });
+      assert.equal(check.key, db.listOutboxInState(f.conn, "unknown").find(({ kind }) => kind === "merge")?.dedupe_key);
+      http.confirm(landing === "matching" ? group : { ...group, candidate_sha: "e".repeat(40) });
+      await f.tick();
+      assert.equal(f.stage(), "done");
+      assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, landing === "matching" ? 1 : 0);
+      assert.equal(f.needs("merge_conflict").length, landing === "matching" ? 0 : 1);
+      assert.equal(http.puts.length, 0);
+      assert.equal(http.checks.length, 1);
+    });
+  }
+});
+
+test("offline G1 actual app wiring uses its stored credential and gates a detached checkout",
+  { skip: gateSandboxUnavailable }, async (t) => {
+    const local = await gateFixture(t, "process.exit(0);");
+    const http = new OfflineGitHub();
+    http.state.candidates.set(JSON.stringify([1, H1, "main", B1]), local.attempt.candidate_sha);
+    const candidate = http.state.candidate(1);
+    http.commits.set(candidate.candidate_sha, http.commit(candidate, {
+      tree: { sha: local.git("rev-parse", `${candidate.candidate_sha}^{tree}`) },
+    }));
+    const f = setup(t);
+    f.approve(1);
+    const admin = session(f.conn, "test-admin", "admin", f.clock.now());
+    const app = createApp(f.conn, {
+      origins: [ORIGIN], now: f.clock.now,
+      engine: { ...f.engineOptions(false), taskSource: conditionalPullSource(() => H1, []) },
+      masterKeys: { current: 1, versions: new Map([[1, Buffer.alloc(32, 7)]]) },
+      githubCorePipeline: (bearer) => ({
+        github: createRestAdmissionForFixture(bearer, http.options), runner: local.runner(5_000), gateTimeoutMs: 10_000,
+      }),
+    });
+    try {
+      const stored = await dispatch(app.handler, "/api/settings/command", { ...admin, method: "POST", body: {
+        command: "key.replace", connectionId: "github", key: "token", value: TEST_BEARER,
+      } });
+      assert.equal(stored.statusCode, 202);
+      await app.start();
+      const deadline = Date.now() + 6_000;
+      while (f.stage() !== "done" && Date.now() < deadline) {
+        await delay(15);
+        await f.tick();
+      }
+      assert.equal(f.stage(), "done");
+      assert.equal(http.puts.length, 1);
+      assert.equal(http.puts[0]?.authorization, `Bearer ${TEST_BEARER}`);
+      assert.equal(f.attempts()[0]?.candidate_sha, local.attempt.candidate_sha);
+      assert.equal(f.attempts()[0]?.state, "passed");
+      assert.equal(local.git("rev-parse", "HEAD"), local.tip);
+      assert.deepEqual(f.errors, []);
+    } finally {
+      await app.close();
+    }
+  });
+
+test("offline M4 authoritative absence permits retry while the same queue group stays active", async (t) => {
+  const http = new OfflineGitHub();
+  const group = http.state.candidate(1);
+  const passKeys: string[] = [];
+  http.beforeCheck = (_sha, key) => {
+    passKeys.push(key!);
+    if (passKeys.length === 1) return Response.json({}, { status: 503 });
+    http.confirm(group);
+  };
+  let absent = false;
+  const admission = createQueueAdmissionForFixture((use) => use(TEST_BEARER), http.options, {
+    checkName: GATE_CHECK_NAME,
+    observe: async () => group,
+    proveAbsent: async (_repo, candidate, key) =>
+      absent && candidate.candidate_sha === group.candidate_sha && key === passKeys[0],
+  });
+  const f = setup(t, { admission });
+  f.approve(1);
+  await f.start();
+  f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+  assert.equal(passKeys.length, 1);
+  absent = true;
+  for (let tick = 0; tick < 4; tick++) await f.tick();
+  assert.deepEqual(passKeys, [passKeys[0], passKeys[0]]);
+  assert.equal(f.stage(), "done");
+  assert.equal(f.attempts().length, 1);
+});
+
+test("offline G2 a head witnessed before a REST commit lookup times out voids the old approval", async (t) => {
+  const http = new OfflineGitHub();
+  const landing = { ...http.state.candidate(1), head_sha: H2, candidate_sha: "f".repeat(40) };
+  http.state.merged.set(1, landing);
+  let reads = 0;
+  const admission = createRestAdmissionForFixture((use) => use(TEST_BEARER), {
+    ...http.options,
+    fetch: (url, init) => {
+      if (String(url).endsWith(`/git/commits/${landing.candidate_sha}`)) {
+        reads++;
+        return new Promise<Response>(() => {});
+      }
+      return http.fetch(url, init);
+    },
+  });
+  const f = setup(t, { admission });
+  f.approve(1);
+  await f.start();
+  assert.equal(reads, 1);
+
+  await f.tick(100);
+  http.state.merged.delete(1);
+  await f.tick();
+  if (f.runner.jobs.length > 0) f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+
+  assert.equal(http.puts.length, 0);
+  assert.equal(f.stage(), "review");
+  assert.equal(f.attempts().length, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test("offline G2 a head witnessed before a queue lookup times out voids the old approval", async (t) => {
+  const http = new OfflineGitHub();
+  const group = http.state.candidate(1);
+  const observed: string[] = [];
+  const admission = createQueueAdmissionForFixture((use) => use(TEST_BEARER), http.options, {
+    checkName: GATE_CHECK_NAME,
+    observe: async (_repo, target) => {
+      observed.push(target.head_sha);
+      if (target.head_sha === H2) return new Promise<MergeCandidate | null>(() => {});
+      return group;
+    },
+  });
+  const f = setup(t, { admission });
+  f.approve(1);
+  http.state.heads.set(1, H2);
+  await f.start();
+  assert.deepEqual(observed, [H2]);
+  const headWhileWaiting = db.getCard(f.conn, 1)?.head_sha;
+
+  await f.tick(100);
+  http.state.heads.set(1, H1);
+  await f.tick();
+  if (f.runner.jobs.length > 0) f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+
+  assert.equal(http.checks.length, 0, "a head round trip cannot publish a successful check on the old approval");
+  assert.equal(headWhileWaiting, H2, "the observed head is stored before the group lookup completes");
+  assert.equal(f.stage(), "review");
+  assert.equal(f.attempts().length, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test("offline M2 queue protection discards a rebuilt group and forces a fresh pass", async (t) => {
+  const http = new OfflineGitHub();
+  let active = { ...http.state.candidate(1), candidate_sha: "d".repeat(40) };
+  const old = active;
+  const passed: string[] = [];
+  http.beforeCheck = (sha) => {
+    passed.push(sha);
+    if (sha === old.candidate_sha) {
+      // Protection rebuilds the group after the adapter's last read and accepts the check only on the old SHA.
+      http.state.bases.set("main", B2);
+      http.state.branches.set(1, "release");
+      active = { ...http.state.candidate(1), candidate_sha: "e".repeat(40) };
+    } else if (sha === active.candidate_sha) {
+      http.confirm(active);
+    }
+  };
+  let authoritativeRemoval = false;
+  const admission = createQueueAdmissionForFixture((use) => use(TEST_BEARER), http.options, {
+    checkName: GATE_CHECK_NAME,
+    observe: async () => active,
+    proveAbsent: async (_repo, candidate) => authoritativeRemoval && candidate.candidate_sha === old.candidate_sha,
+  });
+  const f = setup(t, { admission });
+  f.approve(1);
+  await f.start();
+  assert.equal(f.attempts()[0]?.candidate_sha, old.candidate_sha);
+  f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(passed, [old.candidate_sha]);
+  assert.equal(http.state.merged.size, 0);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(db.listOutboxInState(f.conn, "unknown").filter(({ kind }) => kind === "merge").length, 1);
+  authoritativeRemoval = true;
+  for (let tick = 0; tick < 4; tick++) await f.tick();
+  assert.equal(f.attempts()[1]?.target_branch, "release");
+  assert.equal(f.attempts()[1]?.candidate_sha, active.candidate_sha);
+  assert.equal(passed.length, 1);
+  f.runner.pass(1);
+  for (let tick = 0; tick < 4; tick++) await f.tick();
+  assert.deepEqual(passed, [old.candidate_sha, active.candidate_sha]);
+  assert.equal(f.stage(), "done");
+  assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 1);
+});
+
+test("offline coordinator shutdown waits for the aborted gate to release its resources", async (t) => {
+  const { f } = restFixture(t);
+  let finish!: () => void;
+  const cleanup = new Promise<void>((resolve) => { finish = resolve; });
+  const run = f.runner.run;
+  f.runner.run = async (...args) => {
+    const result = await run(...args);
+    await cleanup;
+    return result;
+  };
+  f.approve(1);
+  await f.start();
+  let stopped = false;
+  const stopping = f.loop.stop().then(() => { stopped = true; });
+  try {
+    await drain();
+    assert.equal(f.runner.jobs[0]?.signal.aborted, true);
+    assert.equal(stopped, false);
+  } finally {
+    finish();
+    await stopping;
+  }
+  assert.equal(stopped, true);
+});
+
+test("offline REST records a different landing as external when a base update beats the head-only guard", async (t) => {
+  const { f, http } = restFixture(t);
+  f.approve(1);
+  await f.start();
+  f.runner.pass(0);
+  http.beforePut = () => { http.state.bases.set("main", B2); };
+  await f.tick();
+  await f.tick();
+  assert.equal(http.puts.length, 1);
+  assert.equal(f.stage(), "done");
+  assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 0);
+  assert.equal(f.needs("merge_conflict").length, 1);
 });

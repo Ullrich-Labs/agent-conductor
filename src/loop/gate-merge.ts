@@ -4,15 +4,16 @@ import { eligibleMerge } from "../db/migrations/0019-gate-and-merge.ts";
 import { approvedHeadChanged, coreDeadlines, currentGate } from "../db/gate.ts";
 import {
   gateOutcome, hasReportedMerge, sameCandidate, sameTarget, validGitHubSha, validTarget,
-  type GateAttempt, type GateResult, type MergeCandidate, type MergeResult, type MergeTarget, type PullRequestState,
+  type GateAttempt, type GateResult, type MergeCandidate, type MergeResult, type MergeTarget, type PullHeadObservation, type PullRequestState,
 } from "../engine/gate.ts";
 import type { AssignResult, CardInfo, Fact, PipelineEvent, View, Want } from "../engine/types.ts";
 import { callPort, type PortCall } from "./call.ts";
 import type { Checkpoint } from "./outbox.ts";
-import type { Clock, CorePipelinePorts, GateRunner, GitHubAdmission } from "./ports.ts";
+import type { Clock, CorePipelinePorts, GateRunner, GitHubAdmission, ObservePullHead } from "./ports.ts";
 
 const MINUTE = 60_000;
 const UNCERTAIN_REPLY = "merge_reply_uncertain";
+const INVALID_SUCCESS_EVIDENCE = "merge_reply_invalid_success_evidence";
 const MAX_TRANSPORT_FAILURES = 3;
 const MAX_GATE_RESTARTS = 2;
 
@@ -22,6 +23,7 @@ type Action = GateAttempt & {
   project_id: number;
   delivery_state: "pending" | "sending" | "unknown";
   dedupe_key: string;
+  rest_accepted_sha: string | null;
   repo: string;
 };
 
@@ -42,7 +44,7 @@ interface Options {
   checkpoint?: (step: Checkpoint, row: db.OutboxRow) => void;
 }
 
-const ACTION = `SELECT g.*, i.outbox_id, i.batch_id, i.project_id, o.state AS delivery_state, o.dedupe_key, p.repo
+const ACTION = `SELECT g.*, i.outbox_id, i.batch_id, i.project_id, o.state AS delivery_state, o.dedupe_key, i.rest_accepted_sha, p.repo
   FROM merge_intent i JOIN gate_attempt g ON g.id = i.gate_attempt_id
   JOIN outbox o ON o.id = i.outbox_id JOIN project p ON p.id = i.project_id
   WHERE i.resolved_at IS NULL`;
@@ -275,14 +277,16 @@ export class GateMergeLoop {
     for (const { card_id, cause } of waits) if (!tracked.has(card_id)) this.#clearWait(card_id, cause);
   }
 
-  async #inspect(github: GitHubAdmission, repo: string, pr: number): Promise<PullRequestState> {
-    return this.#options.call((signal) => github.inspect(repo, pr, signal)).catch(() => ({ state: "unavailable" }));
+  async #inspect(github: GitHubAdmission, repo: string, pr: number, cardId: number,
+    sequence: number, review: number | undefined): Promise<PullRequestState> {
+    return this.#options.call((signal) => github.inspect(repo, pr, signal,
+      this.#observeHeadEarly(cardId, pr, sequence, review, signal))).catch(() => ({ state: "unavailable" }));
   }
 
   async #checkCard(before: CardInfo, repo: string, pr: number, ports: CorePipelinePorts): Promise<void> {
     const sequence = capturePullObservation(this.#db, before.project_id);
     const review = this.#reviewRun(before.id);
-    const state = await this.#inspect(ports.github, repo, pr);
+    const state = await this.#inspect(ports.github, repo, pr, before.id, sequence, review);
     const started = this.#write((at) => {
       const card = db.getCard(this.#db, before.id);
       if (card?.pr_number !== pr) return;
@@ -327,6 +331,7 @@ export class GateMergeLoop {
           ? this.#observeOpen(cardId, state, at) : undefined;
       }
     }
+    if (state.state === "unavailable") this.#recordObservedHead(cardId, pr, state.observed_head, sequence, review, at);
     if (card.hold === "none" && currentGate(this.#db, cardId)?.state === "passed") this.#wait(cardId, "candidate", at);
   }
 
@@ -390,6 +395,30 @@ export class GateMergeLoop {
     }
   }
 
+  #observeHeadEarly(cardId: number, pr: number, sequence: number, review: number | undefined,
+    signal: AbortSignal): ObservePullHead {
+    return (head) => {
+      if (signal.aborted || head.pr_number !== pr || !validGitHubSha(head.head_sha)) return;
+      const card = db.getCard(this.#db, cardId);
+      if (card?.pr_number !== pr || card.stage === "done" || card.stage === "dropped") return;
+      // Commit head changes now, so no later timeout or crash can lose them.
+      // Leave same-head status and ordering to the complete result, including a possible rejection reread.
+      if (card.head_sha === head.head_sha && !approvedHeadChanged(this.#db, cardId, review, pr, head.head_sha)) return;
+      this.#write((at) => this.#recordObservedHead(cardId, pr, head, sequence, review, at));
+      this.#options.wake();
+    };
+  }
+
+  #recordObservedHead(cardId: number, pr: number, head: PullHeadObservation | undefined,
+    sequence: number, review: number | undefined, at: number): void {
+    if (head?.pr_number !== pr || !validGitHubSha(head.head_sha)) return;
+    const card = db.getCard(this.#db, cardId);
+    if (card?.pr_number !== pr) return;
+    // A head witness can void approval without replacing an existing merge report.
+    if (head.state && !hasReportedMerge(card)) this.#observePull(card, pr, head.state, head.head_sha, sequence, review, at);
+    else this.#witnessHead(cardId, pr, head.head_sha, review, at);
+  }
+
   #observeHead(card: db.CardRow, number: number, state: "open" | "closed", head_sha: string, at: number): void {
     const observation = JSON.stringify([number, state, head_sha]);
     if (card.task_pull_request !== observation || card.head_sha !== head_sha) {
@@ -419,38 +448,46 @@ export class GateMergeLoop {
     const job: GateJob = { attemptId: attempt.id, cancel: new AbortController() };
     this.#gateJobs.set(attempt.card_id, job);
     const stop = AbortSignal.any([this.#options.signal(), job.cancel.signal]);
-    let invoked = false;
-    const work = callPort(clock, Math.max(1, attempt.deadline_at - this.#now), stop, async (signal) => {
-      invoked = true;
-      try {
-        return await runner.run(repo, attempt, signal);
-      } finally {
-        // Aborting the call releases its wrapper. Keep the card reserved until the runner settles.
-        this.#gateJobs.delete(attempt.card_id);
-        if (job.cancel.signal.aborted) this.#pollAt = this.#now;
-        this.#options.wake();
-      }
+    let running: Promise<GateResult> | undefined;
+    const settleRunner = () => {
+      this.#gateJobs.delete(attempt.card_id);
+      if (job.cancel.signal.aborted) this.#pollAt = this.#now;
+      this.#options.wake();
+    };
+    const work = callPort(clock, Math.max(1, attempt.deadline_at - this.#now), stop, (signal) => {
+      running = run(signal);
+      return running;
     })
       .catch((): GateResult => ({ state: "failed", attempt_id: attempt.id }))
       .then((result) => {
         if (!stop.aborted) this.#write((at) => this.#finishGate(attempt.id, result, at));
       }).catch((error: unknown) => this.#options.onError(error))
-      .finally(() => {
-        if (!invoked) this.#gateJobs.delete(attempt.card_id);
+      .finally(async () => {
+        // Keep shutdown and any replacement gate waiting for the actual runner and cleanup.
+        if (running) await Promise.allSettled([running]);
+        else settleRunner();
         this.#runs.delete(work);
         this.#options.wake();
       });
     this.#runs.add(work);
+    async function run(signal: AbortSignal): Promise<GateResult> {
+      try {
+        return await runner.run(repo, attempt, signal);
+      } finally {
+        settleRunner();
+      }
+    }
   }
 
   #finishGate(id: number, result: GateResult, at: number): void {
     const attempt = db.one<GateAttempt>(this.#db, "SELECT * FROM gate_attempt WHERE id = :id", { id });
     if (!attempt) return;
     const outcome = gateOutcome(attempt, result, at);
-    if (outcome) this.#recordGateOutcome(attempt, outcome, at);
+    if (outcome) this.#recordGateOutcome(attempt, outcome, at, result.state === "failed" ? result.reason : undefined);
   }
 
-  #recordGateOutcome(attempt: GateAttempt, outcome: "passed" | "failed" | "timed_out" | "interrupted", at: number): void {
+  #recordGateOutcome(attempt: GateAttempt, outcome: "passed" | "failed" | "timed_out" | "interrupted",
+    at: number, reason?: string): void {
     const passed = outcome === "passed";
     db.run(this.#db, `UPDATE gate_attempt SET state = :state, failure = :failure, finished_at = max(:at, started_at)
       WHERE id = :id`, { id: attempt.id, at, state: passed ? "passed" : "failed",
@@ -459,7 +496,7 @@ export class GateMergeLoop {
     this.#fact(attempt.card_id, passed ? { state: "passed" } : { state: "failed", reason: outcome === "timed_out"
       ? "The full gate reached its deadline. Retry on the current candidate."
       : outcome === "interrupted" ? "The coordinator restarted before the full gate finished. Retry the interrupted gate."
-        : "The runner did not confirm a full gate pass on the assigned commit." }, at);
+        : reason ?? "The runner did not confirm a full gate pass on the assigned commit." }, at);
   }
 
   #reserveMerge(attempt: GateAttempt, at: number): void {
@@ -487,35 +524,51 @@ export class GateMergeLoop {
     };
     if (action.delivery_state !== "pending") {
       const sequence = capturePullObservation(this.#db, action.project_id);
-      const result = await this.#options.call((signal) => github.lookup(action.repo, candidate, action.dedupe_key, signal))
+      const result = await this.#options.call((signal) => github.lookup(action.repo, candidate, action.dedupe_key, signal,
+        this.#observeHeadEarly(action.card_id, action.pr_number, sequence, review, signal)))
         .catch((): MergeResult => ({ state: "unknown" }));
       this.#write((at) => this.#settle(action, result, "unknown", sequence, review, at));
       return;
     }
 
     const preflightSequence = capturePullObservation(this.#db, action.project_id);
-    const preflight = await this.#inspect(github, action.repo, action.pr_number);
+    const preflight = await this.#inspect(github, action.repo, action.pr_number,
+      action.card_id, preflightSequence, review);
     const row = db.getOutbox(this.#db, action.outbox_id)!;
     this.#options.checkpoint?.("before_claim", row);
     const claimed = this.#write((at) => this.#claim(action, preflight, row, preflightSequence, review, at));
     if (!claimed) return;
     this.#options.checkpoint?.("claim_committed", claimed);
     const delivery = await this.#options.call(async (signal) => {
-      // The port wrapper defers this callback. Check inside it, in the same step as the send.
       const sequence = capturePullObservation(this.#db, action.project_id);
-      if (!this.#mayDeliver(action, "sending", this.#now)) {
+      const stillEligible = () => {
+        if (signal.aborted) return false;
+        if (this.#mayDeliver(action, "sending", this.#now)) return true;
         this.#write((at) => {
           if (db.getOutbox(this.#db, action.outbox_id)?.state !== "sending") return;
           if (!this.#closeSupersededIntent(action, "sending", at)) {
             db.moveOutbox(this.#db, action.outbox_id, "sending", "pending");
           }
         });
-        return;
-      }
-      const result = await github.merge(action.repo, candidate, action.dedupe_key, signal);
+        return false;
+      };
+      // The adapter checks again after any reads, at the dispatch boundary.
+      if (!stillEligible()) return;
+      const result = await github.merge(action.repo, candidate, action.dedupe_key, signal, stillEligible,
+        this.#observeHeadEarly(action.card_id, action.pr_number, sequence, review, signal));
       return { result, sequence };
     }).catch(() => ({ result: { state: "unknown" } as const, sequence: undefined }));
     if (delivery === undefined) return;
+    if (delivery.result.state === "invalid_success_evidence") {
+      // Persist the unusable success before the delivery checkpoint can interrupt settlement.
+      this.#write(() => {
+        const recorded = db.run(this.#db, "UPDATE outbox SET last_error = :outcome WHERE id = :id AND state = 'sending'",
+          { id: action.outbox_id, outcome: INVALID_SUCCESS_EVIDENCE });
+        if (recorded === 0) return;
+        // The empty SHA is the database's durable marker and also bars gated observations in the trigger.
+        db.run(this.#db, "UPDATE merge_intent SET rest_accepted_sha = '' WHERE outbox_id = :id", { id: action.outbox_id });
+      });
+    }
     this.#options.checkpoint?.("delivery_returned", claimed);
     this.#write((at) => {
       this.#settle(action, delivery.result, "sending", delivery.sequence, review, at);
@@ -535,6 +588,9 @@ export class GateMergeLoop {
       }
     }
     const superseded = this.#closeSupersededIntent(action, "pending", at);
+    if (preflight.state === "unavailable") {
+      this.#recordObservedHead(action.card_id, action.pr_number, preflight.observed_head, sequence, review, at);
+    }
     if (preflight.state !== "open" && preflight.state !== "closed") return;
     const card = db.getCard(this.#db, action.card_id);
     const observed = preflight.state === "open" ? preflight.target : preflight;
@@ -580,18 +636,36 @@ export class GateMergeLoop {
     review: number | undefined, at: number): void {
     const row = db.getOutbox(this.#db, action.outbox_id);
     if (row?.state !== from) return;
+    if (from === "sending" && result.rest_accepted_sha !== undefined) {
+      db.run(this.#db, "UPDATE merge_intent SET rest_accepted_sha = :sha WHERE outbox_id = :id",
+        { id: action.outbox_id, sha: result.rest_accepted_sha });
+      this.#pollAt = at;
+    }
+    const acceptedSha = action.rest_accepted_sha ?? result.rest_accepted_sha;
     if (result.state === "merged" && result.candidate.pr_number === action.pr_number) {
-      const gated = sameCandidate(action, result.candidate);
-      if (this.#recordMerge(action.card_id, result.candidate, action, review, at, gated)) {
+      const replyMatchesLanding = acceptedSha === undefined || acceptedSha === result.candidate.candidate_sha;
+      const testedLanding = result.rest_intent_key === undefined
+        ? sameCandidate(action, result.candidate)
+        // Without a durable reply or recorded uncertainty, recovery could have lost a contradictory SHA.
+        : (acceptedSha !== undefined || row.last_error === UNCERTAIN_REPLY) &&
+          result.rest_intent_key === action.dedupe_key && sameTarget(action, result.candidate);
+      const gated = result.external !== true && replyMatchesLanding && testedLanding;
+      if (this.#recordMerge(action.card_id, result.candidate, action, review, at, gated, result.rest_intent_key)) {
         this.#closeIntent(action, from, gated ? "merged" : "external", at);
         this.#pollAt = at;
         return;
       }
     }
+    if (sequence !== undefined) {
+      this.#recordObservedHead(action.card_id, action.pr_number, result.observed_head, sequence, review, at);
+    }
     if (result.state === "changed" && sequence !== undefined) {
       this.#closeIntent(action, from, "changed", at);
       this.#observeRejection(action, result.observed_target, sequence, review, at);
       this.#pollAt = at;
+    } else if (result.state === "absent" && from === "sending") {
+      // A definitive refusal can be retried at the next poll with the same key and a fresh preflight.
+      db.moveOutbox(this.#db, action.outbox_id, from, "pending");
     } else if (result.state === "absent" && from === "unknown") {
       // A lost reply may have witnessed a head change. Absence settles delivery, but cannot restore that approval.
       const current = currentGate(this.#db, action.card_id)?.id === action.id;
@@ -616,7 +690,7 @@ export class GateMergeLoop {
       }
     } else if (from === "sending") {
       db.moveOutbox(this.#db, action.outbox_id, from, "unknown",
-        { last_error: sequence === undefined ? null : UNCERTAIN_REPLY });
+        result.state === "invalid_success_evidence" ? {} : { last_error: sequence === undefined ? null : UNCERTAIN_REPLY });
     }
   }
 
@@ -644,17 +718,18 @@ export class GateMergeLoop {
   }
 
   #recordMerge(cardId: number, candidate: MergeCandidate, action: Action | undefined,
-    review: number | undefined, at: number, gated = false): boolean {
+    review: number | undefined, at: number, gated = false, restIntentKey?: string): boolean {
     if (!validTarget(candidate) || !validGitHubSha(candidate.candidate_sha)) {
       // A changed head can void approval while the merge is still unconfirmed.
       this.#witnessHead(cardId, candidate.pr_number, candidate.head_sha, review, at);
       return false;
     }
     const written = db.run(this.#db, `INSERT INTO merge_observation
-      (card_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, outbox_id, gated, observed_at)
-      VALUES (:cardId, :pr_number, :head_sha, :target_branch, :base_sha, :candidate_sha, :outbox, :gated, :at)
+      (card_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, outbox_id, gated, observed_at, rest_intent_key)
+      VALUES (:cardId, :pr_number, :head_sha, :target_branch, :base_sha, :candidate_sha, :outbox, :gated, :at, :restKey)
       ON CONFLICT (card_id, pr_number) DO NOTHING`,
-    { cardId, ...candidate, outbox: action?.outbox_id ?? null, gated: gated ? 1 : 0, at });
+    { cardId, ...candidate, outbox: action?.outbox_id ?? null, gated: gated ? 1 : 0, at,
+      restKey: gated ? restIntentKey ?? null : null });
     if (written === 0) return true;
     const attached = db.getCard(this.#db, cardId)?.pr_number === candidate.pr_number;
     if (gated) {

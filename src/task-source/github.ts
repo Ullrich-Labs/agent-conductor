@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
-import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
+import { checkHttpStatus, type CheckOutcome } from "../connection-check.ts";
 import { DEFAULT_SAFETY_INTERVAL_MS } from "../runtime/runtime.ts";
 import type {
   ApprovalPublication, CaptureTaskPull, ObservedReportedPullRequest, PullRequestApproval, PullRequestReviewer,
@@ -8,38 +8,18 @@ import type {
   TaskSourceBatch, TaskState, TaskTargets,
 } from "./source.ts";
 
-const API = "https://api.github.com";
+import { discardBody, GITHUB_API as API, GitHubHttp, GitHubRateLimitError,
+  GitHubRequestError, GitHubTransportError, REQUEST_TIMEOUT_MS, type GitHubRequestOptions, type WithBearer } from "./github-http.ts";
+
+export { GitHubCredentialUnavailable, GitHubRateLimitError, GitHubRequestError } from "./github-http.ts";
 const PAGE_SIZE = 100;
 /** Pull requests that contain one commit: a handful in practice; more pages than this is an error, not a guess. */
 const MAX_COMMIT_PULL_PAGES = 10;
 const CURSOR_OVERLAP_MS = 60_000;
 const ISSUE_PAGES_PER_POLL = 5;
-const REQUEST_TIMEOUT_MS = 30_000;
 const COMPARE_RETRY_MS = 10 * 60_000;
 const COMPARE_TIMEOUT_MS = 2_000;
 const POLL_FINISH_MARGIN_MS = 100;
-const MAX_CREDENTIAL_LENGTH = 1024;
-
-export class GitHubRequestError extends Error {
-  readonly status: number;
-
-  constructor(status: number) {
-    super(`GitHub request failed (HTTP ${status})`);
-    this.name = "GitHubRequestError";
-    this.status = status;
-  }
-}
-
-export class GitHubRateLimitError extends GitHubRequestError {
-  readonly retryAt: number;
-
-  constructor(status: number, retryAt: number) {
-    super(status);
-    this.name = "GitHubRateLimitError";
-    this.message = `GitHub rate limit (HTTP ${status})`;
-    this.retryAt = retryAt;
-  }
-}
 
 export class GitHubReviewerError extends Error {
   readonly reason = "reviewer_identity_unverified";
@@ -49,43 +29,15 @@ export class GitHubReviewerError extends Error {
   }
 }
 
-export class GitHubCredentialUnavailable extends Error {
-  constructor() { super("The GitHub connection is unavailable."); }
-}
-
-class GitHubTransportError extends Error {
-  readonly outcome: CheckOutcome;
-
-  constructor(error: unknown) {
-    super("GitHub transport failed");
-    this.outcome = checkTransportError(error);
-  }
-}
-
-type WithBearer = (request: (bearer: string) => Promise<Response>) => Promise<Response>;
-
-function authorization(bearer: string): string {
-  if (typeof bearer !== "string" || bearer.length === 0 || bearer.length > MAX_CREDENTIAL_LENGTH ||
-    /[^A-Za-z0-9._~+/=-]/.test(bearer)) throw new TypeError("Invalid GitHub credential");
-  return `Bearer ${bearer}`;
-}
-
 export class GitHubTaskSource implements TaskSource, PullRequestReviewer {
   readonly separatePolls = true;
-  readonly #withBearer: WithBearer;
-  readonly #fetch: typeof fetch;
+  readonly #http: GitHubHttp;
   readonly #now: () => number;
   readonly #commentWrites = new Map<string, Promise<void>>();
-  #rateLimit: GitHubRateLimitError | null = null;
   readonly #compareRetryAt = new Map<string, number>();
 
   constructor(bearer: string | WithBearer, options: { fetch?: typeof fetch; now?: () => number } = {}) {
-    if (typeof bearer === "function") this.#withBearer = bearer;
-    else {
-      authorization(bearer);
-      this.#withBearer = (request) => request(bearer);
-    }
-    this.#fetch = options.fetch ?? globalThis.fetch;
+    this.#http = new GitHubHttp(bearer, options);
     this.#now = options.now ?? Date.now;
   }
 
@@ -607,53 +559,8 @@ export class GitHubTaskSource implements TaskSource, PullRequestReviewer {
     await discardBody(response);
   }
 
-  async #request(url: URL, options: { etag?: string; method?: string; body?: unknown; signal?: AbortSignal; timeoutMs?: number }): Promise<Response> {
-    options.signal?.throwIfAborted();
-    if (this.#rateLimit !== null && this.#rateLimit.retryAt > this.#now()) throw this.#rateLimit;
-    const timeout = AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS);
-    let response: Response;
-    try {
-      response = await this.#withBearer((bearer) => {
-        options.signal?.throwIfAborted();
-        const headers = new Headers({
-          accept: "application/vnd.github+json",
-          authorization: authorization(bearer),
-          "x-github-api-version": "2022-11-28",
-        });
-        if (options.etag !== undefined) headers.set("if-none-match", options.etag);
-        if (options.body !== undefined) headers.set("content-type", "application/json");
-        return this.#fetch(url, {
-          method: options.method ?? "GET",
-          headers,
-          body: JSON.stringify(options.body),
-          redirect: "manual",
-          signal: options.signal === undefined ? timeout : AbortSignal.any([timeout, options.signal]),
-        });
-      });
-    } catch (error) {
-      // Transport errors can echo headers. Never attach the original cause.
-      if (error instanceof GitHubCredentialUnavailable) throw error;
-      throw new GitHubTransportError(error);
-    }
-    if (response.status === 403 || response.status === 429) {
-      const retryAfter = response.headers.get("retry-after");
-      const exhausted = response.headers.get("x-ratelimit-remaining") === "0";
-      const message = await readErrorText(response);
-      if (response.status === 429 || retryAfter !== null || exhausted || /rate limit/i.test(message)) {
-        const now = this.#now();
-        const reset = epochSeconds(response.headers.get("x-ratelimit-reset"));
-        const retryDate = retryAfter === null ? NaN : Date.parse(retryAfter);
-        const retry = epochSeconds(retryAfter);
-        const deadline = retry !== null ? now + retry : retryDate;
-        const indicated = [deadline, exhausted ? reset : null].filter(
-          (value): value is number => value !== null && Number.isFinite(value),
-        );
-        const retryAt = indicated.length === 0 ? now + 60_000 : Math.max(now, ...indicated);
-        this.#rateLimit = new GitHubRateLimitError(response.status, retryAt);
-        throw this.#rateLimit;
-      }
-    }
-    return response;
+  #request(url: URL, options: GitHubRequestOptions): Promise<Response> {
+    return this.#http.request(url, options);
   }
 }
 
@@ -677,28 +584,6 @@ async function readJson(response: Response): Promise<unknown> {
     // A JSON parser may include an excerpt of the response in its exception.
     throw new Error("Invalid GitHub JSON response");
   }
-}
-
-async function readErrorText(response: Response): Promise<string> {
-  try {
-    return await response.text();
-  } catch {
-    return "";
-  }
-}
-
-async function discardBody(response: Response): Promise<void> {
-  try {
-    await response.body?.cancel();
-  } catch {
-    // The status is known. A stream cleanup error must not change delivery or leak response data.
-  }
-}
-
-function epochSeconds(value: string | null): number | null {
-  if (value === null || !/^\d+$/.test(value)) return null;
-  const ms = Number(value) * 1_000;
-  return Number.isSafeInteger(ms) ? ms : null;
 }
 
 function requireSuccess(response: Response): void {
@@ -811,7 +696,7 @@ function parseLabels(value: unknown): string[] | undefined {
 }
 
 /** Decode a PR response and publish its head before returning it to any caller. */
-function recordPullHead(snapshot: { raw: unknown; number?: number } | { cached: TaskPullRequest },
+export function recordPullHead(snapshot: { raw: unknown; number?: number } | { cached: TaskPullRequest },
   record: ((pull: TaskPullHead) => void) | undefined): TaskPullRequest | null {
   let pull: TaskPullHead;
   if ("cached" in snapshot) {

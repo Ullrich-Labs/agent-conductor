@@ -31,24 +31,32 @@ export interface Notifier {
   lookup(key: string, signal?: AbortSignal): Promise<Lookup>;
 }
 
-import type { GateAttempt, GateResult, MergeCandidate, MergeResult, PullRequestState } from "../engine/gate.ts";
+import type { GateAttempt, GateResult, MergeCandidate, MergeResult, PullHeadObservation, PullRequestState } from "../engine/gate.ts";
+
+/** Report the PR head as soon as it is read, before waiting on any further GitHub evidence. */
+export type ObservePullHead = (head: PullHeadObservation) => void;
 
 export interface GitHubAdmission {
-  inspect(repo: string, prNumber: number, signal: AbortSignal): Promise<PullRequestState>;
+  inspect(repo: string, prNumber: number, signal: AbortSignal, observeHead?: ObservePullHead): Promise<PullRequestState>;
   /**
    * Admit only this exact candidate, atomically checking the PR, expected head SHA, target and base.
    * Acceptance and confirmation must come from GitHub. A head-only REST merge cannot implement this.
    * A changed result can carry the target observed at rejection. Without it, approval expires.
+   * Call stillEligible synchronously immediately before every physical send, after any asynchronous preparation.
+   * Return absent for a definitive refusal that cannot still land.
    */
-  merge(repo: string, candidate: MergeCandidate, key: string, signal: AbortSignal): Promise<MergeResult>;
+  merge(repo: string, candidate: MergeCandidate, key: string, signal: AbortSignal, stillEligible: () => boolean,
+    observeHead?: ObservePullHead): Promise<MergeResult>;
   /**
    * Reconcile the recorded request and its candidate. "absent" requires proof that the request
    * cannot still land. An open PR or unreadable GitHub response leaves delivery unknown.
    */
-  lookup(repo: string, candidate: MergeCandidate, key: string, signal: AbortSignal): Promise<MergeResult>;
+  lookup(repo: string, candidate: MergeCandidate, key: string, signal: AbortSignal,
+    observeHead?: ObservePullHead): Promise<MergeResult>;
 }
 
 export interface GateRunner {
+  /** Settle after stopping the command and releasing the attempt resources, including on abort. */
   run(repo: string, attempt: GateAttempt, signal: AbortSignal): Promise<GateResult>;
 }
 

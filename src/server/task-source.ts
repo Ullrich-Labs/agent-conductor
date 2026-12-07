@@ -1,15 +1,20 @@
 import type { createKeyStore } from "../auth/index.ts";
 import { getSecretRevision, type Db } from "../db/index.ts";
 import { GitHubCredentialUnavailable, GitHubReviewerError, GitHubTaskSource, type PullRequestReviewer, type TaskSource } from "../task-source/index.ts";
+import type { WithBearer } from "../task-source/github-http.ts";
 import { CONNECTIONS, GITHUB_REVIEWER_CONNECTION } from "./settings-data.ts";
+
+export function storedGitHubBearer(keys: Pick<ReturnType<typeof createKeyStore>, "useStored">): WithBearer {
+  return async (request) => {
+    const result = await keys.useStored(CONNECTIONS[0].secretName, (value) => request(new TextDecoder().decode(value)));
+    if (result === undefined) throw new GitHubCredentialUnavailable();
+    return result;
+  };
+}
 
 export function storedTaskSource(db: Db, keys: Pick<ReturnType<typeof createKeyStore>, "useStored">, fetcher?: typeof fetch): TaskSource {
   const name = CONNECTIONS[0].secretName;
-  const source = new GitHubTaskSource(async (request) => {
-    const result = await keys.useStored(name, (value) => request(new TextDecoder().decode(value)));
-    if (result === undefined) throw new GitHubCredentialUnavailable();
-    return result;
-  }, { fetch: fetcher });
+  const source = new GitHubTaskSource(storedGitHubBearer(keys), { fetch: fetcher });
 
   return {
     separatePolls: true,

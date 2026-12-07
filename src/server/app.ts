@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type HttpOptions, type KeyProbe, type MasterKeys } from "../auth/index.ts";
 import { RequestError, sendAsset } from "../auth/http.ts";
 import { all, getSecretRevision, getSettingValue, type Db, type Synchronous } from "../db/index.ts";
-import { EngineLoop, LoopLeaseBusy, systemClock, type Clock, type LoopOptions } from "../loop/index.ts";
+import { EngineLoop, LoopLeaseBusy, systemClock, type Clock, type CorePipelinePorts, type LoopOptions } from "../loop/index.ts";
 import type { Choices } from "../settings/contract.ts";
 import { readPolicy } from "./board-rows.ts";
 import { CommandRefusal } from "./command-error.ts";
@@ -15,7 +15,8 @@ import type { AgentLink } from "./now-view.ts";
 import { finishSettingsTest, settingsCommand, settingsCommandId } from "./settings-commands.ts";
 import type { SettingsChecks } from "./settings-checks.ts";
 import { CONNECTIONS, DEFAULT_CHOICES, GITHUB_REVIEWER_CONNECTION, projectPolicy, TEST_TIMEOUT_MS, type TestOutcome } from "./settings-data.ts";
-import { storedReviewer, storedTaskSource } from "./task-source.ts";
+import type { WithBearer } from "../task-source/github-http.ts";
+import { storedGitHubBearer, storedReviewer, storedTaskSource } from "./task-source.ts";
 import { createSettingsWorker } from "./settings-worker.ts";
 
 const SETTINGS_COMMAND = "/api/settings/command";
@@ -31,6 +32,7 @@ export interface AppOptions extends HttpOptions {
   engine?: Omit<LoopOptions, "db" | "clock"> & { clock?: Clock; startupWaitMs?: number };
   taskSourceFetch?: typeof fetch;
   githubReviewPublication?: boolean;
+  githubCorePipeline?: (bearer: WithBearer) => CorePipelinePorts;
 }
 
 export function createApp(db: Db, options: AppOptions) {
@@ -52,6 +54,7 @@ export function createApp(db: Db, options: AppOptions) {
   const loop = engineOptions && new EngineLoop({
     ...engineOptions, db, clock: engineOptions.clock ?? { ...systemClock, now },
     policy: engineOptions.policy ?? ((_id, projectId) => settingsPolicy(projectId)),
+    corePipeline: engineOptions.corePipeline ?? (keyStore && options.githubCorePipeline?.(storedGitHubBearer(keyStore))),
     taskSource: engineOptions.taskSource ?? (keyStore && storedTaskSource(db, keyStore, options.taskSourceFetch)),
     reviewPublication: engineOptions.reviewPublication ?? (githubReviewPublication ? {
       get reviewer() {

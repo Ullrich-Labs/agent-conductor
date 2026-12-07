@@ -4,6 +4,7 @@ Slice 2 implements and simulates these cases for
 [D-004](../decisions.md) and the `gate` and `merge` stages in the [engine design](engine.md#5-card-stages).
 
 Migration `0019-gate-and-merge` adds the gate and merge evidence tables after `0018-review-publication`.
+Migration `0020-rest-merge-evidence` adds attribution for the offline REST landing.
 
 ## 1. Ground rules
 
@@ -111,10 +112,12 @@ Migration `0019-gate-and-merge` adds the gate and merge evidence tables after `0
 The simulation uses an atomic GitHub admission port. The inspected candidate carries the PR number, expected
 head SHA, target branch, base SHA and candidate SHA. The gate runner reports the attempt ID, checked-out SHA
 and whether the full gate passed. The core records a pass only for the assigned attempt and commit before its
-deadline. It saves the merge intent and claims its outbox row. Immediately before invoking the merge port,
-the core rechecks the claim, approval, gate and current head in one synchronous step. If that check fails,
-the core releases the claim without sending. The GitHub double checks the tuple under the same operation
-that accepts the candidate. The race tests change the head, base or target just before admission.
+deadline. It saves the merge intent and claims its outbox row. Immediately before dispatch, after any adapter
+reads or credential preparation, the port calls back into the core to recheck the claim, approval, gate and
+current head in one synchronous step. The write transport makes one HTTP request and checks eligibility
+immediately before sending, after connecting. Redirects and automatic HTTP replays are disabled. If the
+check fails, the core releases the claim. The GitHub double checks the tuple under the same operation that
+accepts the candidate. The race tests change the head, base or target just before admission.
 
 Only matching GitHub evidence completes a gated merge. Until then, an accepted or unclear request retains the
 front position. Definitive absence permits another delivery of the same intent after fresh inspection. An
@@ -127,8 +130,24 @@ The live adapter must bind to GitHub's immutable repository ID.
 
 The core cannot close the window between its final SQLite check and GitHub admission in-process. GitHub's
 expected head SHA guard rejects a different head at admission. It compares the head at that moment and cannot
-detect a round trip that the core never witnessed before sending. The REST merge endpoint accepts the expected
-head in `sha`. The base, target and tested candidate require the merge queue described below.
+detect a round trip that the core never witnessed before sending. The adapters report head changes before any
+follow-up commit or merge-group reads, so those reads can time out without losing the observation. The REST
+merge endpoint accepts the expected head in `sha`. Changes to the base or target can still race the write. Preventing that race requires the merge
+queue described below.
+
+The offline REST exercise records the landing SHA separately from the tested candidate SHA. At settlement,
+the adapter reads both commits from the pinned repository's Git commits API. The landing qualifies only
+when the PR, head and target branch match the intent, the landing has exactly two parents in the order
+tested base then gated head, and both commits have the same tree SHA. A successful PUT's returned SHA must
+also match the observed landing. The coordinator records that SHA before reconciliation so it survives a
+restart. Recovery can also use a durably recorded inconclusive reply and the matching commit evidence.
+If the send was interrupted before the coordinator recorded either, an observed landing stays ungated.
+A malformed success response or a success without a usable landing SHA is recorded as invalid evidence
+before delivery settlement. A confirmed landing with invalid or conflicting evidence requires owner
+acknowledgment.
+
+This verifies that GitHub landed the contents tested by the gate. The merge actor remains unverified. An
+owner merge with the tested tree and matching parents qualifies if it satisfies the same evidence rules.
 [GitHub REST pull request API](https://github.com/github/rest-api-description/blob/main/descriptions/api.github.com/api.github.com.json)
 
 The proposed trial uses GitHub's **Require merge queue** protection on each allowed target branch, with no
@@ -141,7 +160,7 @@ repositories owned by organizations using GitHub Enterprise Cloud.
 [GitHub merge queue settings and eligibility](https://github.com/github/docs/blob/main/content/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue.md)
 
 GitHub constructs the authoritative candidate after enqueue. Enqueue would prepare a candidate and keep the
-intent pending. Publishing the required check on that exact `merge_group` SHA would release it for admission.
+intent pending. The adapter publishes the configured required check on that exact `merge_group` SHA to release it for admission.
 The live adapter needs this separate preparation step and a trusted checkout and gate runner. Before enabling
 it, verify on an approved trial repository that a rebuilt merge group needs a new pass, a target change
 cannot consume the old check, and the landed commit SHA equals the tested group SHA. Verify that the adapter

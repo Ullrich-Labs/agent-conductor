@@ -84,6 +84,7 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 17, name: "runtime-pairing", applied_at: 1000 },
     { version: 18, name: "review-publication", applied_at: 1000 },
     { version: 19, name: "gate-and-merge", applied_at: 1000 },
+    { version: 20, name: "rest-merge-evidence", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
@@ -177,6 +178,7 @@ test("agent reports upgrade a database with the main branch's blocked dependency
     { version: 17, name: "runtime-pairing", applied_at: 2 },
     { version: 18, name: "review-publication", applied_at: 2 },
     { version: 19, name: "gate-and-merge", applied_at: 2 },
+    { version: 20, name: "rest-merge-evidence", applied_at: 2 },
   ]);
   assert.equal(getRun(upgraded, 1)?.result, JSON.stringify({ summary: "Existing result" }));
   assert.equal(getRun(upgraded, 1)?.report_applied_at, null);
@@ -227,6 +229,7 @@ test("gate and merge upgrades review publication without changing queued artifac
   assert.deepEqual(rows(upgraded, "SELECT version, name, applied_at FROM schema_migration WHERE version >= 18 ORDER BY version"), [
     { version: 18, name: "review-publication", applied_at: 1 },
     { version: 19, name: "gate-and-merge", applied_at: 2 },
+    { version: 20, name: "rest-merge-evidence", applied_at: 2 },
   ]);
   assert.deepEqual(rows(upgraded, "SELECT * FROM outbox ORDER BY id"), publications);
   healthy(upgraded);
