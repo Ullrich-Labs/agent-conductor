@@ -1493,28 +1493,32 @@ test("E22: release a legacy attempt-limit hold after the fix is published by han
   assert.equal(getNeedsOwner(f.db, entry)?.resolution, "hold");
 });
 
-test("the live scheduler requires owner approval for a project's first fix when its limit is zero", async (t) => {
-  const f = engineServer(t);
-  writeSettingValue(f.db, `project.${f.project}.rules`, {
-    parallelLimit: 1, maxFixRounds: 0, workModel: "default", reviewModel: "default",
-  }, FIXED_CLOCK, null);
-  await f.app.start();
-  assert.equal((await f.post(`/api/batches/${f.batch}/command`, { command: "start" })).statusCode, 202);
-  await f.settle();
-  const sha = "4".repeat(40);
-  await f.report({ pr_number: 4, head_sha: sha, summary: "Ready for review" });
-  f.app.write(() => { applyFact(f.db, {
-    type: "PullRequestObserved", card_id: f.card, number: 4, state: "open", head_sha: sha,
-  }, FIXED_CLOCK, { ...defaultPolicy("test"), max_fix_rounds: 0 }, "github"); });
-  await f.settle();
-  assert.equal(getOpenRun(f.db, f.card)?.kind, "review");
-  await f.report({ verdict: "changes", reviewed_sha: sha, findings: [{ severity: "major", title: "Fix this" }] });
-  const need = listOpenNeedsOwner(f.db).find((entry) => entry.kind === "fix_rounds_used")!;
-  assert.ok(need);
-  assert.equal(getOpenRun(f.db, f.card), undefined);
-  assert.equal((await f.post(`/api/needs/${need.id}/decide`, { optionId: "one_more" })).statusCode, 202);
-  await f.settle();
-  assert.equal(getOpenRun(f.db, f.card)?.kind, "fix");
+test("the live scheduler requires owner approval for the first fix when the effective limit is zero", async (t) => {
+  for (const inherited of [false, true]) {
+    await t.test(inherited ? "inherited global limit" : "project override", async (t) => {
+      const f = engineServer(t);
+      const rules = { parallelLimit: 1, workModel: "default", reviewModel: "default" };
+      writeSettingValue(f.db, "policy.max_fix_rounds", inherited ? 0 : 3, FIXED_CLOCK, null);
+      writeSettingValue(f.db, `project.${f.project}.rules`, inherited ? rules : { ...rules, maxFixRounds: 0 }, FIXED_CLOCK, null);
+      await f.app.start();
+      assert.equal((await f.post(`/api/batches/${f.batch}/command`, { command: "start" })).statusCode, 202);
+      await f.settle();
+      const sha = "4".repeat(40);
+      await f.report({ pr_number: 4, head_sha: sha, summary: "Ready for review" });
+      f.app.write(() => { applyFact(f.db, {
+        type: "PullRequestObserved", card_id: f.card, number: 4, state: "open", head_sha: sha,
+      }, FIXED_CLOCK, { ...defaultPolicy("test"), max_fix_rounds: 0 }, "github"); });
+      await f.settle();
+      assert.equal(getOpenRun(f.db, f.card)?.kind, "review");
+      await f.report({ verdict: "changes", reviewed_sha: sha, findings: [{ severity: "major", title: "Fix this" }] });
+      const need = listOpenNeedsOwner(f.db).find((entry) => entry.kind === "fix_rounds_used")!;
+      assert.ok(need);
+      assert.equal(getOpenRun(f.db, f.card), undefined);
+      assert.equal((await f.post(`/api/needs/${need.id}/decide`, { optionId: "one_more" })).statusCode, 202);
+      await f.settle();
+      assert.equal(getOpenRun(f.db, f.card)?.kind, "fix");
+    });
+  }
 });
 
 test("the live GitHub source reads the credential per request even at the same stored revision", async (t) => {

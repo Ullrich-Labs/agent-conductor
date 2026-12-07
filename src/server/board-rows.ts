@@ -4,7 +4,7 @@ import {
   type RunRow, type StageIntervalRow,
 } from "../db/index.ts";
 import { defaultPolicy, NEED_OPTIONS, type BatchInfo, type NeedInfo, type NeedKind, type Policy, type SlotInfo, type View } from "../engine/index.ts";
-import { coreDeadlines, coreManagedCards, mergeIntentsByProject, pendingExternalMergeAcks } from "../db/gate.ts";
+import { coreDeadlines, coreMergeStates, pendingExternalMergeAcks } from "../db/gate.ts";
 import { withStartReportEvidence } from "../loop/view.ts";
 
 interface Dependency {
@@ -61,8 +61,7 @@ export function readBoardRows(db: Db) {
   const leaseBySlot = new Map(leases.map((lease) => [lease.host_slot_id, lease]));
   const cards = all<CardRow>(db, "SELECT * FROM card ORDER BY id");
   const cardIndex = byId(cards);
-  const managed = coreManagedCards(db);
-  const mergeIntents = mergeIntentsByProject(db);
+  const mergeStateFor = coreMergeStates(db);
   const pendingMergeAcks = pendingExternalMergeAcks(db);
   const deadlines = coreDeadlines(db);
   const runs = all<RunRow>(db, "SELECT * FROM run ORDER BY id").map(withStartReportEvidence);
@@ -127,8 +126,7 @@ export function readBoardRows(db: Db) {
         awaiting_merge_ack: pendingMergeAcks.has(d.depends_on_card_id),
       })) : [],
       membership,
-      core_merge: cardId !== undefined && managed.has(cardId),
-      merge_intent_card_id: card && mergeIntents.get(card.project_id),
+      ...(card === undefined ? {} : mergeStateFor(card.id, card.project_id)),
       batch: batchViews.get(batchId ?? membership?.batch_id ?? 0) ?? null,
     };
   }

@@ -39,7 +39,6 @@ export function createApp(db: Db, options: AppOptions) {
   const choices = options.choices ?? DEFAULT_CHOICES;
   const pairingIssuer = randomUUID();
   const { githubReviewPublication } = options;
-  const live = createLiveData(db, { now, timezone, choices, agentLink: options.agentLink, githubReviewPublication });
   const keyStore = options.masterKeys && createKeyStore(db, options.masterKeys, new Map<string, KeyProbe | undefined>([
     [CONNECTIONS[0].secretName, options.settingsChecks?.github],
     [CONNECTIONS[1].secretName, options.settingsChecks?.runtime],
@@ -60,7 +59,8 @@ export function createApp(db: Db, options: AppOptions) {
       },
     } : undefined),
   });
-  const commandPolicy = loop?.policyFor ?? settingsPolicy;
+  const policyFor = loop?.policyFor ?? settingsPolicy;
+  const live = createLiveData(db, { now, timezone, choices, agentLink: options.agentLink, githubReviewPublication, policyFor });
   function write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
     const result = live.write<T>(fn, correlation);
     loop?.wake();
@@ -106,7 +106,7 @@ export function createApp(db: Db, options: AppOptions) {
         if (match && nowCommand) {
           const id = Number(match[2]);
           if (!Number.isSafeInteger(id)) throw new CommandRefusal(400, "Invalid id.");
-          write(() => nowCommand(db, id, body, context.require("operator").userId, now(), commandPolicy));
+          write(() => nowCommand(db, id, body, context.require("operator").userId, now(), policyFor));
         } else {
           const id = settingsCommandId(body);
           const refusal = write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id,

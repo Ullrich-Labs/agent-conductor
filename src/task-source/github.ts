@@ -529,6 +529,7 @@ export class GitHubTaskSource implements TaskSource, PullRequestReviewer {
     const response = await this.#request(new URL(path, API), { signal });
     requireSuccess(response);
     const data = await readJson(response);
+    // The outbox records a changed pull request head using its observation sequence.
     const pull = recordPullHead({ raw: data, number }, undefined);
     if (pull === null) throw new Error("Invalid GitHub pull request response");
     if (pull.state !== "open" || pull.headSha !== commit) return { state: "skipped", pull };

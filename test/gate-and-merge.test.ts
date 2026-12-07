@@ -8,6 +8,7 @@ import * as db from "../src/db/index.ts";
 import { updateCardTaskPullRequest, updateProjectTaskCursor } from "../src/db/task-source.ts";
 import { gateOutcome, type GateAttempt, type GateResult, type MergeCandidate } from "../src/engine/gate.ts";
 import { EngineLoop, type Clock, type GateRunner, type GitHubAdmission, type LoopOptions } from "../src/loop/index.ts";
+import type { NowSnapshot } from "../src/now/contract.ts";
 import { personalizeSnapshot } from "../src/now/projection.ts";
 import { FakeAgentRuntime } from "../src/runtime/fake.ts";
 import { createApp } from "../src/server/app.ts";
@@ -613,6 +614,35 @@ test("G3 a gate with a cancelled merge intent still counts toward the automatic 
   }
   assert.equal(f.runner.jobs.length, 3);
   assert.equal(f.needs("gate_failed")[0]?.recommended_action, "retry_gate");
+  assert.deepEqual(f.errors, []);
+});
+
+test("G4 restart fails a running gate immediately and interrupted attempts count toward the cap", async (t) => {
+  const f = setup(t, { file: true });
+  f.approve(1);
+  await f.start();
+
+  for (const [index, base] of [B2, "c".repeat(40), "d".repeat(40)].entries()) {
+    const attempt = f.attempts()[index]!;
+    assert.equal(attempt.state, "running");
+    await f.restart(1);
+    assert.ok(f.clock.now() < attempt.deadline_at);
+    assert.equal(f.attempts()[index]!.state, "failed");
+    assert.equal(f.attempts()[index]!.deadline_at, attempt.deadline_at);
+    assert.match(f.needs("gate_failed")[0]!.reason, /interrupted/i);
+
+    f.github.bases.set("main", base);
+    await f.tick();
+  }
+
+  assert.equal(f.runner.jobs.length, 3);
+  assert.equal(f.attempts().length, 3);
+  assert.match(f.needs("gate_failed")[0]!.reason, /changed too often/);
+  f.decide("gate_failed", "retry_gate");
+  await f.tick();
+  assert.equal(f.runner.jobs.length, 4);
+  assert.equal(f.attempts()[3]!.state, "running");
+  assert.equal(f.github.calls.length, 0);
   assert.deepEqual(f.errors, []);
 });
 
@@ -1867,6 +1897,44 @@ test("M5 candidate and confirmation waits have visible deadlines and one actiona
   assert.deepEqual(f.errors, []);
 });
 
+test("the board reports the admission policy for new approvals and reflects lane ownership", async (t) => {
+  for (const { name, withPorts, approvedBy, stage, subtitle } of [
+    { name: "before the first core approval", withPorts: true, approvedBy: null,
+      stage: "review", subtitle: "full gate and GitHub merge" },
+    { name: "core-managed card without ports", withPorts: false, approvedBy: "core",
+      stage: "gate", subtitle: "waiting on the merge pipeline" },
+    { name: "owner-managed card without ports", withPorts: false, approvedBy: "owner",
+      stage: "merge", subtitle: "waiting for you to merge" },
+    { name: "owner-managed card after ports become available", withPorts: true, approvedBy: "owner",
+      stage: "merge", subtitle: "waiting on the merge pipeline" },
+  ] as const) {
+    await t.test(name, async (t) => {
+      const f = setup(t);
+      if (approvedBy === "owner") await f.restart(0, false);
+      if (approvedBy !== null) {
+        f.approve(1);
+        await f.start();
+        await f.loop.stop();
+      }
+      const operator = session(f.conn, "test-operator", "operator", f.clock.now());
+      const app = createApp(f.conn, { origins: [ORIGIN], now: f.clock.now, engine: f.engineOptions(withPorts) });
+      try {
+        await app.start();
+        await drain();
+        const response = await dispatch(app.handler, "/api/now", operator);
+        assert.equal(response.statusCode, 200);
+        const snapshot = response.json<NowSnapshot>();
+        assert.equal(snapshot.cards[0]?.stage, stage);
+        assert.deepEqual({ gate: snapshot.policy.gate, merge: snapshot.policy.merge },
+          withPorts ? { gate: "core", merge: "core" } : { gate: "off", merge: "owner" });
+        assert.equal(snapshot.lanes.find(({ lane }) => lane === "gate_merge")?.subtitle, subtitle);
+      } finally {
+        await app.close();
+      }
+    });
+  }
+});
+
 test("M5 startup without admission ports shows the outstanding merge in Needs you", async (t) => {
   const f = setup(t, { file: true });
   f.github.reply = "pending";
@@ -1953,6 +2021,42 @@ test("M5 an expired confirmation stays actionable after a head change until the 
   assert.equal(f.stage(), "review");
   assert.equal(f.github.calls.length, 1);
   assert.deepEqual(f.errors, []);
+});
+
+test("M5 the board keeps the same outstanding merge alert when the owner continues with a replacement PR", async (t) => {
+  const f = setup(t);
+  f.github.reply = "pending";
+  f.approve(1);
+  await f.start();
+  f.runner.pass(0);
+  await drain();
+  await f.tick();
+  await f.tick();
+  assert.equal(f.github.calls.length, 1);
+  await f.tick(50);
+  const [mergeWait] = f.needs("merge_wait");
+  assert.ok(mergeWait);
+  f.loop.accept({ type: "PullRequestObserved", card_id: 1, number: 1, state: "closed", head_sha: H1 });
+  const [closed] = f.needs("pr_closed");
+  assert.ok(closed);
+
+  await f.loop.stop();
+  const operator = session(f.conn, "test-operator", "operator", f.clock.now());
+  const app = createApp(f.conn, { origins: [ORIGIN], now: f.clock.now, engine: f.engineOptions() });
+  try {
+    await app.start();
+    const response = await dispatch(app.handler, `/api/needs/${closed.id}/decide`, {
+      ...operator, method: "POST", body: { optionId: "continue_new_pr", pullRequest: { number: 1, headSha: H1 } },
+    });
+    assert.equal(response.statusCode, 202, response.chunks.join(""));
+    assert.equal(db.getCard(f.conn, 1)?.pr_number, null);
+    await f.tick();
+    assert.deepEqual(f.needs("merge_wait").map((need) => need.id), [mergeWait.id]);
+    assert.equal(f.github.calls.length, 1);
+    assert.deepEqual(f.errors, []);
+  } finally {
+    await app.close();
+  }
 });
 
 test("M5 an unfinished front card without progress gets one deadline and blocks the follower visibly", async (t) => {

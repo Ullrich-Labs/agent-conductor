@@ -239,7 +239,7 @@ export class EngineLoop {
     });
   }
 
-  /** Effective policy for loop facts and server commands, including available admission ports. */
+  /** Effective policy for the loop and board, including available admission ports. */
   readonly policyFor = (projectId?: number): Policy => {
     const id = db.getInstallationId(this.#db);
     const { corePipeline, reviewPublication } = this.#options;
@@ -403,7 +403,13 @@ export class EngineLoop {
       for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at);
       this.#outbox.reviewFailedLabels(at);
       const { views, slots, loads } = buildSchedule(this.#db);
-      const result = assign(views.map((view) => want(view, this.policyFor(view.card?.project_id))), slots, loads, this.policyFor());
+      const policies = new Map<number, Policy>();
+      const wants = views.map((view) => {
+        const policy = this.policyFor(view.card?.project_id);
+        if (view.card) policies.set(view.card.id, policy);
+        return want(view, policy);
+      });
+      const result = assign(wants, slots, loads, (cardId) => policies.get(cardId)!);
       const pipelineBatches = new Set<number>();
       for (const { card, membership, merge_intent_open, core_merge } of views) {
         if (card && membership && (merge_intent_open || card.stage === "gate" ||

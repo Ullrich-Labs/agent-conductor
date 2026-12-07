@@ -51,6 +51,7 @@ export interface WCard {
   stage: Stage;
   hold: Hold;
   holdReason: string | null;
+  mergeOwner?: PolicyView["merge"];
   awaitingMergeAck?: boolean;
   canReleaseHold?: boolean;
   reason: WaitReason;
@@ -545,11 +546,14 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
   const median = doneDurations.length === 0 ? null
     : doneDurations.length % 2 === 1 ? doneDurations[(doneDurations.length - 1) / 2]
       : Math.round((doneDurations[doneDurations.length / 2 - 1] + doneDurations[doneDurations.length / 2]) / 2);
+  const mergePolicyMismatch = world.cards.some((card) =>
+    card.mergeOwner !== undefined && card.mergeOwner !== world.policy.merge && laneOf(card) === "gate_merge");
   const titles: Record<Lane, [string, string]> = {
     up_next: ["Up next", "ready, queued or held"],
     working: ["Working", "agents writing code"],
     review_fix: ["Review & fix", "checked by a second agent"],
-    gate_merge: ["Gate & merge", world.policy.merge === "core" ? "full gate and GitHub merge" : "waiting for you to merge"],
+    gate_merge: ["Gate & merge", mergePolicyMismatch ? "waiting on the merge pipeline"
+      : world.policy.merge === "core" ? "full gate and GitHub merge" : "waiting for you to merge"],
     done_today: ["Done today", median === null ? "nothing merged yet today"
       : `median ${Math.round(median / MINUTE)} min start to merge`],
   };

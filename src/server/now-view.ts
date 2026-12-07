@@ -1,12 +1,12 @@
 import { cardLinkHref } from "../card-link.ts";
 import { all, isOpenRunState, listActivity, type CardSize, type Db, type EventRow, type OutboxRow, type RunRow } from "../db/index.ts";
-import { assign, NEED_OPTIONS, want, type NeedInfo, type WaitReason } from "../engine/index.ts";
+import { assign, NEED_OPTIONS, want, type NeedInfo, type Policy, type WaitReason } from "../engine/index.ts";
 import { allowedFixRounds, canReleaseHold, decisionHeadAvailable, decisionPullRequest, mergeTrainBlocker, publicationReviewHead } from "../engine/want.ts";
 import { ACTIVITY_LIMIT } from "../now/apply.ts";
 import type { LiveStatus, NowSnapshot, ReviewPublicationStatus, RunView } from "../now/contract.ts";
 import { assembleNeutral, type WCard, type WRun } from "../now/projection.ts";
 import type { readBoardRows } from "./board-rows.ts";
-import { CONNECTIONS, lastReachability, projectRules } from "./settings-data.ts";
+import { CONNECTIONS, lastReachability, projectPolicy } from "./settings-data.ts";
 
 export interface PublishedState {
   timezone: string;
@@ -145,27 +145,25 @@ function runtimeHealth(db: Db, published: LiveStatus["runtimes"]): LiveStatus["r
 /** The runtime may later supply a public thread link for its opaque reference. */
 export type AgentLink = (runtime: string, externalRef: string) => string | null;
 
-export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: PublishedState, link?: AgentLink): NowSnapshot {
+export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: PublishedState, link?: AgentLink,
+  policyFor: (projectId?: number) => Policy = (projectId) => projectPolicy(db, rows.policy, projectId)): NowSnapshot {
   const reviewPublications = readReviewPublications(db);
   const views = new Map(rows.cards.map((card) => [card.id, rows.view(card.id)]));
-  const perProject = new Map(rows.projects.map((p) => [p.id, projectRules(db, p, rows.policy)]));
-  const wants = rows.cards.map((card) => want(views.get(card.id)!, policyFor(card.project_id)));
-  const schedule = assign(wants, rows.schedulerSlots, rows.schedulerBatches, rows.policy);
+  const cardsById = new Map(rows.cards.map((card) => [card.id, card]));
+  const policy = policyFor();
+  const perProject = new Map(rows.projects.map((p) => [p.id, policyFor(p.id)]));
+  const wants = rows.cards.map((card) => want(views.get(card.id)!, perProject.get(card.project_id)!));
+  const schedule = assign(wants, rows.schedulerSlots, rows.schedulerBatches,
+    (cardId) => perProject.get(cardsById.get(cardId)!.project_id)!);
   const schedulerWaits = new Map(schedule.waits.map((w) => [w.card_id, w.reason]));
   const wantsByCard = new Map(wants.map((request) => [request.card_id, request]));
   const needIsOpen = (n: NeedInfo) => n.resolved_at === null && Object.hasOwn(NEED_OPTIONS, n.kind);
 
-  function policyFor(projectId: number) {
-    return { ...rows.policy, max_fix_rounds: perProject.get(projectId)!.maxFixRounds };
-  }
-
-  const coreMerge = [...views.values()].some((view) => view.core_merge);
-  const cardsById = new Map(rows.cards.map((card) => [card.id, card]));
   return assembleNeutral({
     boot: "", seq: 0, now: 0, ...state, runtimes: runtimeHealth(db, state.runtimes),
     policy: {
-      gate: coreMerge ? "core" : rows.policy.gate, merge: coreMerge ? "core" : rows.policy.merge, maxFixRounds: rows.policy.max_fix_rounds,
-      maxAttempts: { ...rows.policy.max_attempts, gate: 1, merge: 1, triage: 1 },
+      gate: policy.gate, merge: policy.merge, maxFixRounds: policy.max_fix_rounds,
+      maxAttempts: { ...policy.max_attempts, gate: 1, merge: 1, triage: 1 },
     },
     projects: rows.projects.map((row) => ({ id: row.id, name: row.name, repo: row.repo, url: `https://github.com/${row.repo}` })),
     batches: rows.batches.map((b) => ({
@@ -175,6 +173,7 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
     })),
     cards: rows.cards.map((card) => {
       const view = views.get(card.id)!;
+      const cardPolicy = perProject.get(card.project_id)!;
       const membership = view.membership;
       const intervals = rows.intervals.get(card.id) ?? [];
       const current = intervals.find((interval) => interval.left_at === null);
@@ -190,6 +189,7 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
         id: card.id, projectId: card.project_id, number: card.source_key, title: card.title, url: card.url,
         size: card.size === null ? null : SIZES[card.size], risk: card.risk, externalUrl: card.external_url,
         stage: card.stage, hold: card.hold, holdReason: card.hold_reason, stageSince: card.stage_since,
+        mergeOwner: view.core_merge || card.stage === "gate" ? "core" : "owner",
         awaitingMergeAck: rows.pendingMergeAcks.has(card.id),
         reason, since: current?.entered_at ?? card.stage_since, waitingOn: current?.waiting_on,
         intervals: intervals.map((i) => ({ stage: i.stage, waitingOn: i.waiting_on, enteredAt: i.entered_at, leftAt: i.left_at, typicalMs: null })),
@@ -206,8 +206,8 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
         pr: card.pr_number === null ? null : { number: card.pr_number, headSha: card.head_sha ?? "" },
         closedAt: card.closed_at,
         deps: view.dependencies.filter((d) => !d.waived || (d.stage === "done" && !d.awaiting_merge_ack)).map((d) => d.card_id),
-        maxFixRounds: policyFor(card.project_id).max_fix_rounds,
-        grantedFix: allowedFixRounds(view, policyFor(card.project_id)) - policyFor(card.project_id).max_fix_rounds,
+        maxFixRounds: cardPolicy.max_fix_rounds,
+        grantedFix: allowedFixRounds(view, cardPolicy) - cardPolicy.max_fix_rounds,
         canReleaseHold: canReleaseHold(view.card!, view.needs.some((need) => need.resolved_at === null)),
         // Offset signed SQLite order keys so the browser's plain string comparison preserves numeric order.
         orderKey: (BigInt(card.order_key) - BigInt(Number.MIN_SAFE_INTEGER)).toString().padStart(17, "0"),
