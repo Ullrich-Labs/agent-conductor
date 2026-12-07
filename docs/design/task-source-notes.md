@@ -12,3 +12,12 @@
 - Offset pagination can shift during repository edits. Incremental reads overlap the watermark, and the caller can request full reconciliation to recover missed issues.
 - The local link accepts up to 2,048 characters of text or an absolute HTTP or HTTPS URL. The drawer displays text as a reference, and editing is available through the data layer.
 - The sync function records facts with the cursor and accepts a synchronous engine callback. Wiring the polling schedule, engine and outbox belongs to their respective tasks.
+
+## Review publication
+
+- An accepted verdict queues a conversation summary on the reviewed pull request. The summary uses the verdict and up to eight structured findings, with the most severe first. The card drawer shows the delivery status.
+- Start the server with `APP_GITHUB_REVIEW_PUBLICATION=1` to queue publications for newly accepted verdicts and resume existing queued work. Verdicts accepted while disabled stay in the app's history. One GitHub account is sufficient for the connection in Settings to post PR conversation comments and for the owner to merge after the review and test gate.
+- To also publish native approvals, configure the optional **GitHub reviewer** connection with repository-scoped **Pull requests: write** access. The service verifies the token's account and skips native approval if GitHub identifies that account as the PR author. Both connections use the encrypted, write-only key store.
+- The service checks the latest open PR head before approval and pins the approval to the reviewed commit. A push may race the GitHub check. The repository's stale-review dismissal policy handles that case in GitHub. The core still requires review and the test gate on the exact merge candidate.
+- The outbox records when a submission can leave the app. It can safely retry failures before that point. After that point it looks for the original marker on GitHub. An absent marker cannot rule out an in-flight submission, so the service keeps checking within the lookup budget and then surfaces an unconfirmed status. Missing access and rate limits pause reconciliation without consuming that budget.
+- Before live activation, verify the conversation summary on the approved test PR. If native approvals are enabled, also verify the reviewer, commit, and whether the repository counts the approval. Push an amendment and confirm stale-review handling wherever the repository enforces required reviews.

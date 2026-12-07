@@ -956,6 +956,13 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
           d.changes.push({ type: "finding_add", run_id: run.id, severity: f.severity, title: f.title, location: f.location ?? null, at: d.now });
         }
       }
+      if (d.policy.review_publication) {
+        const payload = { pull: card.pr_number };
+        d.outbox("review_summary", `review-summary:${run.launch_key}`, payload, run, card.id);
+        if (result.verdict === "approve" && d.policy.review_publication === "summary_and_approval") {
+          d.outbox("review_approval", `review-approval:${run.launch_key}`, payload, run, card.id);
+        }
+      }
       if (result.verdict === "approve") {
         if (coreApproval && reviewPr != null) {
           d.coreMerge = true;

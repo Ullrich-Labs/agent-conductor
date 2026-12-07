@@ -58,6 +58,7 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   });
   const app = createApp(db, {
     ...appOptions, engine: engine && { ...engine, reporting }, masterKeys, bearerPost: reports?.route,
+    githubReviewPublication: env.APP_GITHUB_REVIEW_PUBLICATION === "1",
     settingsChecks: { ...createSettingsChecks(env, fetcher, settingsHealthFetch), pairing: bridge?.pairing },
     taskSourceFetch: fetcher,
   });

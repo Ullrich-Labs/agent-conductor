@@ -2,6 +2,12 @@ import { all, getSettingValue, one, type Db, type ProjectRow } from "../db/index
 import type { Policy } from "../engine/index.ts";
 import type { Choices, ConnectionView, RulesDefaults, TestTarget, TestView } from "../settings/contract.ts";
 
+export const GITHUB_REVIEWER_CONNECTION = {
+  id: "github.reviewer", kind: "github", name: "GitHub reviewer", secretName: "github.reviewer.token", label: "Reviewer token",
+  okLine: "The reviewer account can authenticate with GitHub.",
+  setupLine: "Optional. Add a reviewer token with pull request write access to publish native GitHub approvals.",
+} as const;
+
 export const CONNECTIONS = [
   {
     id: "github", kind: "github", name: "GitHub", secretName: "github.token", label: "Token",
@@ -13,6 +19,7 @@ export const CONNECTIONS = [
     label: "Access token", okLine: "The runtime health endpoint is reachable.",
     setupLine: "Add the runtime's access token.",
   },
+  GITHUB_REVIEWER_CONNECTION,
 ] as const satisfies readonly {
   id: string; kind: ConnectionView["kind"]; name: string; secretName: string; label: string; okLine: string; setupLine: string;
 }[];

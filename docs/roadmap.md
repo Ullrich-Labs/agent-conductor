@@ -24,6 +24,7 @@ Content:
 
 - The core runs the test gate on the exact commit.
 - Merge train: one card at a time, in order, through GitHub.
+- Publish accepted review summaries in the pull request conversation, with optional native GitHub approvals for the exact reviewed head.
 - A deadline on every wait.
 - Servers read over SSH: load, disk, worktrees, branches, containers.
 - Cleanup proposals that the owner approves.

@@ -82,7 +82,8 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 15, name: "host-health-time", applied_at: 1000 },
     { version: 16, name: "runtime-identity-state", applied_at: 1000 },
     { version: 17, name: "runtime-pairing", applied_at: 1000 },
-    { version: 18, name: "gate-and-merge", applied_at: 1000 },
+    { version: 18, name: "review-publication", applied_at: 1000 },
+    { version: 19, name: "gate-and-merge", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
@@ -174,7 +175,8 @@ test("agent reports upgrade a database with the main branch's blocked dependency
     { version: 15, name: "host-health-time", applied_at: 2 },
     { version: 16, name: "runtime-identity-state", applied_at: 2 },
     { version: 17, name: "runtime-pairing", applied_at: 2 },
-    { version: 18, name: "gate-and-merge", applied_at: 2 },
+    { version: 18, name: "review-publication", applied_at: 2 },
+    { version: 19, name: "gate-and-merge", applied_at: 2 },
   ]);
   assert.equal(getRun(upgraded, 1)?.result, JSON.stringify({ summary: "Existing result" }));
   assert.equal(getRun(upgraded, 1)?.report_applied_at, null);
@@ -183,6 +185,50 @@ test("agent reports upgrade a database with the main branch's blocked dependency
   ]);
   assert.deepEqual(rows(upgraded, "SELECT card_id, dependency_ids FROM needs_owner"), [{ card_id: 1, dependency_ids: "[2]" }]);
   assert.throws(() => upgraded.exec("UPDATE needs_owner SET card_id = 3"), /a blocked entry names dependencies of its own card/);
+  healthy(upgraded);
+});
+
+test("review publication preserves existing outbox delivery state and its owner entry", (t) => {
+  const file = join(tempDir(t), "app.db");
+  const previous = openDatabase(file, { migrations: MIGRATIONS.slice(0, 17) });
+  rawFixture(previous);
+  previous.exec(`
+    INSERT INTO outbox (id, kind, dedupe_key, payload, created_at, card_id, state, attempts, lookup_attempts, last_error)
+      VALUES (17, 'label', 'prior-label', '{}', 5, 1, 'failed', 1, 4, 'lookup_unclear');
+    INSERT INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at, outbox_id)
+      VALUES (1, 'label_delivery_unclear', 'test', 1, 5, 5, 17);
+  `);
+  previous.close();
+
+  const upgraded = openDatabase(file);
+  t.after(() => upgraded.close());
+  assert.deepEqual(rows(upgraded, "SELECT id, state, attempts, lookup_attempts, last_error FROM outbox WHERE id = 17"), [
+    { id: 17, state: "failed", attempts: 1, lookup_attempts: 4, last_error: "lookup_unclear" },
+  ]);
+  assert.deepEqual(rows(upgraded, "SELECT outbox_id FROM needs_owner WHERE kind = 'label_delivery_unclear'"), [{ outbox_id: 17 }]);
+  assert.throws(() => upgraded.exec("DELETE FROM outbox WHERE id = 17"), /never deleted/);
+  healthy(upgraded);
+});
+
+test("gate and merge upgrades review publication without changing queued artifacts", (t) => {
+  const file = join(tempDir(t), "app.db");
+  const previous = openDatabase(file, { migrations: MIGRATIONS.slice(0, 18), now: () => 1 });
+  rawFixture(previous);
+  previous.exec(`
+    INSERT INTO outbox (id, kind, dedupe_key, payload, state, attempts, lookup_attempts, run_id, card_id, created_at)
+      VALUES (18, 'review_summary', 'summary', '{"pull":1}', 'pending', 0, 0, 1, 1, 1),
+             (19, 'review_approval', 'approval', '{"pull":1}', 'unknown', 1, 2, 1, 1, 1);
+  `);
+  const publications = rows(previous, "SELECT * FROM outbox ORDER BY id");
+  previous.close();
+
+  const upgraded = openDatabase(file, { now: () => 2 });
+  t.after(() => upgraded.close());
+  assert.deepEqual(rows(upgraded, "SELECT version, name, applied_at FROM schema_migration WHERE version >= 18 ORDER BY version"), [
+    { version: 18, name: "review-publication", applied_at: 1 },
+    { version: 19, name: "gate-and-merge", applied_at: 2 },
+  ]);
+  assert.deepEqual(rows(upgraded, "SELECT * FROM outbox ORDER BY id"), publications);
   healthy(upgraded);
 });
 

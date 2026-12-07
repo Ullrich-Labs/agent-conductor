@@ -48,6 +48,7 @@ export interface Policy {
   max_fix_rounds: number;
   gate: "off" | "core";
   merge: "owner" | "core";
+  review_publication?: "summary" | "summary_and_approval";
   routing: Record<AgentKind, Route>;
   /** A review never runs on the server of the card's latest work or fix run (scheduler rule 5). */
   reviewer_other_server: boolean;

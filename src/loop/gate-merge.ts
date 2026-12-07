@@ -1,6 +1,6 @@
 import * as db from "../db/index.ts";
 import { applyPullObservation, capturePullObservation } from "../db/task-source.ts";
-import { eligibleMerge } from "../db/migrations/0018-gate-and-merge.ts";
+import { eligibleMerge } from "../db/migrations/0019-gate-and-merge.ts";
 import { approvedHeadChanged, coreDeadlines, currentGate } from "../db/gate.ts";
 import {
   gateOutcome, hasReportedMerge, sameCandidate, sameTarget, validGitHubSha, validTarget,

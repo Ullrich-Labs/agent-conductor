@@ -3,8 +3,9 @@ import { addAbortListener } from "node:events";
 import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import { DEFAULT_SAFETY_INTERVAL_MS } from "../runtime/runtime.ts";
 import type {
-  CaptureTaskPull, ObservedReportedPullRequest, TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullHead, TaskPullRequest, TaskPullRequestForCommit, TaskSource, TaskSourceBatch, TaskState,
-  TaskPoll, TaskTargets,
+  ApprovalPublication, CaptureTaskPull, ObservedReportedPullRequest, PullRequestApproval, PullRequestReviewer,
+  TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPoll, TaskPullHead, TaskPullRequest, TaskPullRequestForCommit, TaskSource,
+  TaskSourceBatch, TaskState, TaskTargets,
 } from "./source.ts";
 
 const API = "https://api.github.com";
@@ -40,6 +41,18 @@ export class GitHubRateLimitError extends GitHubRequestError {
   }
 }
 
+export class GitHubReviewerError extends Error {
+  readonly reason = "reviewer_identity_unverified";
+
+  constructor() {
+    super("GitHub could not confirm the reviewer identity.");
+  }
+}
+
+export class GitHubCredentialUnavailable extends Error {
+  constructor() { super("The GitHub connection is unavailable."); }
+}
+
 class GitHubTransportError extends Error {
   readonly outcome: CheckOutcome;
 
@@ -57,7 +70,7 @@ function authorization(bearer: string): string {
   return `Bearer ${bearer}`;
 }
 
-export class GitHubTaskSource implements TaskSource {
+export class GitHubTaskSource implements TaskSource, PullRequestReviewer {
   readonly separatePolls = true;
   readonly #withBearer: WithBearer;
   readonly #fetch: typeof fetch;
@@ -77,12 +90,12 @@ export class GitHubTaskSource implements TaskSource {
   }
 
   /** Verify user or installation authentication, or issue read access on one repository. */
-  async checkAccess(repo?: string): Promise<CheckOutcome> {
+  async checkAccess(repo?: string, accountOnly = false): Promise<CheckOutcome> {
     try {
       if (repo !== undefined) return checkHttpStatus(await this.#probe(`${repositoryPath(repo)}/issues?per_page=1`));
       const userStatus = await this.#probe("/user");
       // Installation credentials do not identify an authenticated user. Check the installation's own endpoint.
-      if (userStatus === 401 || userStatus === 403) {
+      if (!accountOnly && (userStatus === 401 || userStatus === 403)) {
         return checkHttpStatus(await this.#probe("/installation/repositories?per_page=1"));
       }
       return checkHttpStatus(userStatus);
@@ -492,15 +505,69 @@ export class GitHubTaskSource implements TaskSource {
     }
   }
 
-  async #deliverComment(path: string, issue: number, body: string, tag: string, signal?: AbortSignal): Promise<void> {
+  async postReviewSummary(repo: string, issue: number, body: string, marker: string, beforePost: () => void, signal?: AbortSignal): Promise<void> {
+    await this.#deliverComment(`${issuePath(repo, issue)}/comments`, issue, body, commentTag(marker), signal, beforePost);
+  }
+
+  async #deliverComment(path: string, issue: number, body: string, tag: string, signal?: AbortSignal, beforePost?: () => void): Promise<void> {
     if (await this.#findComment(path, issue, tag, signal) !== null) return;
+    beforePost?.();
     await this.#write(path, "POST", { body: `${body}\n\n${tag}` }, signal);
   }
 
   async #findComment(path: string, issue: number, tag: string, signal?: AbortSignal): Promise<number | null> {
+    return this.#findMarked(path, new RegExp(`^/repositories/\\d+/issues/${issue}/comments$`),
+      "comments", tag, () => true, signal);
+  }
+
+  async postApproval(approval: PullRequestApproval, canSubmit: () => boolean, signal?: AbortSignal): Promise<ApprovalPublication> {
+    const { repo, pull: number, commit, marker } = approval;
+    const path = pullPath(repo, number);
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new TypeError("Invalid reviewed commit");
+    const tag = commentTag(marker);
+    const reviewer = await this.#reviewerId(signal);
+    const response = await this.#request(new URL(path, API), { signal });
+    requireSuccess(response);
+    const data = await readJson(response);
+    const pull = recordPullHead({ raw: data, number }, undefined);
+    if (pull === null) throw new Error("Invalid GitHub pull request response");
+    if (pull.state !== "open" || pull.headSha !== commit) return { state: "skipped", pull };
+    const author = githubUserId(isRecord(data) ? data.user : null);
+    if (author === null) throw new GitHubReviewerError();
+    if (author === reviewer) return { state: "skipped", reason: "reviewer_is_author" };
+    if (!canSubmit()) return { state: "skipped" };
+
+    const submitted = await this.#request(new URL(`${path}/reviews`, API), {
+      method: "POST", body: { event: "APPROVE", commit_id: commit, body: tag }, signal,
+    });
+    requireSuccess(submitted);
+    const review = await readJson(submitted);
+    if (!isRecord(review) || !isId(review.id) || review.body !== tag ||
+      !matchesApproval(review, commit, reviewer) || review.state !== "APPROVED") {
+      throw new Error("GitHub did not confirm the submitted approval");
+    }
+    return { state: "sent" };
+  }
+
+  async findApproval(approval: PullRequestApproval, signal?: AbortSignal): Promise<number | null> {
+    const { repo, pull, commit, marker } = approval;
+    const reviewer = await this.#reviewerId(signal);
+    return this.#findMarked(`${pullPath(repo, pull)}/reviews`, new RegExp(`^/repositories/\\d+/pulls/${pull}/reviews$`),
+      "reviews", commentTag(marker), (row) => matchesApproval(row, commit, reviewer), signal);
+  }
+
+  async #reviewerId(signal?: AbortSignal): Promise<number> {
+    const response = await this.#request(new URL("/user", API), { signal });
+    requireSuccess(response);
+    const id = githubUserId(await readJson(response));
+    if (id === null) throw new GitHubReviewerError();
+    return id;
+  }
+
+  async #findMarked(path: string, numericRepoPath: RegExp, resource: "comments" | "reviews", tag: string,
+    matches: (row: Record<string, unknown>) => boolean, signal?: AbortSignal): Promise<number | null> {
     const first = new URL(path, API);
     first.searchParams.set("per_page", String(PAGE_SIZE));
-    const numericRepoPath = new RegExp(`^/repositories/\\d+/issues/${issue}/comments$`);
     const visited = new Set<string>();
     for (let page: URL | null = first; page !== null;) {
       if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
@@ -508,13 +575,14 @@ export class GitHubTaskSource implements TaskSource {
       const response = await this.#request(page, { signal });
       requireSuccess(response);
       const rows = await readJson(response);
-      if (!Array.isArray(rows)) throw new Error("Invalid GitHub comments response");
+      if (!Array.isArray(rows)) throw new Error(`Invalid GitHub ${resource} response`);
       for (const row of rows as unknown[]) {
-        // An unreadable comment could be the one being reconciled. Abort delivery until lookup is complete.
+        if (resource === "reviews" && isRecord(row) && row.body === null) continue;
+        // An unreadable row could be the one being reconciled.
         if (!isRecord(row) || !isId(row.id) || typeof row.body !== "string") {
-          throw new Error("Invalid GitHub comments response");
+          throw new Error(`Invalid GitHub ${resource} response`);
         }
-        if (row.body.includes(tag)) return row.id;
+        if (row.body.includes(tag) && matches(row)) return row.id;
       }
       page = nextPage(response, first, numericRepoPath);
     }
@@ -563,6 +631,7 @@ export class GitHubTaskSource implements TaskSource {
       });
     } catch (error) {
       // Transport errors can echo headers. Never attach the original cause.
+      if (error instanceof GitHubCredentialUnavailable) throw error;
       throw new GitHubTransportError(error);
     }
     if (response.status === 403 || response.status === 429) {
@@ -652,6 +721,19 @@ function positiveNumber(number: number): number {
 
 function issuePath(repo: string, number: number): string {
   return `${repositoryPath(repo)}/issues/${positiveNumber(number)}`;
+}
+
+function pullPath(repo: string, number: number): string {
+  return `${repositoryPath(repo)}/pulls/${positiveNumber(number)}`;
+}
+
+function githubUserId(value: unknown): number | null {
+  return isRecord(value) && isId(value.id) ? value.id : null;
+}
+
+function matchesApproval(review: Record<string, unknown>, commit: string, reviewer: number): boolean {
+  return (review.state === "APPROVED" || review.state === "DISMISSED") &&
+    review.commit_id === commit && githubUserId(review.user) === reviewer;
 }
 
 function saveValidator(validators: Record<string, string>, url: URL, response: Response): void {

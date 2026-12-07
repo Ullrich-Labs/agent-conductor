@@ -395,7 +395,9 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
     if (r.cost !== null) parts.push(`$${r.cost.toFixed(2)}`);
     const found = r.findings.length === 0 ? "" : `<ul class="findings">${r.findings.map((f) =>
       `<li class="${f.fixedByRunId !== null ? "fixed" : ""}"><span class="sev ${f.severity}">${f.severity}</span> ${h(f.title)}${f.location ? ` <span class="mono dim">${h(f.location)}</span>` : ""}${f.fixedByRunId !== null ? ` <span class="dim">fixed by run ${f.fixedByRunId}</span>` : ""}</li>`).join("")}</ul>`;
-    return `<li class="run"><span class="dot ${RUN_DOT[r.state]}" aria-hidden="true"></span><span>${h(parts.filter(Boolean).join(" · "))}</span>${safeHref(r.agentUrl) ? ` <a class="link" href="${attr(safeHref(r.agentUrl)!)}" target="_blank" rel="noopener">agent thread</a>` : ""}${found}</li>`;
+    const publications = r.reviewPublications?.map(({ kind, text }) =>
+      `<li><strong>${kind === "summary" ? "GitHub summary" : "GitHub approval"}</strong> · ${h(text)}</li>`).join("");
+    return `<li class="run"><span class="dot ${RUN_DOT[r.state]}" aria-hidden="true"></span><span>${h(parts.filter(Boolean).join(" · "))}</span>${safeHref(r.agentUrl) ? ` <a class="link" href="${attr(safeHref(r.agentUrl)!)}" target="_blank" rel="noopener">agent thread</a>` : ""}${found}${publications ? `<ul class="findings">${publications}</ul>` : ""}</li>`;
   }).join("");
 
   const deps = c.detail.dependencies.map((d) =>

@@ -3,6 +3,8 @@
 Slice 2 implements and simulates these cases for
 [D-004](../decisions.md) and the `gate` and `merge` stages in the [engine design](engine.md#5-card-stages).
 
+Migration `0019-gate-and-merge` adds the gate and merge evidence tables after `0018-review-publication`.
+
 ## 1. Ground rules
 
 - A gate result names the pull request, its reviewed head commit, the target branch and observed base commit, and

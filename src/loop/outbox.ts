@@ -1,11 +1,16 @@
 import * as db from "../db/index.ts";
+import { approvedHeadChanged } from "../db/gate.ts";
+import { applyPullObservation, capturePullObservation, invalidateProjectTaskPoll } from "../db/task-source.ts";
 import type { PortCall } from "./call.ts";
 import type { Fact } from "../engine/index.ts";
+import type { ReviewResult } from "../engine/types.ts";
 import { reportInstructions } from "../runtime/report-instructions.ts";
 import { isReportRole } from "../runtime/report-schema.ts";
-import { GitHubRateLimitError, GitHubRequestError } from "../task-source/github.ts";
+import { GitHubCredentialUnavailable, GitHubRateLimitError, GitHubRequestError, GitHubReviewerError } from "../task-source/github.ts";
+import type { ApprovalPublication, PullRequestReviewer } from "../task-source/source.ts";
 import { RuntimeError, type RuntimeRun, type RuntimeStart } from "../runtime/runtime.ts";
 import { observedStatus, runtimeHandle, type RunRuntime } from "./runtime.ts";
+import { reviewSummary } from "./review-publication.ts";
 import type {
   Clock, Delivery, Lookup, Notifier, TaskSource,
 } from "./ports.ts";
@@ -21,6 +26,7 @@ export interface OutboxOptions {
   runtime: RunRuntime;
   notifier?: Notifier;
   taskSource?: TaskSource;
+  reviewPublication?: { reviewer?: PullRequestReviewer };
   reporting?: { url: string; credential(runId: number): string };
   consumeReport(run: db.RunRow, at: number, externalRef?: string): boolean;
   apply(fact: Fact, at: number): boolean;
@@ -32,20 +38,38 @@ export interface OutboxOptions {
 }
 
 type StartAction = { kind: "start"; run: db.RunRow; request: RuntimeStart };
+type ApprovalAction = { kind: "review_approval"; repo: string; pull: number; commit: string; cardId: number };
 type Action = StartAction
   | { kind: "nudge"; run: db.RunRow }
   | { kind: "cancel"; run: db.RunRow }
   | { kind: "alert"; need: db.NeedsOwnerRow }
   | { kind: "comment"; repo: string; issue: number; body: string }
+  | { kind: "review_summary"; repo: string; pull: number; review: ReviewResult }
+  | ApprovalAction
   | { kind: "label"; repo: string; issue: number; label: string; present: boolean };
 
 export type TaskStatus =
   | { kind: "comment"; body: string }
   | { kind: "label"; label: string; present: boolean };
 
-type DeliveryResult = Delivery<string | void>;
-type Refusal = Extract<DeliveryResult, { state: "refused" }>["error_class"];
-type LookupResult = Lookup<RuntimeRun | void> | { state: "not_found"; refusal: Refusal };
+type DeliveryResult = (Delivery<string | void> & { detail?: string })
+  | (Extract<ApprovalPublication, { state: "skipped" }> & { observationSequence?: number })
+  | { state: "deferred"; reason: string; until?: number };
+type Refusal = Extract<Delivery<string | void>, { state: "refused" }>["error_class"];
+type LookupResult = Lookup<RuntimeRun | void> | { state: "not_found"; refusal: Refusal }
+  | { state: "deferred"; reason: string; until?: number };
+
+function isReviewPublication(kind: db.OutboxKind): boolean {
+  return kind === "review_summary" || kind === "review_approval";
+}
+
+function reviewAccessFailure(error: unknown, kind: "review_summary" | "review_approval") {
+  if (error instanceof GitHubCredentialUnavailable) {
+    return kind === "review_summary" ? "github_connection_missing" : "github_reviewer_missing";
+  }
+  if (error instanceof GitHubReviewerError) return error.reason;
+  if (error instanceof GitHubRequestError && [401, 403, 404].includes(error.status)) return `github_http_${error.status}`;
+}
 
 function runtimeRefusal(error: RuntimeError): Refusal {
   if (error.kind === "refused") return "transient";
@@ -93,6 +117,19 @@ function readAction(conn: db.Db, row: db.OutboxRow, run: db.RunRow | undefined):
         return { kind: row.kind, repo: payload.repo, issue: Number(payload.issue), label: payload.label, present: payload.present };
       }
       return null;
+    case "review_summary":
+    case "review_approval": {
+      const card = row.card_id === null ? undefined : db.getCard(conn, row.card_id);
+      const pull = payload?.pull;
+      if (!Number.isSafeInteger(pull) || Number(pull) < 1 || card === undefined ||
+        run?.card_id !== card.id || run.kind !== "review" || run.state !== "succeeded" ||
+        run.error_class !== null || run.result === null || run.head_sha === null) return null;
+      const review = JSON.parse(run.result) as ReviewResult;
+      const { repo } = db.getProject(conn, card.project_id)!;
+      return row.kind === "review_summary" ? { kind: row.kind, repo, pull: Number(pull), review }
+        : review.verdict === "approve" ? { kind: row.kind, repo, pull: Number(pull), commit: run.head_sha, cardId: card.id }
+        : null;
+    }
     default: {
       if (run === undefined || run.host_id === null || run.runtime === null) return null;
       if (row.kind === "cancel") return { kind: "cancel", run };
@@ -168,6 +205,12 @@ export class Outbox {
     const at = clock.now();
     this.#write(() => {
       for (const row of db.interruptedEngineActions(conn, lane)) {
+        if (isReviewPublication(row.kind) && row.last_error === "publication_preflight") {
+          db.moveOutbox(conn, row.id, "sending", "pending", {
+            attempts: row.attempts - 1, next_attempt_at: at, last_error: null,
+          });
+          continue;
+        }
         const run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
         if (run !== undefined && startsRun(row, run)) {
           if (db.settleClosedStart(conn, run, at)) continue;
@@ -216,8 +259,10 @@ export class Outbox {
     this.#write(() => {
       const current = db.getOutbox(conn, row.id);
       if (current === undefined || !["pending", "sending", "unknown"].includes(current.state)) return;
-      const next = current.state === "sending" ? "unknown" : current.state;
+      const beforeSubmission = current.state === "sending" && isReviewPublication(row.kind) && current.last_error === "publication_preflight";
+      const next = beforeSubmission ? "pending" : current.state === "sending" ? "unknown" : current.state;
       db.moveOutbox(conn, current.id, current.state, next, {
+        ...(beforeSubmission && { attempts: current.attempts - 1 }),
         next_attempt_at: clock.now() + Math.min(retryBaseMs, safetyIntervalMs), last_error: "processing_error",
       });
     });
@@ -235,7 +280,9 @@ export class Outbox {
       const current = db.getOutbox(conn, row.id);
       if (current?.state !== "pending" || (current.next_attempt_at ?? at) > at) return;
       const attempts = current.attempts + 1;
-      if (!db.moveOutbox(conn, row.id, "pending", "sending", { attempts, next_attempt_at: null })) return;
+      if (!db.moveOutbox(conn, row.id, "pending", "sending", {
+        attempts, next_attempt_at: null, ...(isReviewPublication(row.kind) && { last_error: "publication_preflight" }),
+      })) return;
       const run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
       const action = readAction(conn, row, run);
       if (action === null || attempts > this.#options.maxAttempts) {
@@ -284,7 +331,33 @@ export class Outbox {
       if (unclear) {
         db.moveOutbox(conn, row.id, "sending", "unknown", { next_attempt_at: at, last_error: "delivery_unclear" });
       } else if (result.state === "refused") {
-        this.#retry(row, "sending", at, claim.attempts, isStart(claim.action) || result.error_class !== "transient", result.error_class);
+        this.#retry(row, "sending", at, claim.attempts, isStart(claim.action) || result.error_class !== "transient",
+          result.detail ?? result.error_class);
+      } else if (result.state === "deferred") {
+        db.moveOutbox(conn, row.id, "sending", "pending", {
+          attempts: claim.attempts - 1, next_attempt_at: this.#deferredUntil(at, result.until),
+          last_error: result.reason,
+        });
+      } else if (result.state === "skipped" && claim.action.kind === "review_approval") {
+        const { pull, observationSequence } = result;
+        const card = this.#currentApprovalCard(claim.action);
+        if (pull !== undefined && card !== undefined && observationSequence !== undefined) {
+          const observed = applyPullObservation(conn, card.id, observationSequence, "core", () =>
+            apply({ type: "PullRequestObserved", card_id: card.id, number: pull.number, state: pull.state, head_sha: pull.headSha }, at));
+          if (observed?.value) invalidateProjectTaskPoll(conn, card.project_id);
+          // Even a displaced response can disprove the approval for the exact run that requested it.
+          if (approvedHeadChanged(conn, card.id, id, pull.number, pull.headSha)) {
+            apply({ type: "CorePipeline", card_id: card.id, state: "changed", review: "current_head",
+              witnessed_head_sha: pull.headSha }, at);
+          }
+        }
+        if (pull?.state === "closed" && pull.headSha === claim.action.commit) {
+          db.moveOutbox(conn, row.id, "sending", "pending", {
+            attempts: claim.attempts - 1, next_attempt_at: this.#deferredUntil(at), last_error: "pull_request_closed",
+          });
+        } else {
+          db.moveOutbox(conn, row.id, "sending", "cancelled", { last_error: result.reason ?? "approval_superseded" });
+        }
       } else {
         if (claim.action.kind === "cancel") apply({ type: "CancelConfirmed", run_id: id }, at);
         db.moveOutbox(conn, row.id, "sending", "sent", { sent_at: at, last_error: null });
@@ -295,8 +368,18 @@ export class Outbox {
   }
 
   async #deliver(row: db.OutboxRow, action: Action): Promise<DeliveryResult> {
-    const { call, runtime, notifier, taskSource } = this.#options;
+    const { call, runtime, notifier, taskSource, reviewPublication } = this.#options;
     const marker = row.dedupe_key;
+    let submissionStarted = false;
+    const beforePost = (signal: AbortSignal) => {
+      signal.throwIfAborted();
+      this.#write(() => {
+        if (!db.moveOutbox(this.#options.db, row.id, "sending", "sending", { last_error: "publication_submitting" })) {
+          throw new Error("The review publication lost its outbox claim.");
+        }
+      });
+      submissionStarted = true;
+    };
     try {
       switch (action.kind) {
         case "start": {
@@ -318,6 +401,36 @@ export class Outbox {
           if (taskSource === undefined) return { state: "refused", error_class: "permanent" };
           await call((signal) => taskSource.postComment(action.repo, action.issue, action.body, marker, signal));
           break;
+        case "review_summary": {
+          if (!reviewPublication) return { state: "deferred", reason: "review_publication_disabled" };
+          if (!taskSource) return { state: "deferred", reason: "github_connection_missing" };
+          const { repo, pull, review } = action;
+          const body = reviewSummary(review);
+          await call((signal) => {
+            if (taskSource.postReviewSummary) return taskSource.postReviewSummary(repo, pull, body, marker, () => beforePost(signal), signal);
+            beforePost(signal);
+            return taskSource.postComment(repo, pull, body, marker, signal);
+          });
+          break;
+        }
+        case "review_approval": {
+          const card = this.#currentApprovalCard(action);
+          if (card === undefined) return { state: "skipped" };
+          if (!reviewPublication) return { state: "deferred", reason: "review_publication_disabled" };
+          const { reviewer } = reviewPublication;
+          if (!reviewer) return { state: "deferred", reason: "github_reviewer_missing" };
+          const result = await call(async (signal) => {
+            const observationSequence = capturePullObservation(this.#options.db, card.project_id);
+            const publication = await reviewer.postApproval({ ...action, marker }, () => {
+              if (this.#currentApprovalCard(action) === undefined) return false;
+              beforePost(signal);
+              return true;
+            }, signal);
+            return { ...publication, observationSequence };
+          });
+          if (result.state === "skipped") return result;
+          break;
+        }
         case "label":
           if (taskSource === undefined) return { state: "refused", error_class: "permanent" };
           await call((signal) => taskSource.setLabel(action.repo, action.issue, action.label, action.present, signal));
@@ -332,7 +445,27 @@ export class Outbox {
         if (error instanceof GitHubRateLimitError || error.status === 429) return { state: "refused", error_class: "transient" };
         if ([400, 401, 403, 404, 422].includes(error.status)) return { state: "refused", error_class: "permanent" };
       }
+      if (action.kind === "review_summary" || action.kind === "review_approval") {
+        if (error instanceof GitHubRateLimitError) return { state: "deferred", reason: "github_rate_limited", until: error.retryAt };
+        const accessFailure = reviewAccessFailure(error, action.kind);
+        if (accessFailure) return { state: "deferred", reason: accessFailure };
+        if (error instanceof GitHubRequestError && [400, 410, 422].includes(error.status)) {
+          return { state: "refused", error_class: "permanent", detail: `github_http_${error.status}` };
+        }
+        if (!submissionStarted) return { state: "refused", error_class: "transient", detail: "review_preflight_failed" };
+      }
       return { state: "unclear" };
+    }
+  }
+
+  #deferredUntil(at: number, until?: number): number {
+    return Math.max(at + this.#options.retryBaseMs, until ?? at + this.#options.safetyIntervalMs);
+  }
+
+  #currentApprovalCard(action: ApprovalAction): db.CardRow | undefined {
+    const card = db.getCard(this.#options.db, action.cardId);
+    if (card?.pr_number === action.pull && card.head_sha === action.commit && (card.stage === "merge" || card.stage === "gate")) {
+      return card;
     }
   }
 
@@ -387,6 +520,13 @@ export class Outbox {
         return;
       }
       if (start && run !== undefined && db.settleClosedStart(conn, run, at)) return;
+
+      if (lookup.state === "deferred") {
+        db.moveOutbox(conn, row.id, "unknown", "unknown", {
+          next_attempt_at: this.#deferredUntil(at, lookup.until), last_error: lookup.reason,
+        });
+        return;
+      }
 
       if (lookup.state === "found") {
         if (start && found !== undefined) {
@@ -452,13 +592,21 @@ export class Outbox {
   }
 
   async #lookup(row: db.OutboxRow, action: Exclude<Action, { kind: "cancel" }>): Promise<LookupResult> {
-    const { call, runtime, notifier, taskSource } = this.#options;
+    const { call, runtime, notifier, taskSource, reviewPublication } = this.#options;
     const marker = row.dedupe_key;
     try {
       if (action.kind === "alert") return notifier === undefined ? { state: "unclear" } : await call((signal) => notifier.lookup(marker, signal));
-      if (action.kind === "comment") {
-        if (taskSource === undefined) return { state: "unclear" };
-        const found = await call((signal) => taskSource.findComment(action.repo, action.issue, marker, signal));
+      if (action.kind === "comment" || action.kind === "review_summary") {
+        if (!taskSource) return action.kind === "comment" ? { state: "unclear" }
+          : { state: "deferred", reason: "github_connection_missing" };
+        const issue = action.kind === "comment" ? action.issue : action.pull;
+        const found = await call((signal) => taskSource.findComment(action.repo, issue, marker, signal));
+        return found === null ? { state: "unclear" } : { state: "found", value: undefined };
+      }
+      if (action.kind === "review_approval") {
+        const reviewer = reviewPublication?.reviewer;
+        if (!reviewer) return { state: "deferred", reason: "github_reviewer_missing" };
+        const found = await call((signal) => reviewer.findApproval({ ...action, marker }, signal));
         return found === null ? { state: "unclear" } : { state: "found", value: undefined };
       }
       // An issue snapshot cannot prove an older label write completed, even when the label already matches.
@@ -476,6 +624,11 @@ export class Outbox {
     } catch (error) {
       if (isStart(action) && error instanceof RuntimeError && error.retainedStartRefusal) {
         return { state: "not_found", refusal: runtimeRefusal(error) };
+      }
+      if (action.kind === "review_summary" || action.kind === "review_approval") {
+        if (error instanceof GitHubRateLimitError) return { state: "deferred", reason: "github_rate_limited", until: error.retryAt };
+        const reason = reviewAccessFailure(error, action.kind);
+        if (reason) return { state: "deferred", reason };
       }
       return { state: "unclear" };
     }

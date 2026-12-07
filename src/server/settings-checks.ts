@@ -4,6 +4,7 @@ import { GitHubTaskSource } from "../task-source/index.ts";
 
 export interface SettingsChecks {
   github: KeyProbe;
+  githubReviewer?: KeyProbe;
   project: (repo: string) => KeyProbe;
   runtime?: KeyProbe;
   server?: (name: string) => KeyProbe;
@@ -27,20 +28,21 @@ function configuredEndpoint(value: string | undefined): URL | undefined {
 export function createSettingsChecks(env: NodeJS.ProcessEnv, fetcher: typeof fetch = fetch, healthFetch = fetcher): SettingsChecks {
   const runtime = configuredEndpoint(env.APP_T3CODE_HEALTH_URL);
   const server = configuredEndpoint(env.APP_T3CODE_SERVER_HEALTH_URL);
-  const github = (repo?: string): KeyProbe => (bytes) => {
+  const github = (repo?: string, accountOnly = false): KeyProbe => (bytes) => {
     let source: GitHubTaskSource;
     try {
       source = new GitHubTaskSource(new TextDecoder().decode(bytes), { fetch: fetcher });
     } catch {
       return "credentials_error";
     }
-    return source.checkAccess(repo);
+    return source.checkAccess(repo, accountOnly);
   };
 
   const probe = (endpoint: URL): KeyProbe => (bytes) => probeT3CodeHealth(endpoint, new TextDecoder().decode(bytes), healthFetch);
 
   return {
     github: github(),
+    githubReviewer: github(undefined, true),
     project: github,
     runtime: runtime && probe(runtime),
     server: server && ((name) => {

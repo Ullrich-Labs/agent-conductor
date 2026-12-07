@@ -17,7 +17,7 @@ import { readNow } from "../src/server/now-view.ts";
 import { CONNECTIONS } from "../src/server/settings-data.ts";
 import { storedTaskSource } from "../src/server/task-source.ts";
 import { GitHubTaskSource } from "../src/task-source/github.ts";
-import type { TaskSourceBatch } from "../src/task-source/source.ts";
+import type { ApprovalPublication, TaskSourceBatch } from "../src/task-source/source.ts";
 import { dispatch, ORIGIN, session } from "./support/server-http.ts";
 
 const H1 = "1".repeat(40);
@@ -143,6 +143,7 @@ function setup(t: TestContext, opts: {
   cards?: number; parallelLimit?: number; file?: boolean; safetyIntervalMs?: number;
   checkpoint?: LoopOptions["checkpoint"];
   runtime?: LoopOptions["runtime"];
+  reviewPublication?: LoopOptions["reviewPublication"];
   taskSource?: LoopOptions["taskSource"] | ((conn: db.Db) => LoopOptions["taskSource"]);
 } = {}) {
   const folder = opts.file ? mkdtempSync(join(tmpdir(), "gate-db-")) : undefined;
@@ -168,7 +169,8 @@ function setup(t: TestContext, opts: {
     const taskSource = typeof opts.taskSource === "function" ? opts.taskSource(conn) : opts.taskSource;
     return { clock, runtime: opts.runtime ?? new FakeAgentRuntime(), retryBaseMs: 10, safetyIntervalMs: opts.safetyIntervalMs ?? 1_000,
       portTimeoutMs: 100, corePipeline: withPipeline ? { github, runner, gateTimeoutMs: 90, waitTimeoutMs: 50 } : undefined,
-      checkpoint: opts.checkpoint, taskSource, onError: (error) => { errors.push(error); },
+      checkpoint: opts.checkpoint, taskSource, reviewPublication: opts.reviewPublication,
+      onError: (error) => { errors.push(error); },
     };
   }
   function makeLoop(withPipeline = true) {
@@ -247,6 +249,66 @@ test("G1 records full gate evidence and sends only after a pass on the exact can
   assert.equal(f.stage(), "done");
   assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 1);
   assert.deepEqual(f.errors, []);
+});
+
+test("review publication shares the outbox without blocking gated merge or overwriting a newer head capture", async (t) => {
+  for (const outcome of ["confirmed merge", "displaced approval preflight"] as const) {
+    await t.test(outcome, async (t) => {
+      let finishApproval!: (result: ApprovalPublication) => void;
+      let startApproval!: () => void;
+      const approvalStarted = new Promise<void>((resolve) => { startApproval = resolve; });
+      const approvalResult = new Promise<ApprovalPublication>((resolve) => { finishApproval = resolve; });
+      const summaries: string[] = [];
+      const f = setup(t, {
+        taskSource: {
+          readChanges: async () => ({ issues: [], unavailable: [], pullRequests: [], cursor: { since: null, validators: {} } }),
+          findComment: async () => null,
+          postComment: async (_repo, _pull, body) => { summaries.push(body); },
+          setLabel: async () => {}, setState: async () => {},
+        },
+        reviewPublication: { reviewer: {
+          postApproval: async () => {
+            startApproval();
+            return approvalResult;
+          },
+          findApproval: async () => null,
+        } },
+      });
+      try {
+        f.approve(1);
+        await f.start();
+        await approvalStarted;
+        assert.equal(f.stage(), "gate");
+        assert.equal(f.runner.jobs.length, 1);
+        assert.equal(summaries.length, 1);
+        assert.match(summaries[0], new RegExp(H1));
+        assert.equal(db.listOutboxInState(f.conn, "sending").filter(({ kind }) => kind === "review_approval").length, 1);
+
+        if (outcome === "confirmed merge") {
+          f.runner.pass(0);
+          await f.tick();
+          await f.tick();
+          assert.equal(f.stage(), "done");
+          assert.equal(f.github.calls.length, 1);
+          assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 1);
+        } else {
+          f.loop.accept({ type: "PullRequestObserved", card_id: 1, number: 1, state: "open", head_sha: H1 });
+          finishApproval({ state: "skipped", pull: { number: 1, state: "open", headSha: H2 } });
+          await drain();
+          const card = db.getCard(f.conn, 1)!;
+          assert.equal(card.stage, "review");
+          assert.equal(card.head_sha, H1);
+          assert.equal(card.task_pull_request, JSON.stringify([1, "open", H1]));
+          assert.notEqual(f.attempts()[0]!.invalidated_at, null);
+          assert.equal(f.intentCount(), 0);
+          assert.equal(db.listOutboxInState(f.conn, "cancelled").filter(({ kind }) => kind === "review_approval").length, 1);
+        }
+        assert.deepEqual(f.errors, []);
+      } finally {
+        finishApproval({ state: "skipped" });
+      }
+    });
+  }
 });
 
 test("G1 and G4 reject partial, wrong-commit, and wrong-attempt reports", async (t) => {

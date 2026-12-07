@@ -45,6 +45,7 @@ export interface LoopOptions {
   clock: Clock;
   runtime: RuntimeProvider;
   taskSource?: TaskSource;
+  reviewPublication?: OutboxOptions["reviewPublication"];
   notifier?: Notifier;
   /** Inject the vetted GitHub admission boundary and trusted runner together. */
   corePipeline?: CorePipelinePorts;
@@ -241,8 +242,15 @@ export class EngineLoop {
   /** Effective policy for loop facts and server commands, including available admission ports. */
   readonly policyFor = (projectId?: number): Policy => {
     const id = db.getInstallationId(this.#db);
-    return { ...(this.#options.policy ?? defaultPolicy)(id, projectId), installation_id: id,
-      gate: this.#options.corePipeline ? "core" : "off", merge: this.#options.corePipeline ? "core" : "owner" };
+    const { corePipeline, reviewPublication } = this.#options;
+    return {
+      ...(this.#options.policy ?? defaultPolicy)(id, projectId),
+      installation_id: id,
+      gate: corePipeline ? "core" : "off",
+      merge: corePipeline ? "core" : "owner",
+      review_publication: reviewPublication === undefined ? undefined
+        : reviewPublication.reviewer ? "summary_and_approval" : "summary",
+    };
   };
 
   #apply(fact: Fact, at: number, actor: string): ApplyResult {
@@ -287,8 +295,9 @@ export class EngineLoop {
       );
       const nextSend = Math.min(...LANES.map((lane) => {
         const { pending, retryAt } = this.#lanes[lane];
-        return pending === undefined
-          ? Math.max(retryAt, db.nextOutboxTime(this.#db, at, lane) ?? (retryAt || Infinity)) : Infinity;
+        if (pending !== undefined) return Infinity;
+        const nextAction = db.nextOutboxTime(this.#db, at, lane, this.#options.reviewPublication !== undefined);
+        return Math.max(retryAt, nextAction ?? (retryAt || Infinity));
       }));
       const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
       const nextReport = Math.min(...this.#reportRetries.values());
@@ -307,7 +316,7 @@ export class EngineLoop {
       this.#outbox.recover(lane);
       sender.retryAt = 0;
     }
-    const row = db.nextDueOutbox(this.#db, at, lane);
+    const row = db.nextDueOutbox(this.#db, at, lane, this.#options.reviewPublication !== undefined);
     if (row === undefined) return;
     sender.pending = this.#outbox.process(row)
       .catch((error: unknown) => {

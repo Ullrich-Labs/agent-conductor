@@ -28,6 +28,7 @@ export interface WRun {
   errorClass: string | null;
   verdict: "approve" | "changes" | null;
   reviewedSha: string | null;
+  reviewPublications?: RunView["reviewPublications"];
   tokensIn: number | null;
   tokensOut: number | null;
   cost: number | null;
@@ -337,6 +338,7 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
       nudges: run.nudges, cancelRequestedAt: run.cancelRequestedAt, errorClass: run.errorClass,
       agentUrl: run.agentUrl ?? null,
       verdict: run.verdict, reviewedSha: run.reviewedSha,
+      ...(run.reviewPublications && { reviewPublications: run.reviewPublications }),
       tokensIn: run.tokensIn, tokensOut: run.tokensOut, cost: run.cost, typicalMs: null,
     };
   }

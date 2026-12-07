@@ -1,6 +1,6 @@
 import type { createKeyStore, KeyProbe } from "../auth/index.ts";
 import { getHost, getProject, getSecretRevision, moveOutbox, one, run, type Db, type Synchronous } from "../db/index.ts";
-import { CONNECTIONS, type TestOutcome, type TestRequest, type TestRow } from "./settings-data.ts";
+import { CONNECTIONS, GITHUB_REVIEWER_CONNECTION, type TestOutcome, type TestRequest, type TestRow } from "./settings-data.ts";
 import type { SettingsChecks } from "./settings-checks.ts";
 
 export function createSettingsWorker(db: Db, options: {
@@ -28,6 +28,9 @@ export function createSettingsWorker(db: Db, options: {
     if (target === "connection" && id === "github") {
       name = CONNECTIONS[0].secretName;
       check = checks.github;
+    } else if (target === "connection" && id === GITHUB_REVIEWER_CONNECTION.id) {
+      name = GITHUB_REVIEWER_CONNECTION.secretName;
+      check = checks.githubReviewer;
     } else if (target === "connection" && id === "runtime.t3code") {
       name = CONNECTIONS[1].secretName;
       if (!checks.runtime) return "runtime_not_connected";

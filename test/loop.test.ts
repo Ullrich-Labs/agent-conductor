@@ -12,7 +12,7 @@ import {
 } from "../src/loop/index.ts";
 import { FakeT3CodeTransport, RuntimeError, T3CodeBridge, T3CodeRuntime, T3CodeTransportError } from "../src/runtime/index.ts";
 import type { Checkpoint } from "../src/loop/outbox.ts";
-import { GitHubRequestError, type TaskSourceBatch } from "../src/task-source/index.ts";
+import { GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskSourceBatch } from "../src/task-source/index.ts";
 import { readBoardRows } from "../src/server/board-rows.ts";
 import { batchCommand } from "../src/server/now-commands.ts";
 import { readNow } from "../src/server/now-view.ts";
@@ -189,6 +189,303 @@ function report(loop: EngineLoop, run: db.RunRow, result: unknown) {
   const { card_id, launch_key } = run;
   return loop.accept({ type: "RunReported", card_id, launch_key, result });
 }
+
+function publicationGitHub(clock: FakeClock) {
+  const comments: { id: number; body: string }[] = [];
+  const reviews: { id: number; body: string; commit_id: string; state: string; user: { id: number } }[] = [];
+  const writes: { path: string; payload: Record<string, unknown>; authorization: string | null }[] = [];
+  const remote = {
+    comments, reviews, writes, head: SHA1, author: 1, reviewer: 2, status: 200, showReviews: true, showComments: true,
+    timeout: undefined as "summary" | "approval" | undefined,
+    preflightTimeout: undefined as "summary" | "approval" | undefined,
+    pullClosed: false,
+  };
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const path = url.pathname;
+    if (init?.method === "POST") {
+      const payload = JSON.parse(String(init.body)) as Record<string, unknown>;
+      writes.push({ path, payload, authorization: new Headers(init.headers).get("authorization") });
+      if (path === "/repos/example/tasks/issues/17/comments") {
+        const row = { id: 11, body: String(payload.body) };
+        comments.push(row);
+        return remote.timeout === "summary" ? new Promise<Response>(() => {}) : Response.json(row, { status: 201 });
+      }
+      assert.equal(path, "/repos/example/tasks/pulls/17/reviews");
+      if (remote.status !== 200) return Response.json({ message: "Private provider response" }, { status: remote.status });
+      const row = {
+        id: 12, body: String(payload.body), commit_id: String(payload.commit_id), state: "APPROVED", user: { id: remote.reviewer },
+      };
+      reviews.push(row);
+      return remote.timeout === "approval" ? new Promise<Response>(() => {}) : Response.json(row);
+    }
+    if (path === "/user") {
+      if (remote.preflightTimeout === "approval") return new Promise<Response>(() => {});
+      return Response.json({ id: remote.reviewer });
+    }
+    if (path === "/repos/example/tasks/pulls/17") {
+      return Response.json({
+        number: 17, state: remote.pullClosed ? "closed" : "open", merged: false, head: { sha: remote.head }, user: { id: remote.author },
+      });
+    }
+    if (path === "/repos/example/tasks/issues/17/comments") {
+      if (remote.preflightTimeout === "summary") return new Promise<Response>(() => {});
+      return Response.json(remote.showComments ? comments : []);
+    }
+    if (path === "/repositories/7/pulls/17/reviews" && url.searchParams.get("page") === "2") {
+      return Response.json(remote.showReviews ? reviews : []);
+    }
+    assert.equal(path, "/repos/example/tasks/pulls/17/reviews");
+    return Response.json([], {
+      headers: { link: '<https://api.github.com/repositories/7/pulls/17/reviews?page=2>; rel="next"' },
+    });
+  };
+  const taskSource = new GitHubTaskSource("task-credential", { fetch: fetcher, now: clock.now });
+  taskSource.readChanges = async () => emptyTasks();
+  const reviewer = new GitHubTaskSource("reviewer-credential", { fetch: fetcher, now: clock.now });
+  return { remote, taskSource, reviewer };
+}
+
+async function startPublicationReview(conn: db.Db, loop: EngineLoop, batchId: number, first: number) {
+  startBatch(loop, batchId);
+  await drain();
+  report(loop, running(conn, first), { pr_number: 17, head_sha: SHA1, summary: "Private work summary" });
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 17, state: "open", head_sha: SHA1 });
+  await drain();
+  return running(conn, first);
+}
+
+function reviewStatuses(conn: db.Db, run: db.RunRow) {
+  const snapshot = readNow(conn, readBoardRows(conn), { timezone: "UTC", dayStart: 0, runtimes: [] });
+  return snapshot.cards.find((card) => card.id === run.card_id)?.detail.runs.find(({ id }) => id === run.id)?.reviewPublications;
+}
+
+test("an accepted changes verdict posts a structured PR summary without a native approval", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const { remote, taskSource, reviewer } = publicationGitHub(clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime(), {
+    taskSource, reviewPublication: { reviewer },
+  });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const review = await startPublicationReview(conn, loop, batchId, first);
+  persistReport(conn, review, {
+    verdict: "changes", reviewed_sha: SHA1, findings: [{ severity: "major", title: "Handle an empty list" }],
+  });
+  loop.wake();
+  await drain();
+  assert.deepEqual(remote.writes.map((item) => item.path), ["/repos/example/tasks/issues/17/comments"]);
+  const { body } = remote.comments[0];
+  assert.match(body, /agent review/i);
+  assert.match(body, /Changes requested/);
+  assert.ok(body.includes(SHA1) && body.includes("Handle an empty list"));
+  assert.ok(!body.includes("Private work summary"));
+  assert.deepEqual(reviewStatuses(conn, review), [{ kind: "summary", text: "Published on GitHub." }]);
+  assert.deepEqual(errors, []);
+});
+
+test("GitHub approval uses the reviewer credential and exact head, then a push requires another review", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const { remote, taskSource, reviewer } = publicationGitHub(clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime(), { taskSource, reviewPublication: { reviewer } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const review = await startPublicationReview(conn, loop, batchId, first);
+  report(loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+  await drain();
+  assert.deepEqual(remote.writes.map(({ path, authorization }) => [path, authorization]), [
+    ["/repos/example/tasks/issues/17/comments", "Bearer task-credential"],
+    ["/repos/example/tasks/pulls/17/reviews", "Bearer reviewer-credential"],
+  ]);
+  assert.equal(remote.writes[1].payload.event, "APPROVE");
+  assert.equal(remote.writes[1].payload.commit_id, SHA1);
+  assert.deepEqual(reviewStatuses(conn, review), [
+    { kind: "summary", text: "Published on GitHub." }, { kind: "approval", text: "Published on GitHub." },
+  ]);
+  assert.equal(db.getCard(conn, first)?.stage, "merge", "the existing owner merge decision is still required");
+  remote.head = SHA2;
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 17, state: "open", head_sha: SHA2 });
+  await drain();
+  assert.equal(running(conn, first).base_sha, SHA2);
+  assert.equal(db.listOpenNeedsOwner(conn).some(({ kind }) => kind === "ready_to_merge"), false);
+  assert.equal(remote.reviews.length, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("a newer head discovered before the GitHub write skips the approval and starts re-review", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const { remote, taskSource, reviewer } = publicationGitHub(clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime(), { taskSource, reviewPublication: { reviewer } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const review = await startPublicationReview(conn, loop, batchId, first);
+  let completeOldPoll!: (batch: TaskSourceBatch) => void;
+  const prior = new Promise<TaskSourceBatch>((resolve) => { completeOldPoll = resolve; });
+  const projectId = db.getCard(conn, first)!.project_id;
+  const oldPoll = syncProjectTasks(conn, projectId, { readChanges: () => prior }, { at: clock.now() });
+  remote.head = SHA2;
+  report(loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+  await drain();
+  assert.equal(remote.comments.length, 1, "the summary records the accepted verdict at its reviewed commit");
+  assert.ok(remote.comments[0].body.includes(SHA1));
+  assert.equal(remote.writes.length, 1);
+  assert.equal(running(conn, first).base_sha, SHA2);
+  assert.match(reviewStatuses(conn, review)?.[1].text ?? "", /Skipped/);
+  completeOldPoll({ ...emptyTasks(), pullRequests: [{ number: 17, state: "open", headSha: SHA1 }] });
+  await assert.rejects(oldPoll, StaleTaskSyncError);
+  assert.deepEqual(errors, []);
+});
+
+test("summary-only publication and skipped or rejected native approvals leave the owner merge decision available", async (t) => {
+  for (const scenario of ["summary only", "same as author", "GitHub rejection"] as const) {
+    await t.test(scenario, async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:", { now: clock.now });
+      const { batchId, first } = fixture(conn, clock);
+      const { remote, taskSource, reviewer } = publicationGitHub(clock);
+      if (scenario === "same as author") remote.author = remote.reviewer;
+      if (scenario === "GitHub rejection") remote.status = 422;
+      const { loop, errors } = setup(conn, clock, new FakeRuntime(), {
+        taskSource, reviewPublication: { reviewer: scenario === "summary only" ? undefined : reviewer },
+      });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      const review = await startPublicationReview(conn, loop, batchId, first);
+      report(loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+      await drain();
+      const statuses = reviewStatuses(conn, review);
+      assert.deepEqual(statuses?.[0], { kind: "summary", text: "Published on GitHub." });
+      const approval = statuses?.[1]?.text ?? "";
+      if (scenario === "summary only") assert.equal(statuses?.length, 1);
+      else assert.match(approval, scenario === "same as author" ? /Skipped.*GitHub.*own pull request/ : /HTTP 422.*Check/);
+      assert.ok(db.listOpenNeedsOwner(conn).some(({ kind }) => kind === "ready_to_merge"));
+      assert.doesNotMatch(approval, /Private provider response|reviewer-credential/);
+      assert.equal(remote.reviews.length, 0);
+      assert.equal(remote.writes.length, scenario === "GitHub rejection" ? 2 : 1);
+      assert.deepEqual(errors, []);
+    });
+  }
+});
+
+test("a GitHub timeout during preflight allows the unsent artifact to retry", async (t) => {
+  for (const kind of ["summary", "approval"] as const) {
+    await t.test(kind, async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:", { now: clock.now });
+      const { batchId, first } = fixture(conn, clock);
+      const { remote, taskSource, reviewer } = publicationGitHub(clock);
+      const { loop, errors } = setup(conn, clock, new FakeRuntime(), { taskSource, reviewPublication: { reviewer }, portTimeoutMs: 10 });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      const review = await startPublicationReview(conn, loop, batchId, first);
+      remote.preflightTimeout = kind;
+      report(loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+      await drain();
+      clock.advance(10);
+      await drain();
+      assert.match(reviewStatuses(conn, review)?.find((status) => status.kind === kind)?.text ?? "", /will try again/);
+      assert.equal(kind === "summary" ? remote.comments.length : remote.reviews.length, 0);
+      remote.preflightTimeout = undefined;
+      clock.advance(10);
+      await drain();
+      assert.equal(remote.comments.length, 1);
+      assert.equal(remote.reviews.length, 1);
+      assert.deepEqual(errors, []);
+    });
+  }
+});
+
+test("a closed PR can receive its waiting approval after it reopens at the same commit", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const { remote, taskSource, reviewer } = publicationGitHub(clock);
+  const { loop, errors } = setup(conn, clock, new FakeRuntime(), { taskSource, reviewPublication: { reviewer } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const review = await startPublicationReview(conn, loop, batchId, first);
+  remote.pullClosed = true;
+  report(loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+  await drain();
+  assert.equal(remote.reviews.length, 0);
+  assert.match(reviewStatuses(conn, review)?.[1].text ?? "", /if this pull request reopens/);
+  remote.pullClosed = false;
+  clock.advance(100);
+  await drain();
+  assert.equal(remote.reviews.length, 1);
+  assert.equal(remote.reviews[0].commit_id, SHA1);
+  assert.deepEqual(errors, []);
+});
+
+test("GitHub timeouts and uncommitted delivery receipts reconcile across restart without a second write", async (t) => {
+  for (const interruption of ["summary timeout", "approval timeout", "approval crash"] as const) {
+    await t.test(interruption, async (t) => {
+      const kind = interruption.startsWith("summary") ? "summary" : "approval";
+      const crash = interruption.endsWith("crash");
+      const directory = mkdtempSync(join(tmpdir(), "review-publication-"));
+      const file = join(directory, "state.db");
+      const clock = new FakeClock();
+      const { remote, taskSource, reviewer } = publicationGitHub(clock);
+      const runtime = new FakeRuntime();
+      const options = { taskSource, reviewPublication: { reviewer }, portTimeoutMs: 10 };
+      let conn = db.openDatabase(file, { now: clock.now });
+      let engine = setup(conn, clock, runtime, {
+        ...options,
+        checkpoint: (point, row) => {
+          if (!crash || point !== "delivery_returned" || row.kind !== "review_approval") return;
+          void engine.loop.stop();
+          throw new Error("fixture interrupted after GitHub accepted the approval");
+        },
+      });
+      t.after(async () => {
+        await engine.loop.stop();
+        conn.close();
+        rmSync(directory, { force: true, recursive: true });
+      });
+      const { batchId, first } = fixture(conn, clock);
+      const review = await startPublicationReview(conn, engine.loop, batchId, first);
+      remote.timeout = crash ? undefined : kind;
+      remote.showComments = kind !== "summary";
+      remote.showReviews = kind !== "approval";
+      report(engine.loop, review, { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+      await drain();
+      if (!crash) {
+        clock.advance(10);
+        await drain();
+      }
+      assert.match(reviewStatuses(conn, review)?.find((status) => status.kind === kind)?.text ?? "",
+        crash ? /Publishing/ : /Checking GitHub/);
+      assert.equal(remote.comments.length, 1);
+      assert.equal(remote.reviews.length, 1);
+      await engine.loop.stop();
+      conn.close();
+
+      remote.showComments = true;
+      remote.showReviews = true;
+      if (kind === "approval") remote.reviews[0].state = "DISMISSED";
+      clock.advance(100);
+      conn = db.openDatabase(file, { now: clock.now });
+      if (interruption === "approval timeout") {
+        engine = setup(conn, clock, runtime, { ...options, reviewPublication: {} });
+        engine.loop.start();
+        for (let attempt = 0; attempt < 5; attempt++) {
+          await drain();
+          clock.advance(100);
+        }
+        assert.match(reviewStatuses(conn, review)?.[1].text ?? "", /Configure.*reviewer token/);
+        await engine.loop.stop();
+      }
+      engine = setup(conn, clock, runtime, options);
+      engine.loop.start();
+      await drain();
+      assert.equal(remote.writes.length, 2);
+      assert.deepEqual(reviewStatuses(conn, review), [
+        { kind: "summary", text: "Published on GitHub." }, { kind: "approval", text: "Published on GitHub." },
+      ]);
+      assert.deepEqual(engine.errors, []);
+    });
+  }
+});
 
 test("start survives a crash at each persistence and delivery boundary", async (t) => {
   const states: Record<Checkpoint, [db.OutboxState, db.RunState, number]> = {

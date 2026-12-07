@@ -201,15 +201,17 @@ const READY_OUTBOX = `item.kind NOT IN ('settings_test', 'merge') AND item.state
     AND json_extract(earlier.payload, '$.issue') = json_extract(item.payload, '$.issue')
     AND json_extract(earlier.payload, '$.label') = json_extract(item.payload, '$.label') COLLATE NOCASE
 ))`;
+const PUBLICATION_ENABLED = "(:publishReviews OR item.kind NOT IN ('review_summary', 'review_approval'))";
 
 /** Earliest pending send or reconciliation that the sender can take. */
-export function nextOutboxTime(db: Db, at: number, lane: OutboxLane | null = null): number | null {
+export function nextOutboxTime(db: Db, at: number, lane: OutboxLane | null = null, publishReviews = true): number | null {
   return one<{ next: number | null }>(db, `SELECT min(coalesce(item.next_attempt_at, :at)) AS next
-    FROM outbox AS item WHERE ${READY_OUTBOX} AND ${IN_LANE}`, { at, lane })!.next;
+    FROM outbox AS item WHERE ${READY_OUTBOX} AND ${IN_LANE} AND ${PUBLICATION_ENABLED}`, { at, lane, publishReviews: Number(publishReviews) })!.next;
 }
 
 /** Keep older actions ahead of newer ones when both are due, including actions that need reconciliation. */
-export function nextDueOutbox(db: Db, at: number, lane: OutboxLane | null = null): OutboxRow | undefined {
+export function nextDueOutbox(db: Db, at: number, lane: OutboxLane | null = null, publishReviews = true): OutboxRow | undefined {
   return one<OutboxRow>(db, `SELECT item.* FROM outbox AS item WHERE ${READY_OUTBOX} AND ${IN_LANE}
-    AND (item.next_attempt_at IS NULL OR item.next_attempt_at <= :at) ORDER BY item.id LIMIT 1`, { at, lane });
+    AND ${PUBLICATION_ENABLED} AND (item.next_attempt_at IS NULL OR item.next_attempt_at <= :at) ORDER BY item.id LIMIT 1`,
+    { at, lane, publishReviews: Number(publishReviews) });
 }
