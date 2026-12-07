@@ -1,5 +1,6 @@
 import type { Identity } from "../auth/index.ts";
 import { getInstallationId, observeCommits, readTransaction, transaction, type Db, type Synchronous } from "../db/index.ts";
+import type { Policy } from "../engine/index.ts";
 import type { LiveStatus, NowSnapshot } from "../now/contract.ts";
 import { diffSnapshots, personalizeOps, personalizeSnapshot, storeOps } from "../now/projection.ts";
 import type { Choices, SettingsSnapshot } from "../settings/contract.ts";
@@ -17,6 +18,7 @@ export function createLiveData(db: Db, options: {
   choices: Choices;
   agentLink?: AgentLink;
   githubReviewPublication?: boolean;
+  policyFor: (projectId?: number) => Policy;
 }) {
   type Publication = PublishedState & { blockedReportRelays: ReadonlySet<number> };
   const { now, timezone } = options;
@@ -25,10 +27,14 @@ export function createLiveData(db: Db, options: {
   let published: Publication = { timezone, dayStart: dayStartAt(now(), timezone), runtimes: [], blockedReportRelays: new Set() };
   let commandId: string | undefined;
 
+  function readBoard(rows: ReturnType<typeof readBoardRows>, state: Publication) {
+    return readNow(db, rows, state, options.agentLink, options.policyFor);
+  }
+
   function read(state: Publication) {
     const rows = readBoardRows(db);
     return {
-      board: readNow(db, rows, state, options.agentLink),
+      board: readBoard(rows, state),
       settings: readSettings(db, rows, state.timezone, options.choices, state.blockedReportRelays, options.githubReviewPublication),
     };
   }
@@ -79,7 +85,7 @@ export function createLiveData(db: Db, options: {
   return {
     board, settings,
     nowSnapshot(viewer: Identity) {
-      return snapshot(board, viewer, () => personalizeSnapshot(readNow(db, readBoardRows(db), published, options.agentLink), viewer.role));
+      return snapshot(board, viewer, () => personalizeSnapshot(readBoard(readBoardRows(db), published), viewer.role));
     },
     settingsSnapshot(viewer: Identity) {
       return snapshot(settings, viewer, () =>

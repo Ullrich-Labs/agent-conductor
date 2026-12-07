@@ -16,7 +16,7 @@ import { GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTa
 import { readBoardRows } from "../src/server/board-rows.ts";
 import { batchCommand } from "../src/server/now-commands.ts";
 import { readNow } from "../src/server/now-view.ts";
-import { DEFAULT_CHOICES } from "../src/server/settings-data.ts";
+import { DEFAULT_CHOICES, projectPolicy, projectRulesKey } from "../src/server/settings-data.ts";
 import { readSettings } from "../src/server/settings-view.ts";
 
 const SHA1 = "1".repeat(40);
@@ -850,6 +850,78 @@ test("E24: wrong-commit reports spend attempts and authentic stale verdicts reac
         await drain();
         assert.equal(running(conn, first).base_sha, "4".repeat(40));
       }
+      assert.deepEqual(errors, []);
+    });
+  }
+});
+
+test("a review starts with the project's reviewer model instead of the global model", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const projectId = db.getCard(conn, first)!.project_id;
+  db.setSetting(conn, projectRulesKey(projectId), {
+    parallelLimit: 1, maxFixRounds: 3, workModel: "default", reviewModel: "codex/project-reviewer",
+  }, clock.now(), null);
+  db.setCardStage(conn, first, { stage: "review", waiting_on: "agent", at: clock.now(), actor: "test" });
+  db.setCardPullRequest(conn, first, { pr_number: 1, head_sha: SHA1 });
+
+  const runtime = new FakeRuntime();
+  const models: RuntimeStart["model"][] = [];
+  runtime.onStart = (request, key) => { models.push(request.model); return runtime.create(key); };
+  const { loop, errors } = setup(conn, clock, runtime, { policy: (id, project) => {
+    const base = defaultPolicy(id);
+    base.routing.review.model = "codex/global-reviewer";
+    return projectPolicy(conn, base, project);
+  } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA1 });
+  startBatch(loop, batchId);
+  await drain();
+
+  assert.equal(running(conn, first).kind, "review");
+  assert.deepEqual(models.map((model) => model?.name), ["project-reviewer"]);
+  assert.deepEqual(errors, []);
+});
+
+test("partial project rules inherit the global reviewer for initial and replacement reviews", async (t) => {
+  for (const replacement of [false, true]) {
+    await t.test(replacement ? "replacement review" : "initial review", async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:");
+      const { batchId, first } = fixture(conn, clock);
+      const projectId = db.getCard(conn, first)!.project_id;
+      const partial = { parallelLimit: 1, maxFixRounds: 3, workModel: "default" };
+      db.setSetting(conn, projectRulesKey(projectId), replacement
+        ? { ...partial, reviewModel: "codex/project-reviewer" } : partial, clock.now(), null);
+
+      const runtime = new FakeRuntime();
+      const models: RuntimeStart["model"][] = [];
+      runtime.onStart = (request, key) => { models.push(request.model); return runtime.create(key); };
+      const { loop, errors } = setup(conn, clock, runtime, { policy: (id, project) => {
+        const base = defaultPolicy(id);
+        base.routing.review.model = "codex/global-reviewer";
+        return projectPolicy(conn, base, project);
+      } });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      startBatch(loop, batchId);
+      await drain();
+      report(loop, running(conn, first), { pr_number: 1, head_sha: SHA1, summary: "Initial work" });
+      loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA1 });
+      await drain();
+      if (replacement) {
+        report(loop, running(conn, first), { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+        await drain();
+        assert.equal(db.getCard(conn, first)?.stage, "merge");
+        db.setSetting(conn, projectRulesKey(projectId), partial, clock.now(), null);
+        loop.accept({ type: "PullRequestObserved", card_id: first, number: 1, state: "open", head_sha: SHA2 });
+        await drain();
+      }
+
+      assert.equal(models.at(-1)?.name, "global-reviewer");
+      const review = running(conn, first);
+      assert.equal(review.kind, "review");
+      assert.equal(review.base_sha, replacement ? SHA2 : SHA1);
       assert.deepEqual(errors, []);
     });
   }

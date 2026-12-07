@@ -19,21 +19,23 @@ const MANAGED = `SELECT r.card_id FROM gate_review r
 const OUTSTANDING = `SELECT g.card_id, i.project_id FROM merge_intent i
   JOIN gate_attempt g ON g.id = i.gate_attempt_id WHERE i.resolved_at IS NULL`;
 
-export function coreManagedCards(db: Db): Set<number> {
-  return new Set(all<{ card_id: number }>(db, `${MANAGED} UNION SELECT card_id FROM (${OUTSTANDING})`).map((row) => row.card_id));
-}
-
-export function mergeIntentsByProject(db: Db): Map<number, number> {
-  return new Map(all<{ project_id: number; card_id: number }>(db, OUTSTANDING).map((row) => [row.project_id, row.card_id]));
+export function coreMergeStates(db: Db) {
+  const managed = new Set(all<{ card_id: number }>(db, MANAGED).map((row) => row.card_id));
+  const intents = new Map(all<{ project_id: number; card_id: number }>(db, OUTSTANDING)
+    .map((row) => [row.project_id, row.card_id]));
+  return (cardId: number, projectId: number) => mergeState(cardId, managed.has(cardId), intents.get(projectId));
 }
 
 export function coreMergeState(db: Db, cardId: number, projectId: number) {
   const state = one<{ managed: number; intent_card_id: number | null }>(db, `SELECT
     EXISTS (SELECT 1 FROM (${MANAGED}) WHERE card_id = :cardId) AS managed,
     (SELECT card_id FROM (${OUTSTANDING}) WHERE project_id = :projectId) AS intent_card_id`, { cardId, projectId })!;
-  const ownsIntent = state.intent_card_id === cardId;
-  return { core_merge: state.managed === 1 || ownsIntent, merge_intent_open: ownsIntent,
-    merge_intent_card_id: state.intent_card_id ?? undefined };
+  return mergeState(cardId, state.managed === 1, state.intent_card_id ?? undefined);
+}
+
+function mergeState(cardId: number, managed: boolean, intentCardId: number | undefined) {
+  const ownsIntent = intentCardId === cardId;
+  return { core_merge: managed || ownsIntent, merge_intent_open: ownsIntent, merge_intent_card_id: intentCardId };
 }
 
 /** The open acknowledgment of an ungated merge on the card's attached pull request holds its dependents. */

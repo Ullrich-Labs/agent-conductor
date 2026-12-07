@@ -82,6 +82,10 @@ export class GateMergeLoop {
     this.#pollAt = Infinity;
     db.run(this.#db, `UPDATE outbox SET state = 'unknown', next_attempt_at = NULL
       WHERE kind = 'merge' AND state = 'sending'`);
+    for (const attempt of db.all<GateAttempt>(this.#db, `SELECT * FROM gate_attempt
+      WHERE invalidated_at IS NULL AND state = 'running' ORDER BY id`)) {
+      this.#recordGateOutcome(attempt, at >= attempt.deadline_at ? "timed_out" : "interrupted", at);
+    }
     if (!this.#options.ports) {
       for (const { card_id } of db.all<Action>(this.#db, ACTION)) {
         this.#wait(card_id, "merge", at);
@@ -132,7 +136,7 @@ export class GateMergeLoop {
   #expire(at: number): void {
     for (const attempt of db.all<GateAttempt>(this.#db, `SELECT * FROM gate_attempt
       WHERE invalidated_at IS NULL AND state = 'running' AND deadline_at <= :at`, { at })) {
-      this.#finishGate(attempt.id, undefined, at);
+      this.#recordGateOutcome(attempt, "timed_out", at);
     }
     const waits = db.all<{ card_id: number; cause: string }>(this.#db,
       `SELECT card_id, cause FROM core_wait w WHERE deadline_at <= :at AND (surfaced = 0 OR
@@ -439,18 +443,23 @@ export class GateMergeLoop {
     this.#runs.add(work);
   }
 
-  #finishGate(id: number, result: GateResult | undefined, at: number): void {
+  #finishGate(id: number, result: GateResult, at: number): void {
     const attempt = db.one<GateAttempt>(this.#db, "SELECT * FROM gate_attempt WHERE id = :id", { id });
     if (!attempt) return;
     const outcome = gateOutcome(attempt, result, at);
-    if (!outcome) return;
+    if (outcome) this.#recordGateOutcome(attempt, outcome, at);
+  }
+
+  #recordGateOutcome(attempt: GateAttempt, outcome: "passed" | "failed" | "timed_out" | "interrupted", at: number): void {
     const passed = outcome === "passed";
-    db.run(this.#db, "UPDATE gate_attempt SET state = :state, failure = :failure, finished_at = :at WHERE id = :id",
-      { id, at, state: passed ? "passed" : "failed", failure: passed ? null : outcome });
+    db.run(this.#db, `UPDATE gate_attempt SET state = :state, failure = :failure, finished_at = max(:at, started_at)
+      WHERE id = :id`, { id: attempt.id, at, state: passed ? "passed" : "failed",
+      failure: passed ? null : outcome === "timed_out" ? "timed_out" : "failed" });
     if (passed) this.#wait(attempt.card_id, "candidate", at);
     this.#fact(attempt.card_id, passed ? { state: "passed" } : { state: "failed", reason: outcome === "timed_out"
       ? "The full gate reached its deadline. Retry on the current candidate."
-      : "The runner did not confirm a full gate pass on the assigned commit." }, at);
+      : outcome === "interrupted" ? "The coordinator restarted before the full gate finished. Retry the interrupted gate."
+        : "The runner did not confirm a full gate pass on the assigned commit." }, at);
   }
 
   #reserveMerge(attempt: GateAttempt, at: number): void {

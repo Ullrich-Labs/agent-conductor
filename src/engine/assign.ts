@@ -41,8 +41,9 @@ export function assign(
   wants: readonly Want[],
   slots: readonly SlotInfo[],
   batches: readonly BatchLoad[],
-  policy: Policy,
+  policy: Policy | ((cardId: Id) => Policy),
 ): AssignResult {
+  const policyFor = typeof policy === "function" ? policy : () => policy;
   // One want per card, in the order of section 6.
   const seen = new Set<Id>();
   const ordered = [...wants]
@@ -129,7 +130,7 @@ export function assign(
     busy.add(slot.id);
     used.set(batch.id, used.get(batch.id)! + 1);
     grantedBatches.add(batch.id);
-    const route = policy.routing[kind];
+    const route = policyFor(cardId).routing[kind];
     const { launch_key } = plan;
     grants.push({
       type: "Granted",

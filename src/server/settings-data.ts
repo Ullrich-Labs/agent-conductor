@@ -35,8 +35,11 @@ export function projectRules(db: Db, project: ProjectRow, policy: Policy): Rules
 
 export function projectPolicy(db: Db, base: Policy, projectId?: number): Policy {
   if (projectId === undefined) return base;
-  const rules = getSettingValue<RulesDefaults>(db, projectRulesKey(projectId));
-  return rules === undefined || rules === null ? base : { ...base, max_fix_rounds: rules.maxFixRounds };
+  const rules = getSettingValue<Partial<RulesDefaults>>(db, projectRulesKey(projectId));
+  return rules === undefined || rules === null ? base : {
+    ...base, max_fix_rounds: rules.maxFixRounds ?? base.max_fix_rounds,
+    routing: { ...base.routing, review: { ...base.routing.review, model: rules.reviewModel ?? base.routing.review.model } },
+  };
 }
 
 export const DEFAULT_CHOICES: Choices = {
