@@ -54,7 +54,7 @@ function applyToSubject(
     if (pr !== null) view.pr_owner_card_id = db.findCardByPullRequest(conn, view.card.project_id, pr.number)?.id ?? null;
   }
   const result = apply(view, fact, at, current);
-  if (!recorded) {
+  if (!recorded && (fact.type !== "RefreshWait" || result.reason === "applied")) {
     // Reports are stored on their run when accepted. The audit keeps the key and disposition even for invalid reports.
     const detail = fact.type === "RunReported" ? { launch: fact.launch_key } : fact;
     db.recordEvent(conn, {

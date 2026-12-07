@@ -22,6 +22,7 @@ export type ObservedRunStatus = "active" | "idle" | "errored" | "gone";
 export type ObservedPrState = "open" | "merged" | "closed" | "missing";
 
 export type NeedsOwnerKind =
+  | "wait_overdue"
   | "ready_to_merge"
   | "run_overdue"
   | "start_unclear"

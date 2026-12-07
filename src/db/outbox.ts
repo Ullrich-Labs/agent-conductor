@@ -5,6 +5,8 @@ import { all, json, one, run, type Db } from "./connection.ts";
 import { isOpenRunState, type OutboxKind, type OutboxState } from "./enums.ts";
 import type { RunRow } from "./runs.ts";
 
+export const SETTINGS_TEST_TIMEOUT_MS = 60_000;
+
 export interface OutboxRow {
   id: number;
   kind: OutboxKind;
@@ -194,13 +196,15 @@ export function resolveLabelDelivery(db: Db, id: number, cardId: number, applied
 }
 
 // Wait for older uncertain label writes on the same issue. Other targets can keep sending.
-const READY_OUTBOX = `item.kind NOT IN ('settings_test', 'merge') AND item.state IN ('pending', 'unknown') AND (item.kind <> 'label' OR NOT EXISTS (
+export const LABEL_PREDECESSOR = `item.kind = 'label' AND EXISTS (
   SELECT 1 FROM outbox AS earlier WHERE earlier.id < item.id AND earlier.kind = 'label'
     AND (earlier.state IN ('sending', 'unknown') OR (earlier.state = 'failed' AND earlier.last_error = 'lookup_unclear'))
     AND json_extract(earlier.payload, '$.repo') = json_extract(item.payload, '$.repo') COLLATE NOCASE
     AND json_extract(earlier.payload, '$.issue') = json_extract(item.payload, '$.issue')
     AND json_extract(earlier.payload, '$.label') = json_extract(item.payload, '$.label') COLLATE NOCASE
-))`;
+)`;
+const READY_OUTBOX = `item.kind NOT IN ('settings_test', 'merge') AND item.state IN ('pending', 'unknown')
+  AND NOT (${LABEL_PREDECESSOR})`;
 const PUBLICATION_ENABLED = "(:publishReviews OR item.kind NOT IN ('review_summary', 'review_approval'))";
 
 /** Earliest pending send or reconciliation that the sender can take. */

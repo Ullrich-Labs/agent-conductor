@@ -37,6 +37,21 @@ function compareWants(a: Want, b: Want): number {
   );
 }
 
+function availableRoleSlots(slots: readonly SlotInfo[], kind: AgentKind): SlotInfo[] {
+  return slots.filter((slot) => slot.role === ROLE[kind] && slot.host_enabled);
+}
+
+function placementIssue(roleSlots: readonly SlotInfo[], excludedHost: Id | null): CannotPlace["reason"] | null {
+  if (roleSlots.length === 0) return "no_slot_of_role";
+  return roleSlots.every((slot) => slot.host_id === excludedHost) ? "only_excluded_server" : null;
+}
+
+export function canEverPlace(want: Want, slots: readonly SlotInfo[]): boolean {
+  if (!want.run) return true;
+  const { kind, exclude_host_id } = want.run;
+  return placementIssue(availableRoleSlots(slots, kind), kind === "review" ? exclude_host_id : null) === null;
+}
+
 export function assign(
   wants: readonly Want[],
   slots: readonly SlotInfo[],
@@ -94,16 +109,11 @@ export function assign(
       continue;
     }
     readyBatches.add(batch.id);
-    const role = ROLE[kind];
-    const roleSlots = slotList.filter((s) => s.role === role && s.host_enabled);
+    const roleSlots = availableRoleSlots(slotList, kind);
     const exclude = kind === "review" ? plan.exclude_host_id : null;
-    if (roleSlots.length === 0 || roleSlots.every((s) => s.host_id === exclude)) {
-      impossible.push({
-        type: "CannotPlace",
-        card_id: cardId,
-        kind,
-        reason: roleSlots.length === 0 ? "no_slot_of_role" : "only_excluded_server",
-      });
+    const issue = placementIssue(roleSlots, exclude);
+    if (issue !== null) {
+      impossible.push({ type: "CannotPlace", card_id: cardId, kind, reason: issue });
       impossibleBatches.add(batch.id);
       continue;
     }

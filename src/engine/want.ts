@@ -253,9 +253,9 @@ export function decisionHeadAvailable(view: View, kind: NeedKind, option: string
   return true;
 }
 
-/** An explicit hold can be released when there is no entry to decide. */
+/** An owner hold or a stored legacy block can be released when there is no entry to decide. */
 export function canReleaseHold(card: CardInfo, hasOpenNeed: boolean): boolean {
-  return !isFinalStage(card.stage) && !hasOpenNeed && card.owner_held === 1;
+  return !isFinalStage(card.stage) && !hasOpenNeed && (card.owner_held === 1 || card.hold === "blocked");
 }
 
 export function mergeTrainBlocker(view: View): Id | undefined {

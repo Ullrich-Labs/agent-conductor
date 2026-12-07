@@ -40,7 +40,7 @@ How the loop (task 5) uses them:
   that could move and `assign` once. Each result of `assign` is a fact and goes through `apply` like any other. A
   grant becomes a run row in state `reserved`, a slot lease and an outbox row, in one transaction.
 
-Every change of a stage, a hold or a run state therefore comes out of `apply`. Nothing else writes these fields.
+Every change of a stage, a hold or a run state therefore comes out of `apply`. The loop tracks advisory deadlines without changing these fields. See [Waits and deadlines](waits-and-deadlines.md).
 
 Rules for all four functions:
 

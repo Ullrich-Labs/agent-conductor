@@ -147,7 +147,7 @@ async function drain(): Promise<void> {
 }
 
 function setup(t: TestContext, opts: {
-  cards?: number; parallelLimit?: number; file?: boolean; safetyIntervalMs?: number;
+  cards?: number; parallelLimit?: number; file?: boolean; safetyIntervalMs?: number; waitTimeoutMs?: number;
   admission?: GitHubAdmission;
   checkpoint?: LoopOptions["checkpoint"];
   runtime?: LoopOptions["runtime"];
@@ -169,14 +169,14 @@ function setup(t: TestContext, opts: {
       url: `https://github.com/example/tasks/issues/${n}` }, clock.now(), "test");
     db.addCardToBatch(conn, { batch_id: batch, card_id: card, position: n }, clock.now());
     db.setCardStage(conn, card, { stage: "review", waiting_on: "agent", at: clock.now(), actor: "test" });
-    db.setCardPullRequest(conn, card, { pr_number: n, head_sha: github.heads.get(n)! });
-    updateCardTaskPullRequest(conn, card, JSON.stringify([n, "open", github.heads.get(n)!]));
+    db.setCardPullRequest(conn, card, { pr_number: n, head_sha: github.heads.get(n) ?? H1 });
+    updateCardTaskPullRequest(conn, card, JSON.stringify([n, "open", github.heads.get(n) ?? H1]));
   }
   db.setBatchState(conn, batch, "running", clock.now());
   function engineOptions(withPipeline = true): Omit<LoopOptions, "db"> {
     const taskSource = typeof opts.taskSource === "function" ? opts.taskSource(conn) : opts.taskSource;
     return { clock, runtime: opts.runtime ?? new FakeAgentRuntime(), retryBaseMs: 10, safetyIntervalMs: opts.safetyIntervalMs ?? 1_000,
-      portTimeoutMs: 100, corePipeline: withPipeline ? { github: opts.admission ?? github, runner, gateTimeoutMs: 90, waitTimeoutMs: 50 } : undefined,
+      portTimeoutMs: 100, corePipeline: withPipeline ? { github: opts.admission ?? github, runner, gateTimeoutMs: 90, waitTimeoutMs: opts.waitTimeoutMs ?? 50 } : undefined,
       checkpoint: opts.checkpoint, taskSource, reviewPublication: opts.reviewPublication,
       onError: (error) => { errors.push(error); },
     };
@@ -503,9 +503,7 @@ test("G3 gate replacement waits for rejected cleanup and surfaces a hung runner"
       rejectCleanup(new Error("Runner stopped"));
       await drain();
       if (cleanup === "hangs") {
-        assert.equal(f.runner.jobs.length, 1, "settlement preserves the owner action after the deadline");
-        f.decide("gate_failed", "retry_gate");
-        await f.tick();
+        assert.equal(f.needs("gate_failed").length, 0, "cleanup recovery clears the expired wait");
       }
       assert.equal(f.runner.jobs.length, 2);
       assert.equal(f.runner.jobs[1]!.attempt.base_sha, f.github.bases.get("main"));
@@ -2084,6 +2082,232 @@ test("M5 an unfinished front card without progress gets one deadline and blocks 
   assert.deepEqual(f.errors, []);
 });
 
+test("a train detects prerequisite cycles through a later gate or merge", async (t) => {
+  const interval = 10 * 60_000;
+  for (const [cards, finalStage] of [[2, "gate"], [2, "merge"], [3, "merge"], [4, "merge"]] as const) {
+    await t.test(`${cards} cards ending at ${finalStage}`, async (t) => {
+      const f = setup(t, { cards, file: true, waitTimeoutMs: interval });
+      f.github.heads.set(cards, db.getCard(f.conn, cards)!.head_sha!);
+      f.github.readable.add(cards);
+      for (let id = 1; id < cards; id++) {
+        db.setCardStage(f.conn, id, { stage: "up_next", waiting_on: "dependency", at: f.clock.now(), actor: "test" });
+        db.addDependency(f.conn, id, id + 1, f.clock.now());
+      }
+      if (finalStage === "gate") f.github.readable.delete(cards);
+      f.approve(cards);
+      await f.start();
+      if (finalStage === "merge") {
+        f.runner.pass(0);
+        await drain();
+      }
+      assert.equal(f.stage(cards), finalStage);
+      if (cards === 2) {
+        // A follower's owner entry must not count as independence from the card ahead of it.
+        f.loop.accept({ type: "ProcessingFailed", item: "observation", card_id: cards });
+        await drain();
+      }
+      assert.equal(f.needs("train_stalled").length, 0);
+      await f.restart(interval - 1);
+      assert.equal(f.needs("train_stalled").length, 0, "the original deadline survives restart");
+      for (let pass = 0; pass < 6; pass++) await f.tick(pass === 0 ? 1 : interval);
+
+      const now = personalizeSnapshot(readNow(f.conn, readBoardRows(f.conn),
+        { timezone: "UTC", dayStart: 0, runtimes: [] }), "operator");
+      const trainNeeds = cards === 2 ? now.needs.filter(({ kind }) => kind === "train_stalled") : now.needs;
+      assert.deepEqual(trainNeeds.map(({ kind, cardId }) => [kind, cardId]), [["train_stalled", 1]]);
+      const [entry] = trainNeeds;
+      assert.match(entry!.summary, /prerequisite cycle/i);
+      assert.deepEqual(entry!.options.map(({ id }) => id), ["check_train", "hold", "drop"]);
+      await f.restart(interval);
+      assert.deepEqual(f.needs("train_stalled").map(({ id }) => id), [entry!.id]);
+      assert.equal(f.intentCount(), 0);
+      assert.equal(f.github.calls.length, 0);
+      assert.deepEqual(f.errors, []);
+    });
+  }
+});
+
+test("a train follows a transitive prerequisite to the end of the chain", async (t) => {
+  const interval = 10 * 60_000;
+  for (const leaf of ["running", "owner decision", "unselected"] as const) {
+    await t.test(leaf, async (t) => {
+      const f = setup(t, { cards: 3, waitTimeoutMs: interval });
+      for (const id of [1, 2]) {
+        db.setCardStage(f.conn, id, { stage: "up_next", waiting_on: "dependency", at: f.clock.now(), actor: "test" });
+      }
+      const project = db.getCard(f.conn, 1)!.project_id;
+      const prerequisite = db.insertCard(f.conn, { project_id: project, source_key: "4", title: "Task 4",
+        url: "https://github.com/example/tasks/issues/4" }, f.clock.now(), "test");
+      db.addDependency(f.conn, 1, 2, f.clock.now());
+      db.addDependency(f.conn, 2, prerequisite, f.clock.now());
+      if (leaf === "running") {
+        const worker = db.insertHost(f.conn, { name: "worker" }, f.clock.now(), null);
+        db.addSlot(f.conn, worker, "worker", f.clock.now(), null);
+        const upstream = db.insertBatch(f.conn, { project_id: project, name: "Prerequisite" }, f.clock.now());
+        db.addCardToBatch(f.conn, { batch_id: upstream, card_id: prerequisite }, f.clock.now());
+        db.setBatchState(f.conn, upstream, "running", f.clock.now());
+      } else if (leaf === "owner decision") {
+        f.loop.accept({ type: "ProcessingFailed", item: "observation", card_id: prerequisite });
+      }
+      f.approve(3);
+      await f.start();
+      f.runner.pass(0);
+      await drain();
+      for (let pass = 0; pass < 6; pass++) await f.tick(interval);
+      const entries = () => db.listOpenNeedsOwner(f.conn).map(({ kind, card_id }) => [kind, card_id]);
+      if (leaf === "running") {
+        assert.deepEqual(entries(), []);
+        const run = db.getOpenRun(f.conn, prerequisite);
+        assert.equal(run?.state, "running");
+        await f.tick(run!.deadline_at! - f.clock.now());
+        assert.deepEqual(entries(), [["run_overdue", prerequisite]]);
+      } else if (leaf === "owner decision") {
+        assert.deepEqual(entries(), [["processing_failed", prerequisite]]);
+      } else {
+        assert.deepEqual(entries(), [["train_stalled", 1]]);
+      }
+      assert.equal(f.github.calls.length, 0);
+      assert.deepEqual(f.errors, []);
+    });
+  }
+});
+
+function moveToRunningBatch(f: ReturnType<typeof setup>, ...cards: number[]): number {
+  const project = db.getCard(f.conn, cards[0]!)!.project_id;
+  const batch = db.insertBatch(f.conn, { project_id: project, name: "Other batch" }, f.clock.now());
+  for (const card of cards) {
+    db.setBatchCardState(f.conn, db.getOpenMembership(f.conn, card)!.id, "removed");
+    db.addCardToBatch(f.conn, { batch_id: batch, card_id: card }, f.clock.now());
+  }
+  db.setBatchState(f.conn, batch, "running", f.clock.now());
+  return batch;
+}
+
+function unselectedTask(f: ReturnType<typeof setup>, number: number): number {
+  return db.insertCard(f.conn, { project_id: db.getCard(f.conn, 1)!.project_id,
+    source_key: `${number}`, title: `Task ${number}`, url: `https://github.com/example/tasks/issues/${number}` },
+  f.clock.now(), "test");
+}
+
+function waitForDependency(f: ReturnType<typeof setup>, card: number, prerequisite: number): void {
+  db.setCardStage(f.conn, card, { stage: "up_next", waiting_on: "dependency", at: f.clock.now(), actor: "test" });
+  db.addDependency(f.conn, card, prerequisite, f.clock.now());
+}
+
+test("a shared 20,000-card prerequisite chain leaves an unrelated gate and deadline live", async (t) => {
+  const f = setup(t, { cards: 7 });
+  moveToRunningBatch(f, 3);
+  moveToRunningBatch(f, 4, 5);
+  moveToRunningBatch(f, 6, 7);
+  const length = 20_000;
+  db.transaction(f.conn, () => {
+    let prerequisite = unselectedTask(f, 8);
+    for (const front of [1, 4, 6]) waitForDependency(f, front, prerequisite);
+    for (let number = 9; number <= length + 6; number++) {
+      const next = unselectedTask(f, number);
+      db.addDependency(f.conn, prerequisite, next, f.clock.now());
+      prerequisite = next;
+    }
+  });
+  for (const card of [2, 3, 5, 7]) f.approve(card);
+  const started = process.cpuUsage();
+  await f.start();
+  await f.tick(50);
+  assert.deepEqual(f.needs("train_stalled").map(({ card_id }) => card_id), [1, 4, 6]);
+  const unrelatedGate = f.attempts(3)[0]!;
+  assert.equal(unrelatedGate.state, "running");
+  await f.tick(unrelatedGate.deadline_at - f.clock.now());
+  assert.deepEqual(f.needs("gate_failed").map(({ card_id }) => card_id), [2, 3]);
+  const { user, system } = process.cpuUsage(started);
+  assert.ok(user + system < 3_000_000, "the coordinator processes the shared chain within three CPU seconds");
+  assert.deepEqual(f.errors, []);
+});
+
+test("a train evaluation error leaves the other batch's gate and deadline live", async (t) => {
+  const f = setup(t, { cards: 3 });
+  moveToRunningBatch(f, 3);
+  const blockedBatch = db.getOpenMembership(f.conn, 1)!.batch_id;
+  waitForDependency(f, 1, unselectedTask(f, 4));
+  f.approve(2);
+  f.approve(3);
+  f.conn.exec(`CREATE TEMP TRIGGER fail_train_wait BEFORE INSERT ON core_wait
+    WHEN NEW.card_id = 1 AND NEW.cause LIKE 'train:%'
+    BEGIN SELECT RAISE(ABORT, 'train evaluation failed'); END`);
+  f.loop.start();
+  await drain();
+  assert.deepEqual(f.needs("processing_failed").map(({ batch_id }) => batch_id), [blockedBatch]);
+  const unrelatedGate = f.attempts(3)[0]!;
+  assert.equal(unrelatedGate.state, "running");
+  await f.tick(unrelatedGate.deadline_at - f.clock.now());
+  assert.ok(f.needs("gate_failed").some(({ card_id }) => card_id === 3));
+  assert.deepEqual(f.needs("processing_failed").map(({ batch_id }) => batch_id), [blockedBatch]);
+  assert.ok(f.errors.some((error) => error instanceof Error && /train evaluation failed/.test(error.message)));
+});
+
+test("a train shares a live gate deadline through a prerequisite in another batch", async (t) => {
+  const f = setup(t, { cards: 4 });
+  moveToRunningBatch(f, 3);
+  moveToRunningBatch(f, 4);
+  waitForDependency(f, 1, 3);
+  waitForDependency(f, 3, 4);
+  f.github.heads.set(4, H1);
+  f.github.readable.add(4);
+  f.approve(2);
+  f.approve(4);
+  await f.start();
+  const gate = f.attempts(4)[0]!;
+  await f.tick(50);
+  assert.equal(f.attempts(4)[0]!.state, "running");
+  assert.ok(f.clock.now() < gate.deadline_at);
+  assert.deepEqual(f.needs("train_stalled"), []);
+  await f.tick(gate.deadline_at - f.clock.now());
+  assert.ok(f.needs("gate_failed").some(({ card_id }) => card_id === 4));
+  assert.deepEqual(f.needs("train_stalled"), []);
+});
+
+test("a held prerequisite with its own dependency supplies the train's owner action", async (t) => {
+  const f = setup(t, { cards: 3 });
+  waitForDependency(f, 1, 2);
+  waitForDependency(f, 2, unselectedTask(f, 4));
+  db.setCardHold(f.conn, 2, { hold: "blocked", owner_held: 1, reason: "held by the owner", at: f.clock.now(), actor: "test" });
+  f.approve(3);
+  await f.start();
+  await f.tick(50);
+  const now = personalizeSnapshot(readNow(f.conn, readBoardRows(f.conn),
+    { timezone: "UTC", dayStart: 0, runtimes: [] }), "operator");
+  assert.deepEqual(now.needs.map(({ kind, cardId }) => [kind, cardId]), [["wait_overdue", 2]]);
+  assert.ok(now.needs[0]!.options.some(({ id }) => id === "release_hold"));
+  assert.deepEqual(f.errors, []);
+});
+
+test("breaking a train cycle refreshes the existing entry when a prerequisite remains", async (t) => {
+  const f = setup(t, { cards: 2 });
+  waitForDependency(f, 1, 2);
+  db.addDependency(f.conn, 1, unselectedTask(f, 3), f.clock.now());
+  f.approve(2);
+  await f.start();
+  await f.tick(50);
+  const original = f.needs("train_stalled")[0]!;
+  assert.match(original.reason, /prerequisite cycle/i);
+  const wait = () => db.one<{ cause: string; deadline_at: number }>(f.conn,
+    "SELECT cause, deadline_at FROM core_wait WHERE card_id = 1")!;
+  const deadline = wait().deadline_at;
+  // Exercise stale action metadata on the same entry.
+  db.run(f.conn, `UPDATE needs_owner SET options = '["hold"]', recommended_action = 'hold' WHERE id = :id`,
+    { id: original.id });
+  db.waiveDependency(f.conn, 1, 2, f.clock.now());
+  await f.tick();
+  assert.deepEqual({ ...wait() }, { cause: "train:dependency open", deadline_at: deadline });
+  const [entry] = f.needs("train_stalled");
+  assert.equal(entry!.id, original.id);
+  assert.equal(entry!.opened_at, original.opened_at);
+  assert.equal(entry!.acknowledged_at, original.acknowledged_at);
+  assert.equal(entry!.reason, "This card blocks the merge train while it waits on dependency open.");
+  assert.deepEqual(JSON.parse(entry!.options!), ["check_train", "hold", "drop"]);
+  assert.equal(entry!.recommended_action, "check_train");
+  assert.deepEqual(f.errors, []);
+});
+
 test("M5 ordinary scheduling waits do not stall a merge train", async (t) => {
   for (const reason of ["held", "no_free_slot", "batch_limit"] as const) {
     await t.test(reason, async (t) => {
@@ -2356,7 +2580,7 @@ test("M5 each blocked merge train offers an owner action again if a check cannot
 
       await f.restart();
       assert.equal(f.needs("ready_to_merge").length, 0);
-      f.decide("gate_failed", "retry_gate");
+      assert.equal(f.needs("gate_failed").length, 0, "restored ports clear the unavailable-runner wait");
       await drain();
       await f.tick();
       assert.equal(f.runner.jobs[1]?.attempt.head_sha, H2);

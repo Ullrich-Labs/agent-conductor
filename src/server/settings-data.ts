@@ -54,7 +54,7 @@ export interface TestRequest {
   pairing?: { by: number; reason: "initial_pairing" | "replace_identity"; issuer: string; expectedIdentity?: string };
 }
 
-export const TEST_TIMEOUT_MS = 60_000;
+export { SETTINGS_TEST_TIMEOUT_MS as TEST_TIMEOUT_MS } from "../db/outbox.ts";
 
 const TEST_MESSAGES = {
   passed: "The check passed.",

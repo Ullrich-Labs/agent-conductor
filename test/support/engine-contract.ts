@@ -399,6 +399,7 @@ function fromEngineChange(change: E.Change, needKinds: ReadonlyMap<number, E.Nee
     case "cancel_retry":
     case "gate_review":
     case "core_retry":
+    case "need_acknowledge":
       // The slice 1 contract does not model these stored effects.
       return [];
     case "card_stage":

@@ -1,8 +1,8 @@
 import { all, one, type Db } from "./connection.ts";
 import type { GateAttempt } from "../engine/gate.ts";
 
-export function currentGate(db: Db, cardId: number): GateAttempt | undefined {
-  return one<GateAttempt>(db, "SELECT * FROM gate_attempt WHERE card_id = :cardId AND invalidated_at IS NULL", { cardId });
+export function currentGate(db: Db, cardId: number) {
+  return one<GateAttempt & { failure: "failed" | "timed_out" | null }>(db, "SELECT * FROM gate_attempt WHERE card_id = :cardId AND invalidated_at IS NULL", { cardId });
 }
 
 /** A displaced capture can void the approval that existed when its request started. */
@@ -53,9 +53,21 @@ export function pendingExternalMergeAcks(db: Db, dependentCardId: number | null 
     ))`, { dependentCardId }).map(({ card_id }) => card_id));
 }
 
+const waitHasNoEntry = `w.deadline_at IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM needs_owner n WHERE n.card_id = w.card_id AND n.resolved_at IS NULL
+    AND ((w.cause LIKE 'train:%' AND n.kind = 'train_stalled') OR
+      (w.cause = 'merge' AND n.kind = 'merge_wait') OR
+      (w.cause = 'candidate' AND n.kind IN ('merge_wait', 'gate_failed')))
+)`;
+
+export function expiredCoreWaits(db: Db, at: number) {
+  return all<{ card_id: number; cause: string }>(db, `SELECT w.card_id, w.cause FROM core_wait w
+    WHERE w.deadline_at <= :at AND ${waitHasNoEntry}`, { at });
+}
+
 export function coreDeadlines(db: Db): Map<number, number> {
   const rows = all<{ card_id: number; deadline_at: number }>(db, `
-    SELECT w.card_id, w.deadline_at FROM core_wait w WHERE w.surfaced = 0 AND w.deadline_at IS NOT NULL
+    SELECT w.card_id, w.deadline_at FROM core_wait w WHERE ${waitHasNoEntry}
     UNION ALL SELECT g.card_id, g.deadline_at FROM gate_attempt g WHERE g.invalidated_at IS NULL AND g.state = 'running'
     ORDER BY deadline_at DESC`);
   return new Map(rows.map((row) => [row.card_id, row.deadline_at]));

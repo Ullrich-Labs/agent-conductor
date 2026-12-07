@@ -318,6 +318,8 @@ export class World {
       case "CorePipeline":
       case "Granted":
       case "CannotPlace":
+      case "PlacementRestored":
+      case "RefreshWait":
         return this.cardView(fact.card_id);
       case "HostChanged":
         return this.emptyView();
@@ -524,6 +526,9 @@ export class World {
             run_id: c.run_id ?? null,
             dependency_ids: c.dependency_ids ?? null,
           });
+          break;
+        case "need_acknowledge":
+          this.needs.get(c.need_id)!.acknowledged_at = c.at;
           break;
         case "need_resolve": {
           const need = this.needs.get(c.need_id)!;

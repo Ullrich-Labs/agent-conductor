@@ -32,7 +32,7 @@ const TABLES = [
   "audit", "batch", "batch_card", "card", "card_dependency", "core_wait", "engine_loop_owner", "event", "gate_attempt", "gate_review",
   "host", "host_slot", "merge_intent", "merge_observation", "needs_owner",
   "outbox", "owner_action", "project", "review_finding", "run", "run_observation", "run_transition", "schema_migration", "secret",
-  "session", "setting", "slot_lease", "stage_interval", "user",
+  "session", "setting", "slot_lease", "stage_interval", "user", "wait_deadline",
 ];
 
 function tempDir(t: TestContext): string {
@@ -85,6 +85,7 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 18, name: "review-publication", applied_at: 1000 },
     { version: 19, name: "gate-and-merge", applied_at: 1000 },
     { version: 20, name: "rest-merge-evidence", applied_at: 1000 },
+    { version: 21, name: "wait-deadlines", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
@@ -179,6 +180,7 @@ test("agent reports upgrade a database with the main branch's blocked dependency
     { version: 18, name: "review-publication", applied_at: 2 },
     { version: 19, name: "gate-and-merge", applied_at: 2 },
     { version: 20, name: "rest-merge-evidence", applied_at: 2 },
+    { version: 21, name: "wait-deadlines", applied_at: 2 },
   ]);
   assert.equal(getRun(upgraded, 1)?.result, JSON.stringify({ summary: "Existing result" }));
   assert.equal(getRun(upgraded, 1)?.report_applied_at, null);
@@ -212,6 +214,30 @@ test("review publication preserves existing outbox delivery state and its owner 
   healthy(upgraded);
 });
 
+test("wait migration permits fresh label delivery review while keeping the resolved decision", (t) => {
+  const file = join(tempDir(t), "app.db");
+  const previous = openDatabase(file, { migrations: MIGRATIONS.slice(0, 20) });
+  rawFixture(previous);
+  previous.exec(`
+    INSERT INTO outbox (id, kind, dedupe_key, payload, created_at, card_id, state)
+      VALUES (17, 'label', 'prior-label', '{}', 5, 1, 'failed');
+    INSERT INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at, outbox_id, resolved_at, resolution)
+      VALUES (1, 'label_delivery_unclear', 'Prior review', 1, 5, 5, 17, 6, 'acknowledge');
+  `);
+  previous.close();
+  const upgraded = openDatabase(file);
+  t.after(() => upgraded.close());
+  upgraded.exec(`
+    INSERT INTO event (at, kind, actor, card_id) VALUES (7, 'need.opened', 'engine', 1);
+    INSERT INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at, outbox_id)
+      VALUES (1, 'label_delivery_unclear', 'Fresh review', last_insert_rowid(), 7, 7, 17);
+  `);
+  assert.deepEqual(rows(upgraded, "SELECT outbox_id, resolved_at FROM needs_owner ORDER BY id"), [
+    { outbox_id: 17, resolved_at: 6 }, { outbox_id: 17, resolved_at: null },
+  ]);
+  healthy(upgraded);
+});
+
 test("gate and merge upgrades review publication without changing queued artifacts", (t) => {
   const file = join(tempDir(t), "app.db");
   const previous = openDatabase(file, { migrations: MIGRATIONS.slice(0, 18), now: () => 1 });
@@ -230,6 +256,7 @@ test("gate and merge upgrades review publication without changing queued artifac
     { version: 18, name: "review-publication", applied_at: 1 },
     { version: 19, name: "gate-and-merge", applied_at: 2 },
     { version: 20, name: "rest-merge-evidence", applied_at: 2 },
+    { version: 21, name: "wait-deadlines", applied_at: 2 },
   ]);
   assert.deepEqual(rows(upgraded, "SELECT * FROM outbox ORDER BY id"), publications);
   healthy(upgraded);

@@ -28,6 +28,7 @@ export function defaultPolicy(installationId: string): Policy {
 
 /** Option ids per entry kind, recommended first (now-screen-data.md section 4.3). */
 export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
+  wait_overdue: ["dismiss", "acknowledge", "add_to_new_batch", "start_batch", "resume_batch", "release_hold", "change_settings", "view_issue", "view_dependency", "view_pull_request", "view_batches", "retry_delivery", "check_delivery", "confirm_delivery", "skip_delivery"],
   gate_failed: ["retry_gate", "hold", "drop"],
   merge_wait: ["check_merge", "hold", "drop"],
   merge_conflict: ["acknowledge", "check_merge", "drop"],
@@ -36,7 +37,7 @@ export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
   run_overdue: ["wait_longer", "cancel_retry", "cancel_hold"],
   start_unclear: ["look_again", "confirm_missing", "hold"],
   cancel_unclear: ["look_again", "treat_as_gone"],
-  host_unhealthy: [],
+  host_unhealthy: ["change_settings"],
   fix_not_published: ["check_publication", "rerun_fix", "hold", "review_current_head"],
   pr_not_observed: ["check_publication", "rerun_work", "hold", "review_current_head"],
   review_head_churn: ["retry_review", "hold"],
@@ -46,10 +47,10 @@ export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
   pr_closed: ["drop", "continue_new_pr"],
   blocked: ["remove_dependency", "drop"],
   cannot_place: ["change_settings", "hold"],
-  batch_stuck: [],
+  batch_stuck: ["check_batch", "stop_batch"],
   awaiting_pr: ["open_pr_on_github", "drop"],
   task_closed: ["wait_for_pr", "drop"],
-  task_issue_access: [],
+  task_issue_access: ["view_issue", "change_settings", "acknowledge"],
   delivery_unclear: ["acknowledge"],
   label_delivery_unclear: ["label_applied", "label_not_applied"],
   report_application_failed: ["acknowledge"],
@@ -57,7 +58,7 @@ export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
 };
 
 /** Options that are links in the screen; deciding them is refused. */
-export const LINK_OPTIONS: readonly string[] = ["merge_on_github", "change_settings", "open_pr_on_github"];
+export const LINK_OPTIONS: readonly string[] = ["merge_on_github", "change_settings", "open_pr_on_github", "view_issue", "view_dependency", "view_pull_request", "view_batches"];
 
 /** Resolutions that allow one more try of a kind beyond `max_attempts`. */
 export const ATTEMPT_GRANTS: readonly (readonly [NeedKind, string])[] = [
@@ -71,4 +72,9 @@ export const ATTEMPT_GRANTS: readonly (readonly [NeedKind, string])[] = [
 /** The launch key of an attempt; the same format as `launchKey` in src/db/runs.ts. */
 export function launchKey(installationId: string, cardId: number, kind: AgentKind, attempt: number): string {
   return `${installationId}:card-${cardId}:${kind}:${attempt}`;
+}
+
+/** These entries report a cause without changing which work can proceed. */
+export function advisoryNeed(kind: string): boolean {
+  return kind === "wait_overdue" || kind === "host_unhealthy";
 }

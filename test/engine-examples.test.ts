@@ -665,7 +665,7 @@ test("section 5: every 'needs you' entry kind opens with recommended option firs
   assert.ok(apply(vCp, { type: "HostChanged", host_id: 1, enabled: true }, T0, POLICY).changes.some((c) => c.type === "need_resolve" && c.need_id === 10 && c.resolution === "host_enabled"));
 
   // 11. batch_stuck
-  assert.deepEqual(NEED_OPTIONS.batch_stuck, []);
+  assert.deepEqual(NEED_OPTIONS.batch_stuck, ["check_batch", "stop_batch"]);
   const vBatch = mkView({ card: null, membership: null });
   const stuck = apply(vBatch, { type: "BatchStuck", batch_id: 1, cards: [{ card_id: 1, reason: "dependency_open" }] }, T0, POLICY);
   assert.ok(stuck.changes.some((c) => c.type === "need_open" && c.kind === "batch_stuck" && c.batch_id === 1 && c.card_id === null));

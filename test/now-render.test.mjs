@@ -38,7 +38,7 @@ test("edge states show on the board", () => {
   assert.equal(count(html, /class="card warn"/g), s.cards.filter((c) => c.tone === "warn").length);
   assert.ok(html.includes(`<span class="badge">held</span>`), "a held card");
   assert.ok(html.includes(`class="stuck"`), "batch_stuck lists its cards");
-  assert.ok(html.includes("No action in this slice"), "batch_stuck has no options");
+  assert.ok(html.includes("Check the batch again"), "batch_stuck offers a recovery action");
   assert.ok(html.includes(`data-option="send_back" data-note="1"`), "an option that needs a note");
   assert.ok(/<a class="btn sm pri" href="https:\/\/github\.com\/example\/shop-web\/pull\/\d+"/.test(html), "a link option");
   assert.ok(html.includes("T3 Code degraded"), "runtime health in the header");

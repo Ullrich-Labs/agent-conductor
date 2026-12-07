@@ -5,6 +5,7 @@ import {
 } from "../db/index.ts";
 import { defaultPolicy, NEED_OPTIONS, type BatchInfo, type NeedInfo, type NeedKind, type Policy, type SlotInfo, type View } from "../engine/index.ts";
 import { coreDeadlines, coreMergeStates, pendingExternalMergeAcks } from "../db/gate.ts";
+import { advisoryNeed } from "../engine/policy.ts";
 import { withStartReportEvidence } from "../loop/view.ts";
 
 interface Dependency {
@@ -29,7 +30,9 @@ const byId = <T extends { id: number }>(rows: readonly T[]) => new Map(rows.map(
 export function needInfo(row: NeedsOwnerRow): NeedInfo & Pick<NeedsOwnerRow, "opened_at" | "reason"> {
   const kind = row.kind as NeedKind;
   const known = Object.hasOwn(NEED_OPTIONS, kind) ? NEED_OPTIONS[kind] : [];
-  const stored: unknown = row.options === null ? known : JSON.parse(row.options);
+  const saved: unknown = row.options === null ? null : JSON.parse(row.options);
+  const stored = saved === null || (Array.isArray(saved) && saved.length === 0 &&
+    ["batch_stuck", "host_unhealthy", "task_issue_access"].includes(kind)) ? known : saved;
   const options = Array.isArray(stored) ? stored.filter((id): id is string => known.includes(id)) : [];
   if (row.recommended_action && options.includes(row.recommended_action)) {
     options.splice(options.indexOf(row.recommended_action), 1);
@@ -64,12 +67,18 @@ export function readBoardRows(db: Db) {
   const mergeStateFor = coreMergeStates(db);
   const pendingMergeAcks = pendingExternalMergeAcks(db);
   const deadlines = coreDeadlines(db);
+  const waiting = all<{ card_id: number; deadline_at: number }>(db, `SELECT c.id AS card_id, min(w.deadline_at) AS deadline_at
+    FROM wait_deadline w LEFT JOIN batch_card m ON m.batch_id = w.batch_id AND m.state IN ('queued', 'active')
+    JOIN card c ON c.id = coalesce(w.card_id, m.card_id) WHERE w.deadline_at IS NOT NULL AND w.key GLOB 'schedule:*' GROUP BY c.id`);
+  for (const { card_id, deadline_at } of waiting) {
+    deadlines.set(card_id, Math.min(deadlines.get(card_id) ?? Infinity, deadline_at));
+  }
   const runs = all<RunRow>(db, "SELECT * FROM run ORDER BY id").map(withStartReportEvidence);
   const runsByCard = group(runs, (r) => r.card_id);
   const findings = group(all<ReviewFindingRow>(db, "SELECT * FROM review_finding ORDER BY id"), (f) => f.run_id);
   const needs = all<NeedsOwnerRow>(db, "SELECT * FROM needs_owner ORDER BY id").map(needInfo);
-  const cardNeeds = group(needs.filter((row) => row.card_id !== null), (row) => row.card_id!);
-  const batchNeeds = group(needs.filter((row) => row.batch_id !== null), (row) => row.batch_id!);
+  const cardNeeds = group(needs.filter((row) => !advisoryNeed(row.kind) && row.card_id !== null), (row) => row.card_id!);
+  const batchNeeds = group(needs.filter((row) => !advisoryNeed(row.kind) && row.batch_id !== null), (row) => row.batch_id!);
   const intervals = group(all<StageIntervalRow>(db, "SELECT * FROM stage_interval ORDER BY id"), (row) => row.card_id);
   const deps = group(all<Dependency>(db, "SELECT card_id, depends_on_card_id, waived_at FROM card_dependency ORDER BY id"), (row) => row.card_id);
   const batches = all<BatchRow>(db, "SELECT * FROM batch ORDER BY id");

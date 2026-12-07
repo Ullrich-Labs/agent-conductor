@@ -78,6 +78,11 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
         }, change.at);
         break;
       }
+      case "need_acknowledge":
+        execute(db, `UPDATE needs_owner SET acknowledged_at = :at
+          WHERE id = :id AND kind = 'task_issue_access' AND resolved_at IS NULL AND acknowledged_at IS NULL`,
+        { id: change.need_id, at: change.at });
+        break;
       case "need_resolve": {
         if (!resolveNeedsOwner(db, change.need_id, change)) break;
         if (change.owner_decision) {

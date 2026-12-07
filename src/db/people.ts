@@ -15,6 +15,7 @@ export interface NeedsOwnerRow {
   resolved_at: number | null;
   resolution: string | null;
   resolved_by: number | null;
+  acknowledged_at: number | null;
   created_at: number;
   /** The run the entry is about (rule 22), or null. */
   run_id: number | null;
@@ -36,8 +37,8 @@ export interface OwnerActionRow {
 
 export type NeedsOwnerSubject = { card_id: number; batch_id?: never } | { batch_id: number; card_id?: never };
 
-export type NewNeedsOwner = NeedsOwnerSubject & {
-  kind: string;
+export type NewNeedsOwner = (NeedsOwnerSubject & { kind: string } |
+  { kind: "wait_overdue"; card_id?: never; batch_id?: never }) & {
   reason: string;
   recommended_action?: string | null;
   options?: unknown;
@@ -50,7 +51,7 @@ export type NewNeedsOwner = NeedsOwnerSubject & {
   outbox_id?: number | null;
 };
 
-/** Opens a "needs you" entry for a card or a batch. */
+/** Opens a "needs you" entry for a card, batch, or integration. */
 export function openNeedsOwner(db: Db, entry: NewNeedsOwner, at: number): number {
   return insert(
     db,
@@ -72,6 +73,14 @@ export function openNeedsOwner(db: Db, entry: NewNeedsOwner, at: number): number
       at,
     },
   );
+}
+
+/** Refreshes an open entry in place, preserving its lifecycle and notification identity. */
+export function refreshNeedsOwner(db: Db, id: number, reason: string, options: readonly string[], recommended: string | null): void {
+  run(db, `UPDATE needs_owner SET reason = :reason, options = :options, recommended_action = :recommended
+    WHERE id = :id AND resolved_at IS NULL
+      AND (reason IS NOT :reason OR options IS NOT :options OR recommended_action IS NOT :recommended)`,
+  { id, reason, options: JSON.stringify(options), recommended });
 }
 
 /** Resolves an open entry. Returns false if it was already resolved. */

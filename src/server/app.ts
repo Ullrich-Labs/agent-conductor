@@ -5,6 +5,7 @@ import { createAuthenticatedHandler, createKeyStore, readJson, sendJson, type Ht
 import { RequestError, sendAsset } from "../auth/http.ts";
 import { all, getSecretRevision, getSettingValue, type Db, type Synchronous } from "../db/index.ts";
 import { EngineLoop, LoopLeaseBusy, systemClock, type Clock, type CorePipelinePorts, type LoopOptions } from "../loop/index.ts";
+import { monitorSettingsWaits } from "../loop/wait-deadlines.ts";
 import type { Choices } from "../settings/contract.ts";
 import { readPolicy } from "./board-rows.ts";
 import { CommandRefusal } from "./command-error.ts";
@@ -131,7 +132,11 @@ export function createApp(db: Db, options: AppOptions) {
 
   function completeTest(id: number, outcome: TestOutcome, verifiedIdentity?: string): void {
     let commandId: string | undefined;
-    write(() => { commandId = finishSettingsTest(db, id, outcome, now(), verifiedIdentity); }, () => commandId);
+    write(() => {
+      const at = now();
+      commandId = finishSettingsTest(db, id, outcome, at, verifiedIdentity);
+      if (!loop) monitorSettingsWaits(db, at);
+    }, () => commandId);
   }
 
   function tick(): void {
@@ -139,6 +144,7 @@ export function createApp(db: Db, options: AppOptions) {
     const overdue = all<{ id: number }>(db, `SELECT id FROM outbox WHERE kind = 'settings_test'
       AND state IN ('pending', 'sending', 'unknown') AND created_at <= :cutoff ORDER BY id`, { cutoff });
     for (const row of overdue) completeTest(row.id, "test_timeout");
+    if (!loop) write(() => monitorSettingsWaits(db, now()));
     live.tick();
     void worker?.wake();
   }

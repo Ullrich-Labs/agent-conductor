@@ -19,6 +19,7 @@ import { sql as runtimePairing } from "./0017-runtime-pairing.ts";
 import { sql as reviewPublication } from "./0018-review-publication.ts";
 import { sql as gateAndMerge } from "./0019-gate-and-merge.ts";
 import { sql as restMergeEvidence } from "./0020-rest-merge-evidence.ts";
+import { sql as waitDeadlines } from "./0021-wait-deadlines.ts";
 
 export interface Migration {
   readonly version: number;
@@ -48,4 +49,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 18, name: "review-publication", sql: reviewPublication },
   { version: 19, name: "gate-and-merge", sql: gateAndMerge },
   { version: 20, name: "rest-merge-evidence", sql: restMergeEvidence },
+  { version: 21, name: "wait-deadlines", sql: waitDeadlines },
 ];

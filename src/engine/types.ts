@@ -57,6 +57,7 @@ export interface Policy {
 // "Needs you" ------------------------------------------------------------------------------------------------
 
 export type NeedKind =
+  | "wait_overdue"
   | "ready_to_merge"
   | "gate_failed"
   | "merge_wait"
@@ -157,7 +158,9 @@ export interface NeedInfo {
   kind: NeedKind;
   /** Option ids, recommended first. */
   options: readonly string[];
+  reason?: string;
   opened_at?: Ms;
+  acknowledged_at?: Ms | null;
   resolved_at: Ms | null;
   resolution: string | null;
   /**
@@ -388,7 +391,7 @@ export type ProcessingFailed = {
 } & ({ card_id: Id } | { batch_id: Id });
 
 export type PipelineEvent =
-  | { state: "passed" | "candidate_ready" | "merge_resolved" | "merged" | "train_resolved" }
+  | { state: "passed" | "candidate_ready" | "merge_resolved" | "merged" | "train_resolved" | "gate_recovered" }
   | { state: "changed"; review?: "current_head" | "confirm_head"; witnessed_head_sha?: string }
   | { state: "evidence_missing" | "retry_exhausted" }
   | { state: "failed" | "waiting" | "stalled" | "external" | "external_notice"; reason: string };
@@ -420,6 +423,7 @@ export type Fact =
   | OwnerDecision
   | BatchCommand
   | HostChanged
+  | { type: "PlacementRestored" | "RefreshWait"; card_id: Id }
   | Granted
   | CannotPlace
   | BatchStuck;
@@ -505,6 +509,7 @@ export type Change =
       outbox_id?: Id;
       at: Ms;
     }
+  | { type: "need_acknowledge"; need_id: Id; at: Ms }
   | { type: "need_resolve"; need_id: Id; resolution: string; resolved_by: Id | null; at: Ms; owner_decision?: true }
   | {
       type: "outbox";

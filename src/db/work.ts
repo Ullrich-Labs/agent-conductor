@@ -322,7 +322,10 @@ export interface PublicationDeadline {
 export function listPublicationDeadlines(db: Db): PublicationDeadline[] {
   return all<PublicationDeadline>(db, `SELECT id AS card_id, publication_run_id AS run_id,
     publication_deadline_at AS deadline_at FROM card
-    WHERE publication_deadline_at IS NOT NULL ORDER BY publication_deadline_at, id`);
+    WHERE publication_deadline_at IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM needs_owner n WHERE n.card_id = card.id AND n.run_id = card.publication_run_id
+        AND n.kind IN ('pr_not_observed', 'fix_not_published') AND n.resolved_at IS NULL
+    ) ORDER BY publication_deadline_at, id`);
 }
 
 export function setPublication(

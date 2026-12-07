@@ -179,6 +179,9 @@ function isStart(action: Action): action is StartAction {
 }
 
 function stillNeeded(run: db.RunRow | undefined, action: Action): boolean {
+  if (action.kind === "alert" && action.need.kind === "task_issue_access") {
+    return action.need.resolved_at === null && action.need.acknowledged_at === null;
+  }
   if (isStart(action)) return run?.state === "reserved";
   if (action.kind === "nudge") return run?.state === "running" && run.cancel_requested_at === null;
   if (action.kind === "cancel") return run?.state === "running" && run.cancel_requested_at !== null;

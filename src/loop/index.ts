@@ -1,5 +1,6 @@
 import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { canEverPlace } from "../engine/assign.ts";
 import { hasReportedMerge } from "../engine/gate.ts";
 import { acquireLoopOwner, ownsLoop, releaseLoopOwner, renewLoopOwner } from "../db/loop-owner.ts";
 import * as db from "../db/index.ts";
@@ -14,7 +15,8 @@ import { applyFact, applyTaskFact } from "./facts.ts";
 import { enqueueTaskStatus, Outbox, type Checkpoint, type OutboxOptions, type TaskStatus } from "./outbox.ts";
 import type { Clock, CorePipelinePorts, Notifier, TaskSource } from "./ports.ts";
 import { observedStatus, RunRuntime, type RuntimeProvider } from "./runtime.ts";
-import { buildSchedule } from "./view.ts";
+import { buildSchedule, trackedBatchDependencyWaits } from "./view.ts";
+import { monitorIntegrations, monitorOutbox, monitorSchedule, monitorSettingsWaits, nextWaitDeadline, recordIntegrationWait } from "./wait-deadlines.ts";
 
 export { buildBatch, buildSlots, buildView } from "./view.ts";
 export type * from "./ports.ts";
@@ -125,6 +127,7 @@ export class EngineLoop {
       ports: options.corePipeline, pollMs: this.#retryBaseMs,
       assertOwner: () => this.#assertOwner(),
       apply: (fact, at) => this.#apply(fact, at, "core"),
+      tryItem: (failure, at, process) => this.#tryItem(failure, at, process),
       want: (view) => want(view, this.policyFor(view.card?.project_id)),
       wake: () => this.wake(), onError: (error) => this.#reportError(error), checkpoint: options.checkpoint,
     });
@@ -267,6 +270,13 @@ export class EngineLoop {
         try {
           const { views, result, pipelineBatches } = this.#schedule(at);
           this.#pipeline.tick(at, views, result, pipelineBatches);
+          db.transaction(this.#db, () => {
+            this.#assertOwner();
+            monitorSchedule(this.#db, at, views, result, this.policyFor);
+            monitorOutbox(this.#db, at, this.policyFor, this.#options.notifier !== undefined);
+            monitorIntegrations(this.#db, at);
+            monitorSettingsWaits(this.#db, at);
+          });
           this.#scheduleRetryAt = 0;
         } catch (error) {
           this.#scheduleRetryAt = at + this.#safetyInterval;
@@ -301,7 +311,7 @@ export class EngineLoop {
       }));
       const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
       const nextReport = Math.min(...this.#reportRetries.values());
-      const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport), nextSafety, nextSend, this.#renewAt, this.#scheduleRetryAt || this.#pipeline.nextWake());
+      const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport, nextWaitDeadline(this.#db)), nextSafety, nextSend, this.#renewAt, this.#scheduleRetryAt || this.#pipeline.nextWake());
       if (this.#active && Number.isFinite(next)) this.#arm(next);
     } catch (error) {
       this.#reportError(error);
@@ -402,7 +412,23 @@ export class EngineLoop {
       }
       for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at);
       this.#outbox.reviewFailedLabels(at);
-      const { views, slots, loads } = buildSchedule(this.#db);
+      let { views, loads, slots } = buildSchedule(this.#db);
+      let refreshed = false;
+      for (const view of views) {
+        const card = view.card;
+        if (!card) continue;
+        const needs = view.needs.filter((need) => need.resolved_at === null);
+        if (needs.length === 0 && (card.hold === "owner" ||
+          (card.stage === "merge" && card.hold === "none" && !view.core_merge && this.policyFor(card.project_id).merge === "owner"))) {
+          // Reconcile a dismissed entry with the scheduling reason and the derived hold.
+          if (this.#apply({ type: "RefreshWait", card_id: card.id }, at, "scheduler").reason === "applied") refreshed = true;
+        } else if (needs.some((need) => need.kind === "cannot_place") &&
+          canEverPlace(want(view, this.policyFor(card.project_id)), slots)) {
+          this.#apply({ type: "PlacementRestored", card_id: card.id }, at, "scheduler");
+          refreshed = true;
+        }
+      }
+      if (refreshed) ({ views, loads, slots } = buildSchedule(this.#db));
       const policies = new Map<number, Policy>();
       const wants = views.map((view) => {
         const policy = this.policyFor(view.card?.project_id);
@@ -415,7 +441,15 @@ export class EngineLoop {
         if (card && membership && (merge_intent_open || card.stage === "gate" ||
             (core_merge && (card.stage === "merge" || hasReportedMerge(card))))) pipelineBatches.add(membership.batch_id);
       }
-      const stuck = result.stuck.filter((fact) => !pipelineBatches.has(fact.batch_id));
+      const dependencyWaits = trackedBatchDependencyWaits(this.#db, views);
+      const stuck = result.stuck.filter((fact) => !pipelineBatches.has(fact.batch_id) &&
+        !fact.cards.every(({ card_id, reason }) => reason === "dependency_open" && dependencyWaits.has(card_id)));
+      const stuckIds = new Set(stuck.map((fact) => fact.batch_id));
+      for (const { id, batch_id } of db.listOpenNeedsOwner(this.#db).filter((need) => need.kind === "batch_stuck")) {
+        if (batch_id !== null && !stuckIds.has(batch_id) && db.getBatch(this.#db, batch_id)?.state === "running") {
+          db.resolveNeedsOwner(this.#db, id, { resolution: "batch_progress", resolved_by: null, at });
+        }
+      }
       for (const fact of [...result.grants, ...result.impossible, ...stuck]) {
         const subject = "card_id" in fact ? { card_id: fact.card_id } : { batch_id: fact.batch_id };
         this.#tryItem({ type: "ProcessingFailed", item: "schedule", ...subject }, at,
@@ -514,7 +548,9 @@ export class EngineLoop {
       if (!project.enabled || taskSource === undefined) continue;
       const intervalMs = this.#safetyInterval;
       const polls = taskSource.separatePolls ? [{ lane: "pulls", intervalMs }, { lane: "issues", intervalMs }] as const : [undefined];
-      for (const poll of polls) await this.#tryRead(async () => {
+      for (const poll of polls) await this.#checkIntegration(`poll:source:${project.id}:${poll?.lane ?? "all"}`,
+        `Task sync for ${project.name}: the ${poll?.lane === "issues" ? "issue poll"
+          : poll?.lane === "pulls" ? "pull request poll" : "combined poll"} has not completed successfully.`, this.policyFor(project.id).deadlines.unknown, async () => {
         const at = this.#clock.now();
         await syncProjectTasks(this.#db, project.id, {
           readChanges: (repo, cursor, targets, _signal, _remainingMs, _poll, capturePull) => {
@@ -536,26 +572,27 @@ export class EngineLoop {
             this.#assertOwner();
           },
           applyFact: (fact) => applyTaskFact(this.#db, fact, at, this.policyFor),
-        }).catch((error: unknown) => {
-          if (!(error instanceof StaleTaskSyncError)) throw error;
         });
-        this.wake();
+        return taskSource.isConfigured?.() ?? true;
       });
     }
     for (const host of db.listHosts(this.#db)) {
       if (!this.#active) return;
       if (!host.enabled) continue;
-      await this.#tryRead(async () => {
+      await this.#checkIntegration(`poll:runtime:${host.id}`, `The runtime server ${host.name} needs attention in Settings.`,
+        this.policyFor().deadlines.unknown, async () => {
         const { available, cancelConfirmation, warning, identityState } = await this.#runtime.health(host.id);
         const state = available ? "online" : "offline";
-        if (!this.#active) return;
-        db.transaction(this.#db, () => {
+        if (!this.#active) return true;
+        return db.transaction(this.#db, () => {
           this.#assertOwner();
           const at = this.#clock.now();
           db.setHostRuntimeHealth(this.#db, host.id, state, at, cancelConfirmation ?? null, identityState);
           this.#recordHostWarning(host, available, warning, at);
+          // A warning with a run already has a specific entry and no second alert is needed.
+          const namedRun = warning && db.listOpenRuns(this.#db).some((run) => run.host_id === host.id);
+          return Boolean(namedRun || (available && !warning && identityState !== "unpaired" && identityState !== "mismatch"));
         });
-        this.wake();
       });
     }
   }
@@ -574,10 +611,27 @@ export class EngineLoop {
     const reason = warning === "identity_changed" ? `${host.name} answered with a different runtime identity.`
       : `${host.name} could not find multiple known threads. Worker termination is unconfirmed.`;
     const id = db.openNeedsOwner(this.#db, { card_id: run.card_id, run_id: run.id, kind: "host_unhealthy", reason,
-      cause_event_id: cause, options: [] }, at);
+      cause_event_id: cause, options: ["change_settings"] }, at);
     const marker = db.alertDedupeKey(id);
     db.enqueueOutbox(this.#db, { kind: "alert", dedupe_key: marker, payload: { needs_owner_id: id },
       card_id: run.card_id }, at);
+  }
+
+  async #checkIntegration(key: string, reason: string, timeout: number, read: () => Promise<boolean>): Promise<void> {
+    const deadline = this.#clock.now() + timeout;
+    let recovered = false;
+    try {
+      recovered = await read();
+    } catch (error) {
+      if (error instanceof StaleTaskSyncError) return;
+      this.#reportError(error);
+    }
+    if (!this.#active) return;
+    db.transaction(this.#db, () => {
+      this.#assertOwner();
+      recordIntegrationWait(this.#db, key, recovered ? null : { reason, deadline, repeatMs: timeout }, this.#clock.now());
+    });
+    this.wake();
   }
 
   async #tryRead(read: () => Promise<void>): Promise<void> {

@@ -12,8 +12,8 @@ import { bootstrapAdmin, createAuthenticatedHandler } from "../src/auth/index.ts
 import {
   acquireLease, addCardToBatch, addSlot, enqueueOutbox, getCard, getInstallationId, getNeedsOwner, getOpenRun, getRun,
   getSecretRevision, getSettingValue, insertBatch, insertCard, insertHost, insertProject, listActiveSlots, listAudit, listCardRuns,
-  listOpenNeedsOwner, listOutboxInState, listOwnerActions, moveOutbox, openDatabase, openNeedsOwner, putSecret, readTransaction,
-  recordEvent, reserveRun, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, setPublication, transitionRun, writeSettingValue, type Db,
+  listBatches, listOpenNeedsOwner, listOutboxInState, listOwnerActions, moveOutbox, openDatabase, openNeedsOwner, putSecret, readTransaction,
+  recordEvent, reserveRun, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, setPublication, setProjectEnabled, transitionRun, writeSettingValue, type Db,
 } from "../src/db/index.ts";
 import { updateCardTaskPullRequest } from "../src/db/task-source.ts";
 import { acquireLoopOwner } from "../src/db/loop-owner.ts";
@@ -231,6 +231,31 @@ test("replay resumes from the last applied sequence after a disconnect mid-repla
   const otherBoot = await f.request(cursor("now", { ...start, boot: "old-boot" }), f.admin);
   assert.deepEqual(otherBoot.messages(), [{ type: "reload", boot: start.boot }]);
   assert.equal(otherBoot.writableEnded, true);
+});
+
+test("a stale Add to a new draft batch action refuses a disabled project", async (t) => {
+  const f = fixture(t, FIXED_CLOCK);
+  const { project, card, need } = f.app.write(() => {
+    const project = insertProject(f.db, { name: "Example", repo: "example/tasks" }, FIXED_CLOCK);
+    const card = insertCard(f.db, { project_id: project, source_key: "1", title: "Task",
+      url: "https://github.com/example/tasks/issues/1" }, FIXED_CLOCK, "test");
+    setCardStage(f.db, card, { stage: "working", waiting_on: "slot", at: FIXED_CLOCK, actor: "test" });
+    const cause = recordEvent(f.db, { kind: "test", card_id: card, at: FIXED_CLOCK, actor: "test" });
+    const need = openNeedsOwner(f.db, { card_id: card, kind: "wait_overdue", reason: "Work is outside a batch.",
+      options: ["add_to_new_batch"], cause_event_id: cause }, FIXED_CLOCK);
+    return { project, card, need };
+  });
+  const snapshot = (await f.request("/api/now", f.admin)).json<NowSnapshot>();
+  assert.ok(snapshot.needs.find(({ id }) => id === need)?.options.some(({ id }) => id === "add_to_new_batch"));
+  f.app.write(() => setProjectEnabled(f.db, project, false, FIXED_CLOCK));
+  const response = await f.request(`/api/needs/${need}/decide`, {
+    ...f.admin, method: "POST", body: { optionId: "add_to_new_batch" },
+  });
+  assert.equal(response.statusCode, 409);
+  assert.match(response.chunks.join(""), /Enable the project/);
+  assert.deepEqual(listBatches(f.db, project), []);
+  assert.equal(getNeedsOwner(f.db, need)?.resolved_at, null);
+  assert.equal(getCard(f.db, card)?.stage, "working");
 });
 
 test("the replay window reloads on gaps and accepts its exact oldest cursor", async (t) => {
@@ -1054,6 +1079,32 @@ for (const timeoutBy of ["queue tick", "probe settlement"]) test(`late pairing s
   assert.equal(job()?.last_error, "test_timeout");
   assert.equal(listAudit(f.db, 20).filter((row) => row.action === "host.pair_failed").length, 1);
   assert.equal(listAudit(f.db, 20).filter((row) => row.action === "host.paired").length, 0);
+});
+
+test("standalone server ticks re-raise dismissed failed pairing while it remains unresolved", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let job: number;
+  const f = fixture(t, FIXED_CLOCK, (db) => {
+    const host = insertHost(db, { name: "worker" }, FIXED_CLOCK, null);
+    job = enqueueOutbox(db, { kind: "settings_test", dedupe_key: "pairing",
+      payload: { target: "server", id: host, pairing: { by: null, reason: "initial_pairing" } },
+    }, FIXED_CLOCK)!;
+    moveOutbox(db, job, "pending", "sending");
+  });
+  f.app.completeTest(job!, "pairing_failed");
+  const pending = async () => (await f.request("/api/now", f.admin)).json<NowSnapshot>().needs
+    .find((need) => need.kind === "wait_overdue" && need.summary.includes("pairing"));
+  const original = await pending();
+  assert.ok(original);
+  assert.equal((await f.request(`/api/needs/${original.id}/decide`, {
+    ...f.admin, method: "POST", body: { optionId: "dismiss" },
+  })).statusCode, 202);
+  f.app.tick();
+  assert.equal(await pending(), undefined);
+  f.setTime(FIXED_CLOCK + TEST_TIMEOUT_MS);
+  t.mock.timers.tick(TEST_TIMEOUT_MS);
+  assert.ok(await pending());
+  assert.notEqual((await pending())?.id, original.id);
 });
 
 test("startup cannot bind an untouched pairing request issued by the previous process", async (t) => {

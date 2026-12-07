@@ -6,18 +6,24 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import * as db from "../src/db/index.ts";
 import { defaultPolicy } from "../src/engine/index.ts";
+import type { NeedKind } from "../src/now/contract.ts";
+import { personalizeSnapshot } from "../src/now/projection.ts";
 import {
   buildView, EngineLoop, systemClock, type AgentRuntime, type RuntimeRun, type RuntimeStart,
   type Clock, type Delivery, type LoopOptions, type Notifier, type TaskSource,
 } from "../src/loop/index.ts";
 import { FakeT3CodeTransport, RuntimeError, T3CodeBridge, T3CodeRuntime, T3CodeTransportError } from "../src/runtime/index.ts";
 import type { Checkpoint } from "../src/loop/outbox.ts";
-import { GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskSourceBatch } from "../src/task-source/index.ts";
+import { GitHubCredentialUnavailable, GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskSourceBatch } from "../src/task-source/index.ts";
+import { createApp } from "../src/server/app.ts";
 import { readBoardRows } from "../src/server/board-rows.ts";
-import { batchCommand } from "../src/server/now-commands.ts";
+import { batchCommand, decide } from "../src/server/now-commands.ts";
+import { finishSettingsTest } from "../src/server/settings-commands.ts";
+import type { MergeCandidate } from "../src/engine/gate.ts";
 import { readNow } from "../src/server/now-view.ts";
 import { DEFAULT_CHOICES, projectPolicy, projectRulesKey } from "../src/server/settings-data.ts";
 import { readSettings } from "../src/server/settings-view.ts";
+import { dispatch, ORIGIN, session } from "./support/server-http.ts";
 
 const SHA1 = "1".repeat(40);
 const SHA2 = "2".repeat(40);
@@ -772,7 +778,7 @@ test("E23: a missing work PR reopens its owner entry after release and loop rest
   const reopened = db.listOpenNeedsOwner(conn).find((entry) => entry.kind === "pr_not_observed")!;
   assert.ok(reopened.id > need.id);
   assert.equal(reopened.run_id, work.id);
-  assert.equal(db.getCard(conn, first)?.publication_deadline_at, null);
+  assert.equal(db.getCard(conn, first)?.publication_deadline_at, deadline);
   assert.equal(active.accept({ type: "OwnerDecision", need_id: reopened.id, option: "rerun_work", pull_request: { number: 51, headSha: null }, user_id: null }).reason, "applied");
   await drain();
   assert.equal(running(conn, first).kind, "work");
@@ -1702,19 +1708,21 @@ test("unclear non-start lookups end at a persisted cap and ask the owner about t
   const runtime = new FakeRuntime();
   const { loop, taskSource, notifier } = setup(conn, clock, runtime, { maxLookupAttempts: 2 });
   let commentLookups = 0;
-  let alertLookups = 0;
+  const alertLookups: string[] = [];
+  const lookupsFor = (key: string) => alertLookups.filter((lookup) => lookup === key).length;
   let posts = 0;
   taskSource.postComment = async () => { posts++; throw new Error("unclear write"); };
   taskSource.findComment = async () => { commentLookups++; throw new Error("unclear lookup"); };
   notifier.send = async () => ({ state: "unclear" });
-  notifier.lookup = async () => { alertLookups++; return { state: "unclear" }; };
+  notifier.lookup = async (key) => { alertLookups.push(key); return { state: "unclear" }; };
   const comment = loop.enqueueStatus(first, "comment", { kind: "comment", body: "Status" })!;
   const alert = enqueueTestAlert(conn, batchId, clock.now());
+  const alertKey = db.getOutbox(conn, alert)!.dedupe_key;
   loop.start();
   await drain();
   assert.equal(db.getOutbox(conn, comment)?.state, "unknown");
   assert.equal(commentLookups, 1);
-  assert.equal(alertLookups, 1);
+  assert.equal(lookupsFor(alertKey), 1);
   await loop.stop();
   loop.start();
   await drain();
@@ -1723,9 +1731,10 @@ test("unclear non-start lookups end at a persisted cap and ask the owner about t
   assert.equal(db.getOutbox(conn, comment)?.state, "failed");
   assert.equal(db.getOutbox(conn, comment)?.attempts, 1);
   assert.equal(db.getOutbox(conn, alert)?.state, "failed");
-  assert.equal(alertLookups, 3, "the new owner entry gets its own alert");
   const entry = db.listOpenNeedsOwnerFor(conn, { card_id: first })[0]!;
   assert.equal(entry.kind, "delivery_unclear");
+  const deliveryAlertKey = db.alertDedupeKey(entry.id);
+  assert.equal(lookupsFor(deliveryAlertKey), 1, "the new owner entry gets its own alert");
   assert.match(entry.reason, /comment/);
   assert.equal(db.getCard(conn, first)?.hold, "owner");
   clock.advance(100);
@@ -1733,7 +1742,11 @@ test("unclear non-start lookups end at a persisted cap and ask the owner about t
   clock.advance(100);
   await drain();
   assert.equal(commentLookups, 2);
-  assert.equal(alertLookups, 4, "failed alerts do not generate alerts about alerts");
+  assert.equal(lookupsFor(alertKey), 2);
+  assert.equal(lookupsFor(deliveryAlertKey), 2);
+  const failedAlerts = db.listOpenNeedsOwner(conn).filter((need) => need.reason.includes("notification"));
+  assert.ok(failedAlerts.length > 0);
+  for (const failure of failedAlerts) assert.equal(db.getOutboxByKey(conn, db.alertDedupeKey(failure.id)), undefined);
   assert.equal(posts, 1);
   assert.equal(loop.accept({ type: "OwnerDecision", need_id: entry.id, option: "acknowledge", user_id: null }).reason, "applied");
   assert.equal(db.getCard(conn, first)?.hold, "none");
@@ -3106,6 +3119,964 @@ test("startup offers reconciliation for both open and previously acknowledged la
       assert.deepEqual(sentLabels, [false]);
       await loop.stop();
       conn.close();
+    });
+  }
+});
+
+test("capacity backlogs stay quiet through changing reasons and alert on the stalled run only", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first, card } = fixture(conn, clock);
+  const owner = db.insertUser(conn, "operator", clock.now());
+  const queued = [2, 3, 4, 5].map(card);
+  for (const card_id of queued) db.addCardToBatch(conn, { batch_id: batchId, card_id }, clock.now());
+  const { loop } = setup(conn, clock, new FakeRuntime(), {
+    policy: (id) => {
+      const policy = defaultPolicy(id);
+      return { ...policy, deadlines: { ...policy.deadlines, unknown: 30,
+        running: { ...policy.deadlines.running, work: 100 } } };
+    },
+  });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const blocking = running(conn, first);
+  const operatorNeeds = () => db.listOpenNeedsOwner(conn).map(({ kind, card_id }) => [kind, card_id]);
+  for (const limit of [2, 1, 2, 1]) {
+    clock.advance(9);
+    db.setBatchParallelLimit(conn, batchId, limit);
+    loop.wake();
+    await drain();
+    assert.deepEqual(operatorNeeds(), [], "capacity waits follow the healthy run's deadline");
+  }
+  clock.advance(35);
+  await drain();
+  assert.deepEqual(operatorNeeds(), [], "a steady reason past the scheduling interval is still healthy");
+  clock.advance(30);
+  await drain();
+  assert.deepEqual(operatorNeeds(), [["run_overdue", first]], "every queued card shares the one run entry");
+  db.transaction(conn, () => decide(conn, db.listOpenNeedsOwner(conn)[0]!.id, {
+    optionId: "wait_longer",
+  }, owner, clock.now(), loop.policyFor));
+  loop.wake();
+  await drain();
+  assert.ok(db.getRun(conn, blocking.id)!.deadline_at! > clock.now());
+  assert.deepEqual(operatorNeeds(), []);
+});
+
+test("a prerequisite in progress owns the deadline for all cards waiting on it", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first, card, worker } = fixture(conn, clock, 2);
+  db.addSlot(conn, worker, "worker", clock.now(), null);
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  for (const number of [2, 3]) {
+    const dependent = card(number);
+    db.addCardToBatch(conn, { batch_id: batchId, card_id: dependent }, clock.now());
+    loop.accept({ type: "TaskChanged", card_id: dependent, closed: false, dependencies: [{ card_id: first, stage: "up_next" }] });
+  }
+  startBatch(loop, batchId);
+  await drain();
+  clock.advance(31);
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwner(conn), []);
+  clock.advance(20);
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwner(conn).map(({ kind, card_id }) => [kind, card_id]), [["run_overdue", first]]);
+});
+
+test("a batch waiting on another batch's prerequisite shares its entry", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first, card } = fixture(conn, clock);
+  const prerequisite = card(2);
+  const upstream = db.insertBatch(conn, { project_id: db.getCard(conn, first)!.project_id, name: "Prerequisite" }, clock.now());
+  db.addCardToBatch(conn, { batch_id: upstream, card_id: prerequisite }, clock.now());
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.accept({ type: "TaskChanged", card_id: first, closed: false, dependencies: [{ card_id: prerequisite, stage: "up_next" }] });
+  startBatch(loop, batchId);
+  await drain();
+  clock.advance(31);
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwner(conn).map(({ kind, batch_id }) => [kind, batch_id]), [["wait_overdue", upstream]]);
+  loop.accept({ type: "BatchCommand", batch_id: upstream, command: "start" });
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwner(conn), []);
+  clock.advance(51);
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwner(conn).map(({ kind, card_id }) => [kind, card_id]), [["run_overdue", prerequisite]]);
+});
+
+test("advisory dismissal cools down and acknowledgement survives a restart until the cause changes or a day passes", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { first, batchId } = fixture(conn, clock);
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  const owner = db.insertUser(conn, "operator", clock.now());
+  const batch = (command: string) => db.transaction(conn, () =>
+    batchCommand(conn, batchId, { command }, owner, clock.now(), loop.policyFor));
+  const entry = () => db.listOpenNeedsOwner(conn).find((need) => need.kind === "wait_overdue");
+  const act = (id: number, optionId: string) => db.transaction(conn, () =>
+    decide(conn, id, { optionId }, owner, clock.now(), loop.policyFor));
+  const tick = async (ms = 0) => { clock.advance(ms); loop.wake(); await drain(); };
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.start();
+  await drain();
+  await tick(30);
+  const initial = entry()!;
+  act(initial.id, "dismiss");
+  await tick();
+  assert.equal(entry(), undefined, "dismiss does not reopen in the same pass");
+  assert.ok([...clock.timers.values()].every((at) => at > clock.now()), "dismiss leaves no overdue wake");
+  await tick(29);
+  assert.equal(entry(), undefined);
+  await tick(1);
+  const acknowledged = entry()!;
+  assert.notEqual(acknowledged.id, initial.id);
+  act(acknowledged.id, "acknowledge");
+  await loop.stop();
+  loop.start();
+  await drain();
+  await tick(86_400_000 - 1);
+  assert.equal(entry(), undefined);
+  await tick(1);
+  assert.notEqual(entry()?.id, acknowledged.id);
+  act(entry()!.id, "acknowledge");
+  batch("start");
+  batch("pause");
+  await tick();
+  assert.match(entry()!.reason, /paused/, "a new cause is independently actionable");
+  act(entry()!.id, "resume_batch");
+  await tick();
+  assert.equal(entry(), undefined);
+  assert.equal(db.getBatch(conn, batchId)?.state, "running");
+  assert.equal(db.getOpenRun(conn, first)?.state, "running");
+});
+
+test("retrying a failed delivery starts a fresh interval before another entry or alert", async (t) => {
+  const interval = 10 * 60_000;
+  for (const kind of ["comment", "label", "alert"] as const) {
+    await t.test(kind, async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:", { now: clock.now });
+      const { first, batchId } = fixture(conn, clock);
+      const owner = db.insertUser(conn, "operator", clock.now());
+      const notifications: number[] = [];
+      let retry = false;
+      let item = 0;
+      let targetNeed: number | undefined;
+      let sends = 0;
+      const { loop, taskSource, notifier } = setup(conn, clock, new FakeRuntime(), {
+        safetyIntervalMs: interval * 3,
+        retryBaseMs: interval * 2,
+        policy: defaultPolicy,
+        checkpoint: (step, row) => {
+          if (retry && row.id === item && step === "before_claim") throw new Error("Delivery is temporarily deferred");
+        },
+      });
+      const fail = async () => { sends++; throw new GitHubRequestError(403); };
+      taskSource.postComment = fail;
+      taskSource.setLabel = fail;
+      notifier.send = async ({ need_id }) => {
+        notifications.push(need_id);
+        if (need_id !== targetNeed) return sent(undefined);
+        sends++;
+        return { state: "refused", error_class: "permanent" };
+      };
+      t.after(async () => { await loop.stop(); conn.close(); });
+      if (kind === "alert") {
+        item = enqueueTestAlert(conn, batchId, clock.now());
+        targetNeed = (JSON.parse(db.getOutbox(conn, item)!.payload) as { need: number }).need;
+      } else {
+        item = loop.enqueueStatus(first, "retry", kind === "comment"
+          ? { kind, body: "Progress" } : { kind, label: "working", present: true })!;
+      }
+      const matching = () => db.listOpenNeedsOwner(conn).filter(({ kind: entryKind, reason }) =>
+        entryKind === "wait_overdue" && reason.includes(kind === "alert" ? "notification" : kind));
+      loop.start();
+      await drain();
+      assert.equal(db.getOutbox(conn, item)?.state, "failed");
+      clock.advance(interval + 1);
+      await drain();
+      const [firstEntry] = matching();
+      assert.ok(firstEntry);
+      const previousNotifications = [...notifications];
+      retry = true;
+      db.transaction(conn, () => decide(conn, firstEntry.id, { optionId: "retry_delivery" }, owner, clock.now(), loop.policyFor));
+      loop.wake();
+      await drain();
+      assert.equal(db.getOutbox(conn, item)?.state, "pending");
+      assert.equal(sends, 1);
+      assert.deepEqual(matching(), [], "a retry waiting to start does not inherit the old deadline");
+      await loop.stop();
+      loop.start();
+      await drain();
+      clock.advance(interval - 1);
+      await drain();
+      assert.deepEqual(matching(), []);
+      assert.deepEqual(notifications, previousNotifications);
+      clock.advance(1);
+      await drain();
+      const [newEntry] = matching();
+      assert.ok(newEntry);
+      assert.notEqual(newEntry.id, firstEntry.id);
+      assert.deepEqual(notifications, kind === "alert" ? previousNotifications : [...previousNotifications, newEntry.id]);
+    });
+  }
+});
+
+test("waiting for a pull request again replaces the expired decision deadline", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { first } = fixture(conn, clock);
+  const owner = db.insertUser(conn, "operator", clock.now());
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  db.setCardStage(conn, first, { stage: "working", waiting_on: "agent", at: clock.now(), actor: "test" });
+  loop.accept({ type: "TaskChanged", card_id: first, closed: true });
+  const decideToWait = (id: number) => db.transaction(conn,
+    () => decide(conn, id, { optionId: "wait_for_pr" }, owner, clock.now(), loop.policyFor));
+  const overdue = () => db.listOpenNeedsOwner(conn).filter(({ reason }) => reason.includes("pull request still has not been seen"));
+  const firstDecision = db.listOpenNeedsOwner(conn).find(({ kind }) => kind === "task_closed")!;
+  decideToWait(firstDecision.id);
+  loop.start();
+  await drain();
+  clock.advance(30);
+  await drain();
+  const [firstWait] = overdue();
+  assert.ok(firstWait);
+
+  clock.advance(1);
+  const at = clock.now();
+  const cause = db.recordEvent(conn, { kind: "TaskChanged", card_id: first, at, actor: "test" });
+  const laterDecision = db.openNeedsOwner(conn, { card_id: first, kind: "task_closed", reason: "Issue closed again.",
+    cause_event_id: cause }, at);
+  decideToWait(laterDecision);
+  loop.wake();
+  await drain();
+  assert.deepEqual(overdue(), []);
+  await loop.stop();
+  loop.start();
+  await drain();
+  clock.advance(29);
+  await drain();
+  assert.deepEqual(overdue(), []);
+  clock.advance(1);
+  await drain();
+  const [laterWait] = overdue();
+  assert.ok(laterWait);
+  assert.notEqual(laterWait.id, firstWait.id);
+});
+
+test("a released hold clears its acknowledgement so a new hold alerts again", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { card } = fixture(conn, clock);
+  const held = card(2);
+  const owner = db.insertUser(conn, "operator", clock.now());
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const setHold = () => db.setCardHold(conn, held, {
+    hold: "blocked", owner_held: 1, reason: "held by the owner", at: clock.now(), actor: "test",
+  });
+  const entry = () => db.listOpenNeedsOwnerFor(conn, { card_id: held })[0];
+  const savedAcknowledgement = () => db.one<{ acknowledge_until: number }>(conn,
+    "SELECT acknowledge_until FROM wait_deadline WHERE card_id = :held", { held })?.acknowledge_until;
+  setHold();
+  loop.start();
+  await drain();
+  const first = entry()!;
+  db.transaction(conn, () => decide(conn, first.id, { optionId: "acknowledge" }, owner, clock.now(), loop.policyFor));
+  loop.wake();
+  await drain();
+  assert.equal(entry(), undefined);
+  assert.ok(savedAcknowledgement()! > clock.now());
+  assert.equal(loop.accept({ type: "ReleaseHold", card_id: held, user_id: owner }).reason, "applied");
+  await drain();
+  assert.equal(savedAcknowledgement(), 0, "the released hold leaves no saved acknowledgement");
+
+  clock.advance(1);
+  setHold();
+  loop.wake();
+  await drain();
+  const second = entry()!;
+  assert.notEqual(second.id, first.id);
+  assert.equal(db.getOutboxByKey(conn, db.alertDedupeKey(second.id))?.state, "sent");
+});
+
+test("an open card decision takes precedence over a disabled-project advisory", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { first } = fixture(conn, clock);
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  db.setCardStage(conn, first, { stage: "working", waiting_on: "agent", at: clock.now(), actor: "test" });
+  loop.accept({ type: "TaskChanged", card_id: first, closed: true });
+  db.setProjectEnabled(conn, db.getCard(conn, first)!.project_id, false, clock.now());
+  loop.start();
+  await drain();
+  clock.advance(30);
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwnerFor(conn, { card_id: first }).map(({ kind }) => kind), ["task_closed"]);
+});
+
+test("a migrated blocked hold can be released through Needs you", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "legacy-hold-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "state.db");
+  const clock = new FakeClock();
+  const previous = db.openDatabase(file, { migrations: db.MIGRATIONS.slice(0, 20) });
+  const { batchId, first } = fixture(previous, clock);
+  db.setCardHold(previous, first, { hold: "blocked", reason: "legacy hold", at: clock.now(), actor: "test" });
+  previous.close();
+  const conn = db.openDatabase(file);
+  const owner = db.insertUser(conn, "operator", clock.now());
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  assert.equal(db.getCard(conn, first)?.owner_held, 0);
+  startBatch(loop, batchId);
+  await drain();
+  const entry = db.listOpenNeedsOwner(conn).find((need) => need.kind === "wait_overdue")!;
+  db.transaction(conn, () => decide(conn, entry.id, { optionId: "release_hold" }, owner, clock.now(), loop.policyFor));
+  loop.wake();
+  await drain();
+  assert.equal(db.getCard(conn, first)?.hold, "none");
+  assert.equal(db.getOpenRun(conn, first)?.state, "running");
+  assert.equal(db.getNeedsOwner(conn, entry.id)?.resolution, "release_hold");
+});
+
+test("an unchanged wait refresh leaves no audit event", (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  t.after(() => conn.close());
+  const { first } = fixture(conn, clock);
+  db.setCardHold(conn, first, { hold: "blocked", reason: "held by the owner", owner_held: 1, at: clock.now(), actor: "test" });
+  db.setCardWaitingOn(conn, first, "owner", clock.now());
+  const { loop } = setup(conn, clock, new FakeRuntime());
+  for (let pass = 0; pass < 3; pass++) {
+    assert.equal(loop.accept({ type: "RefreshWait", card_id: first }, "scheduler").reason, "unchanged");
+  }
+  assert.equal(db.listCardHistory(conn, first).filter(({ kind }) => kind === "RefreshWait").length, 0);
+});
+
+test("schedule wait queries do not scan memberships per card or load each parked card's runs and needs", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { first, card } = fixture(conn, clock);
+  for (let number = 2; number <= 30; number++) card(number);
+  db.setCardStage(conn, first, { stage: "review", waiting_on: "slot", at: clock.now(), actor: "test" });
+  const statements: string[] = [];
+  db.setCardHold(conn, first, { hold: "blocked", owner_held: 1, reason: "held by the owner", at: clock.now(), actor: "test" });
+  const audited = new Proxy(conn, {
+    get(target, property) {
+      if (property !== "prepare") return Reflect.get(target, property);
+      return (sql: string) => { statements.push(sql); return target.prepare(sql); };
+    },
+  });
+  const { loop } = setup(audited, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.start();
+  await drain();
+  const parkedQuery = statements.find((sql) => sql.includes("AS out_of_batch"))!;
+  assert.ok(parkedQuery);
+  const plan = conn.prepare("EXPLAIN QUERY PLAN " + parkedQuery).all().map(({ detail }) => String(detail));
+  assert.ok(!plan.some((step) => step.includes("CORRELATED")), plan.join("\n"));
+  assert.ok(!statements.some((sql) => /FROM (run|needs_owner) WHERE card_id = :id/.test(sql)), statements.join("\n"));
+});
+
+test("a terminal delivery alerts once as soon as it fails and Stop checking cancels it", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { first } = fixture(conn, clock);
+  const owner = db.insertUser(conn, "operator", clock.now());
+  const { loop, taskSource, notifier } = setup(conn, clock, new FakeRuntime());
+  t.after(async () => { await loop.stop(); conn.close(); });
+  taskSource.postComment = async () => { throw new GitHubRequestError(403); };
+  const notifications: number[] = [];
+  notifier.send = async (need) => { notifications.push(need.need_id); return sent(undefined); };
+  const delivery = loop.enqueueStatus(first, "terminal", { kind: "comment", body: "Progress" })!;
+  loop.start();
+  await drain();
+  const entry = db.listOpenNeedsOwner(conn).find(({ reason }) => reason.includes("comment"));
+  assert.equal(entry?.opened_at, clock.now(), "failure alerts without advancing the clock");
+  assert.deepEqual(notifications, [entry!.id]);
+  loop.wake();
+  await drain();
+  assert.deepEqual(notifications, [entry!.id]);
+  db.transaction(conn, () => decide(conn, entry!.id, { optionId: "skip_delivery" }, owner, clock.now(), loop.policyFor));
+  loop.wake();
+  await drain();
+  clock.advance(31);
+  await drain();
+  assert.equal(db.getOutbox(conn, delivery)?.state, "cancelled");
+  assert.ok(!db.listOpenNeedsOwner(conn).some(({ reason }) => reason.includes("comment")));
+  assert.equal(notifications.filter((id) => id === entry!.id).length, 1);
+});
+
+test("an armed publication deadline is the only deadline for the missing PR", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  let unknown = 50;
+  const { loop } = setup(conn, clock, new FakeRuntime(), {
+    policy: (id) => {
+      const policy = defaultPolicy(id);
+      return { ...policy, deadlines: { ...policy.deadlines, unknown } };
+    },
+  });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  report(loop, running(conn, first), { pr_number: 17, head_sha: SHA1, summary: "Work" });
+  unknown = 10; // A policy change must not shorten the deadline already recorded for this report.
+  await drain();
+  clock.advance(11);
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwner(conn), []);
+  clock.advance(40);
+  await drain();
+  assert.deepEqual(db.listOpenNeedsOwner(conn).map(({ kind }) => kind), ["pr_not_observed"]);
+});
+
+test("failed issue and pull request polls name the affected lanes", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  fixture(conn, clock);
+  const taskSource: TaskSource = {
+    separatePolls: true,
+    async readChanges() { throw new Error("Unavailable"); },
+    findComment: async () => null, postComment: async () => {}, setLabel: async () => {}, setState: async () => {},
+  };
+  const { loop } = setup(conn, clock, new FakeRuntime(), { taskSource });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  loop.start();
+  await drain();
+  clock.advance(31);
+  await drain();
+  const entries = db.listOpenNeedsOwner(conn).filter(({ kind, reason }) => kind === "wait_overdue" && reason.includes("Task sync"));
+  assert.equal(entries.length, 2);
+  assert.ok(entries.some(({ reason }) => /issue poll/i.test(reason)));
+  assert.ok(entries.some(({ reason }) => /pull request poll/i.test(reason)));
+});
+
+// Drive waits through the loop and assert what an operator can actually use on Now.
+test("each pipeline wait reaches an actionable Needs you entry", async (t) => {
+  for (const state of [
+    "draft batch", "paused batch", "stopped batch", "stuck batch", "disabled project", "owner hold", "unobserved review head",
+    "review slot", "reviewer server excluded", "fix server busy", "parallel limit", "impossible placement",
+    "dependency", "dropped dependency", "reserved",
+    "starting", "running", "unknown start", "cancellation", "work publication", "fix publication", "owner merge", "closed pull request",
+    "gate candidate", "gate attempt", "merge delivery", "merge confirmation", "merge train", "train dependency", "review summary", "review approval",
+    "uncertain approval", "comment", "label", "notification", "task sync", "issue access", "runtime health", "pairing",
+  ] as const) {
+    await t.test(state, async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:", { now: clock.now });
+      const runtime = new FakeRuntime();
+      const f = fixture(conn, clock, 2);
+      const owner = db.insertUser(conn, "operator", clock.now());
+      let unavailable = true;
+      let blockReservation = state === "reserved";
+      let finishStart = () => {};
+      let confirmMerge: MergeCandidate | undefined;
+      let candidateAvailable = state !== "gate candidate";
+      const targetFor = (pr_number: number): MergeCandidate => ({
+        pr_number, head_sha: SHA1, base_sha: "a".repeat(40), candidate_sha: "b".repeat(40), target_branch: "main",
+      });
+      const publication = ["review summary", "review approval", "uncertain approval"].includes(state) ? publicationGitHub(clock) : undefined;
+      const { loop, taskSource, notifier } = setup(conn, clock, runtime, {
+        ...(publication && { taskSource: publication.taskSource, reviewPublication: { reviewer: publication.reviewer } }),
+        ...(state === "uncertain approval" && { portTimeoutMs: 10, maxLookupAttempts: 2 }),
+        ...(["gate candidate", "gate attempt", "merge delivery", "merge confirmation", "merge train", "train dependency"].includes(state) && {
+          corePipeline: {
+            waitTimeoutMs: state === "merge train" ? 70 : 30, gateTimeoutMs: 40,
+            github: {
+              inspect: async (_repo, pull) => confirmMerge !== undefined
+                ? { state: "merged", candidate: confirmMerge }
+                : { state: "open", target: targetFor(pull), candidate_sha: candidateAvailable ? targetFor(pull).candidate_sha : null },
+              merge: async (_repo, candidate, _key, _signal, check) => {
+                assert.ok(check(), "only an eligible candidate reaches admission");
+                if (state === "merge confirmation" && unavailable) return { state: "pending" };
+                confirmMerge = candidate;
+                return { state: "merged", candidate };
+              },
+              lookup: async (_repo, candidate) => {
+                if (unavailable) return { state: "pending" };
+                confirmMerge = candidate;
+                return { state: "merged", candidate };
+              },
+            },
+            runner: {
+              run: async (_repo, attempt, signal) => {
+                if (state === "gate attempt" && unavailable) {
+                  return new Promise((resolve) => signal.addEventListener("abort", () => {
+                    resolve({ state: "cancelled", attempt_id: attempt.id });
+                  }, { once: true }));
+                }
+                return { state: "passed", attempt_id: attempt.id, checked_out_sha: attempt.candidate_sha, full_gate: true };
+              },
+            },
+          },
+        }),
+        checkpoint(point, row) {
+          if (point === "before_claim" && (blockReservation && row.kind === "launch" ||
+            state === "merge delivery" && unavailable && row.kind === "merge")) throw new Error("Sender unavailable");
+        },
+      });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      const settingsPost = async (body: object) => {
+        const admin = session(conn, "test-admin", "admin", clock.now());
+        const app = createApp(conn, { now: clock.now, origins: [ORIGIN], settingsChecks: {
+          github: () => "passed", project: () => () => "passed", pairing: {
+            scope: () => "test-environment", async identify() { return "a".repeat(64); }, async verify() { return true; },
+          },
+        } });
+        try {
+          const response = await dispatch(app.handler, "/api/settings/command", { ...admin, method: "POST", body });
+          assert.equal(response.statusCode, 202);
+          await drain();
+        } finally {
+          await app.close();
+        }
+      };
+      const batch = (command: "start" | "pause" | "resume" | "stop") =>
+        loop.accept({ type: "BatchCommand", batch_id: f.batchId, command });
+      const add = (card_id: number) => loop.accept({ type: "BatchCommand", batch_id: f.batchId, command: "add", card_id });
+      const observed = (card: number, number: number, state: "open" | "merged" = "open", head_sha = SHA1) =>
+        loop.accept({ type: "PullRequestObserved", card_id: card, number, state, head_sha });
+      const atReview = (card: number, observe: boolean) => {
+        db.setCardPullRequest(conn, card, { pr_number: card, head_sha: SHA1 });
+        db.setCardStage(conn, card, { stage: "review", at: clock.now(), waiting_on: "merge", actor: "test", cause: "fixture" });
+        if (observe) observed(card, card);
+      };
+      const needs = () => personalizeSnapshot(readNow(conn, readBoardRows(conn),
+        { timezone: "UTC", dayStart: 0, runtimes: [] }, undefined, loop.policyFor), "operator").needs;
+      const tick = async (ms = 0) => { clock.advance(ms); await drain(); };
+      let kind: NeedKind = "wait_overdue";
+      let outcome: () => unknown = () => {};
+      let subject: (need: ReturnType<typeof needs>[number]) => boolean = () => true;
+      let delay = 31;
+      let afterDismiss = 30;
+      let second: number | undefined;
+      const act = (id: number, optionId: string, extra: object = {}) => db.transaction(conn, () =>
+        decide(conn, id, { optionId, ...extra }, owner, clock.now(), loop.policyFor));
+      const recover = (optionId: string, extra?: object) => {
+        const need = matching()[0]!;
+        assert.ok(need.options.some((option) => option.id === optionId && option.kind === "decide" && option.enabled),
+          `${optionId} is an enabled state-changing decision`);
+        act(need.id, optionId, extra);
+        assert.equal(db.getNeedsOwner(conn, need.id)?.resolution, optionId);
+      };
+
+      switch (state) {
+        case "draft batch":
+          delay = 16;
+          outcome = () => recover("start_batch");
+          break;
+        case "paused batch":
+          batch("start");
+          batch("pause");
+          outcome = () => recover("resume_batch");
+          break;
+        case "stopped batch":
+          batch("start");
+          batch("stop");
+          outcome = () => {
+            recover("add_to_new_batch");
+            const membership = db.getOpenMembership(conn, f.first)!;
+            assert.equal(db.getBatch(conn, membership.batch_id)?.state, "draft");
+            db.transaction(conn, () => batchCommand(conn, membership.batch_id, { command: "start" }, owner, clock.now(), loop.policyFor));
+            assert.equal(db.getBatch(conn, membership.batch_id)?.state, "running");
+          };
+          break;
+        case "stuck batch":
+          atReview(f.first, false);
+          batch("start");
+          kind = "batch_stuck";
+          delay = 0;
+          outcome = () => recover("stop_batch");
+          break;
+        case "disabled project": {
+          const project = db.getCard(conn, f.first)!.project_id;
+          batch("start");
+          db.setProjectEnabled(conn, project, false, clock.now());
+          outcome = async () => {
+            const settings = readSettings(conn, readBoardRows(conn), "UTC", DEFAULT_CHOICES);
+            await settingsPost({ command: "project.edit", id: project, defaultBranch: "main", enabled: true,
+              rules: settings.projects.find(({ id }) => id === project)!.rules });
+            assert.equal(db.getProject(conn, project)?.enabled, 1);
+          };
+          break;
+        }
+        case "owner hold":
+          db.setCardHold(conn, f.first, { hold: "blocked", owner_held: 1, reason: "held by the owner", at: clock.now(), actor: "test" });
+          outcome = () => recover("release_hold");
+          batch("start");
+          delay = 0;
+          break;
+        case "unobserved review head":
+        case "review slot": {
+          for (const card of state === "review slot" ? [f.first, f.card(2)] : [f.first]) {
+            if (card !== f.first) add(card);
+            atReview(card, state === "review slot");
+          }
+          batch("start");
+          if (state === "review slot") {
+            kind = "run_overdue";
+            delay = 51;
+            outcome = () => recover("wait_longer");
+          } else {
+            outcome = () => observed(f.first, f.first);
+          }
+          break;
+        }
+        case "reviewer server excluded":
+        case "fix server busy":
+          if (state === "reviewer server excluded") db.addSlot(conn, f.worker, "reviewer", clock.now(), null);
+          second = f.card(2);
+          add(second);
+          batch("start");
+          kind = "run_overdue";
+          delay = 51;
+          subject = (need) => need.cardId === (state === "fix server busy" ? second : f.first);
+          outcome = () => recover("wait_longer");
+          break;
+        case "parallel limit": {
+          db.run(conn, "UPDATE batch SET parallel_limit = 1 WHERE id = :id", { id: f.batchId });
+          add(f.card(2));
+          batch("start");
+          kind = "run_overdue";
+          delay = 51;
+          outcome = () => recover("wait_longer");
+          break;
+        }
+        case "impossible placement":
+          db.setHostEnabled(conn, f.worker, false, clock.now(), null);
+          batch("start");
+          kind = "cannot_place";
+          delay = 0;
+          outcome = async () => {
+            await settingsPost({ command: "server.set_enabled", id: f.worker, enabled: true });
+            assert.equal(db.getHost(conn, f.worker)?.enabled, 1);
+          };
+          break;
+        case "dependency":
+        case "dropped dependency": {
+          const prerequisite = f.card(2);
+          loop.accept({ type: "TaskChanged", card_id: f.first, closed: false, dependencies: [{ card_id: prerequisite, stage: "up_next" }] });
+          batch("start");
+          if (state === "dropped dependency") {
+            loop.accept({ type: "TaskChanged", card_id: prerequisite, closed: true });
+            kind = "blocked";
+            delay = 0;
+            outcome = () => recover("remove_dependency");
+          } else {
+            add(prerequisite);
+            kind = "run_overdue";
+            delay = 51;
+            outcome = () => recover("wait_longer");
+          }
+          break;
+        }
+        case "work publication":
+          batch("start");
+          kind = "pr_not_observed";
+          outcome = () => recover("rerun_work", { pullRequest: matching()[0]!.pullRequest });
+          break;
+        case "fix publication":
+          kind = "fix_not_published";
+          outcome = () => {
+            const need = matching()[0]!;
+            recover("rerun_fix", { pullRequest: need.pullRequest });
+          };
+          break;
+        case "owner merge":
+          kind = "ready_to_merge";
+          delay = 0;
+          outcome = () => recover("send_back", { note: "Adjust the implementation.", pullRequest: matching()[0]!.pullRequest });
+          break;
+        case "closed pull request":
+          atReview(f.first, false);
+          loop.accept({ type: "PullRequestObserved", card_id: f.first, number: f.first, state: "closed", head_sha: SHA1 });
+          batch("start");
+          kind = "pr_closed";
+          delay = 0;
+          outcome = () => recover("drop");
+          break;
+        case "reserved":
+          batch("start");
+          kind = "attempts_used";
+          outcome = () => { blockReservation = false; recover("one_more"); };
+          break;
+        case "starting":
+          runtime.onStart = (request) => new Promise((resolve) => {
+            finishStart = () => resolve(runtime.create(request.launchKey));
+          });
+          batch("start");
+          kind = "start_unclear";
+          delay = 21;
+          afterDismiss = 31;
+          outcome = () => finishStart();
+          break;
+        case "running":
+          batch("start");
+          kind = "run_overdue";
+          delay = 51;
+          afterDismiss = 51;
+          outcome = () => recover("wait_longer");
+          break;
+        case "unknown start":
+          runtime.onStart = (request) => { runtime.create(request.launchKey); return { state: "unclear" }; };
+          runtime.onLookup = (key) => { if (unavailable) throw new RuntimeError("unclear"); return runtime.observe(key); };
+          batch("start");
+          kind = "start_unclear";
+          afterDismiss = 31;
+          outcome = async () => { unavailable = false; recover("look_again"); await tick(100); };
+          break;
+        case "cancellation":
+          runtime.onCancel = async () => ({ state: "unclear" });
+          batch("start");
+          kind = "cancel_unclear";
+          delay = 26;
+          afterDismiss = 26;
+          outcome = () => recover("treat_as_gone");
+          break;
+        case "gate candidate":
+        case "gate attempt":
+        case "merge delivery":
+        case "merge confirmation":
+          kind = state === "gate attempt" ? "gate_failed" : "merge_wait";
+          delay = state === "gate attempt" ? 41 : 51;
+          outcome = async () => {
+            if (state === "gate attempt") {
+              unavailable = false;
+              recover("retry_gate");
+            }
+            if (state !== "gate attempt") recover("check_merge");
+            candidateAvailable = true;
+            unavailable = false;
+            await tick(15);
+          };
+          break;
+        case "merge train":
+          atReview(f.first, false);
+          kind = "train_stalled";
+          delay = 71;
+          outcome = () => recover("hold");
+          break;
+        case "train dependency": {
+          const prerequisite = f.card(3);
+          const upstream = db.insertBatch(conn, { project_id: db.getCard(conn, f.first)!.project_id, name: "Prerequisite" }, clock.now());
+          loop.accept({ type: "BatchCommand", batch_id: upstream, command: "add", card_id: prerequisite });
+          loop.accept({ type: "BatchCommand", batch_id: upstream, command: "start" });
+          loop.accept({ type: "TaskChanged", card_id: f.first, closed: false, dependencies: [{ card_id: prerequisite, stage: "up_next" }] });
+          kind = "run_overdue";
+          subject = (need) => need.cardId === prerequisite;
+          delay = 51;
+          outcome = () => recover("wait_longer");
+          break;
+        }
+        case "review summary":
+        case "review approval": {
+          if (state === "review summary") {
+            const original = publication!.taskSource.postReviewSummary.bind(publication!.taskSource);
+            publication!.taskSource.postReviewSummary = async (...args) => {
+              if (unavailable) throw new GitHubCredentialUnavailable();
+              await original(...args);
+            };
+          } else {
+            const original = publication!.reviewer.postApproval.bind(publication!.reviewer);
+            publication!.reviewer.postApproval = async (...args) => {
+              if (unavailable) throw new GitHubCredentialUnavailable();
+              return original(...args);
+            };
+          }
+          subject = (need) => need.summary.includes(state === "review summary" ? "review summary" : "approval");
+          outcome = () => { unavailable = false; clock.advance(100); };
+          break;
+        }
+        case "uncertain approval":
+          publication!.remote.timeout = "approval";
+          publication!.remote.showReviews = false;
+          subject = (need) => need.summary.includes("approval");
+          outcome = async () => {
+            publication!.remote.showReviews = true;
+            recover("check_delivery");
+            await tick();
+            assert.equal(publication!.remote.reviews.length, 1, "reconciliation never posts a second approval");
+          };
+          break;
+        case "comment":
+        case "label": {
+          const fail = async () => { if (unavailable) throw new GitHubRequestError(403); };
+          taskSource.postComment = fail;
+          taskSource.setLabel = fail;
+          subject = (need) => need.summary.includes(state);
+          if (state === "comment") loop.enqueueStatus(f.first, "status", { kind: "comment", body: "Progress" });
+          else loop.enqueueStatus(f.first, "status", { kind: "label", label: "working", present: true });
+          outcome = () => {
+            unavailable = false;
+            recover("retry_delivery");
+          };
+          break;
+        }
+        case "notification": {
+          const alertId = enqueueTestAlert(conn, f.batchId, clock.now());
+          const { need: original } = JSON.parse(db.getOutbox(conn, alertId)!.payload) as { need: number };
+          notifier.send = async ({ need_id }) => need_id === original ? { state: "refused", error_class: "permanent" } : sent(undefined);
+          subject = (need) => need.summary.includes("notification");
+          outcome = () => {
+            const need = matching()[0]!;
+            assert.equal(db.getOutboxByKey(conn, db.alertDedupeKey(need.id)), undefined, "notification failures do not notify");
+            recover("skip_delivery");
+          };
+          break;
+        }
+        case "task sync":
+          taskSource.readChanges = async () => { if (unavailable) throw new Error("Source unavailable"); return emptyTasks(); };
+          subject = (need) => need.summary.includes("Task sync");
+          outcome = () => { unavailable = false; clock.advance(100); };
+          break;
+        case "issue access":
+          taskSource.readChanges = async () => ({
+            ...emptyTasks(),
+            unavailable: unavailable ? [{ number: 1, reason: "not_found" }] : [],
+            issues: unavailable ? [] : [{ id: 1, number: 1, updatedAt: clock.now(), state: "open",
+              title: "Task 1", url: "https://github.com/example/tasks/issues/1" }],
+          });
+          kind = "task_issue_access";
+          delay = 300_001;
+          afterDismiss = 100;
+          outcome = () => { unavailable = false; clock.advance(100); };
+          break;
+        case "runtime health":
+          runtime.health = async () => ({ available: !unavailable });
+          subject = (need) => need.summary.includes("runtime server");
+          outcome = () => { unavailable = false; clock.advance(100); };
+          break;
+        case "pairing": {
+          const job = db.enqueueOutbox(conn, { kind: "settings_test", dedupe_key: "pair-job",
+            payload: { target: "server", id: f.worker, pairing: { by: owner, reason: "initial_pairing", expectedIdentity: "a".repeat(64) } } },
+          clock.now())!;
+          subject = (need) => need.summary.includes("pairing");
+          delay = 60_001;
+          outcome = async () => {
+            finishSettingsTest(conn, job, "test_timeout", clock.now());
+            await settingsPost({ command: "server.pair", id: f.worker });
+            assert.equal(db.getHost(conn, f.worker)?.runtime_identity_state, "paired");
+          };
+          break;
+        }
+      }
+      const matching = () => needs().filter((need) => need.kind === kind && subject(need));
+      if (["fix publication", "owner merge", "gate candidate", "gate attempt", "merge delivery", "merge confirmation", "review summary", "review approval", "uncertain approval"].includes(state)) {
+        const review = await startPublicationReview(conn, loop, f.batchId, f.first);
+        report(loop, review, state === "fix publication"
+          ? { verdict: "changes", reviewed_sha: SHA1, findings: [{ severity: "major", title: "Handle empty input" }] }
+          : { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+      } else if (state === "merge train" || state === "train dependency") {
+        const follower = f.card(2);
+        add(follower);
+        atReview(follower, true);
+        startBatch(loop, f.batchId);
+        await drain();
+        report(loop, running(conn, follower), { verdict: "approve", reviewed_sha: SHA1, findings: [] });
+      } else {
+        loop.start();
+      }
+      await drain();
+      if (state === "work publication" || second !== undefined) {
+        report(loop, running(conn, f.first), { pr_number: 17, head_sha: SHA1, summary: "Work" });
+      }
+      if (second !== undefined) {
+        observed(f.first, 17);
+        await drain();
+        if (state === "fix server busy") {
+          report(loop, running(conn, f.first), { verdict: "changes", reviewed_sha: SHA1, findings: [
+            { title: "Handle empty input", severity: "major" },
+          ] });
+        } else {
+          report(loop, running(conn, second), { pr_number: 18, head_sha: SHA1, summary: "Work" });
+          observed(second, 18);
+        }
+      }
+      if (state === "fix publication") {
+        const review = db.listCardRuns(conn, f.first).find((run) => run.kind === "review")!;
+        report(loop, running(conn, f.first), { head_sha: SHA2, addressed: db.listFindings(conn, review.id).map((finding) => finding.id) });
+      }
+      if (state === "cancellation") observed(f.first, 1, "merged");
+      if (state === "reserved") await tick(31);
+      if (state === "issue access") await tick(100);
+      if (state === "draft batch") {
+        await tick(15);
+        await loop.stop();
+        loop.start();
+      }
+      if (state === "uncertain approval") {
+        await tick(10);
+        // Before the lookup cap the original deadline already surfaces the wait.
+        afterDismiss = 100;
+      }
+      if (state === "merge confirmation" || state === "merge delivery") {
+        await tick(10);
+        await tick(10);
+        assert.equal(db.one<{ state: string }>(conn, "SELECT state FROM outbox WHERE kind = 'merge'")?.state,
+          state === "merge confirmation" ? "unknown" : "pending");
+      }
+      await drain();
+      if (state === "merge train" || state === "train dependency") {
+        await tick(31);
+        assert.ok(!needs().some((need) => need.cardId === f.first && ["wait_overdue", "train_stalled"].includes(need.kind)),
+          "the front card stays quiet while its own or its prerequisite's deadline is still pending");
+        delay -= 31;
+      }
+      if (delay > 0 && !["comment", "label", "notification"].includes(state)) {
+        assert.equal(matching().length, 0, "the alert has not fired before the deadline");
+      }
+      await tick(delay);
+      if (["work publication", "fix publication", "merge train"].includes(state)) {
+        assert.equal(needs().filter((need) => need.kind === "wait_overdue" && need.cardId === f.first).length, 0,
+          "the specialized deadline owns the wait");
+      }
+      const first = matching()[0];
+      assert.ok(first, `${state} has an open ${kind} entry`);
+      if (state === "issue access") {
+        assert.equal(first.options.find(({ id }) => id === "acknowledge")?.label, "Acknowledge");
+        act(first.id, "acknowledge");
+        await loop.stop();
+        loop.start();
+        await tick(600_000);
+        assert.deepEqual(matching(), [], "the same access loss stays acknowledged across restart");
+        assert.deepEqual(db.listOpenNeedsOwnerFor(conn, { card_id: f.first })
+          .filter(({ kind }) => kind === "task_issue_access").map(({ id }) => id), [first.id]);
+        assert.equal(db.getCard(conn, f.first)?.hold, "owner");
+      }
+      if (first.options.some((option) => option.id === "dismiss")) {
+        act(first.id, "dismiss");
+        assert.ok(!matching().some((need) => need.id === first.id), "the dismissed entry leaves Now");
+        loop.wake();
+        const interval = state === "pairing" ? 60_000 : afterDismiss;
+        await tick(interval);
+        assert.ok(matching()[0] && matching()[0]!.id !== first.id, "an unresolved cause re-raises");
+      }
+
+      // recover() verifies an actual operator command. Other cases settle on new provider evidence.
+      await outcome();
+      loop.wake();
+      await tick();
+      assert.equal(matching().length, 0, "the entry clears after the command or fresh evidence");
+      if (state === "issue access") {
+        assert.notEqual(db.getCard(conn, f.first)?.hold, "owner");
+        unavailable = true;
+        await tick(100);
+        await tick(100);
+        await tick(300_001);
+        const [newLoss] = matching();
+        assert.ok(newLoss, "a new access loss raises a new entry");
+        assert.notEqual(newLoss.id, first.id);
+      }
     });
   }
 });

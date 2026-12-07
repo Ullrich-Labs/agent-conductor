@@ -33,7 +33,7 @@ const SIZES: Record<CardSize, NonNullable<WCard["size"]>> = { xs: "S", s: "S", m
 
 const EVENT_TEXT = new Map([
   ["card.created", "Added to Up next."], ["card.stage", "Moved to another stage."], ["card.hold", "Hold changed."], ["card.hold_released", "Hold released."],
-  ["need.opened", "Needs a decision."], ["need.resolved", "Decision recorded."],
+  ["need.opened", "Needs a decision."], ["need.resolved", "Decision recorded."], ["need.acknowledged", "Issue access warning acknowledged."],
   ["TaskChanged", "Issue updated."], ["PullRequestObserved", "Pull request updated."],
   ["batch.start", "Batch started."], ["batch.pause", "Batch paused."], ["batch.resume", "Batch resumed."],
   ["batch.stop", "Batch stopped."], ["batch.add", "Card added to batch."], ["batch.remove", "Card removed from batch."],
@@ -157,7 +157,7 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
     (cardId) => perProject.get(cardsById.get(cardId)!.project_id)!);
   const schedulerWaits = new Map(schedule.waits.map((w) => [w.card_id, w.reason]));
   const wantsByCard = new Map(wants.map((request) => [request.card_id, request]));
-  const needIsOpen = (n: NeedInfo) => n.resolved_at === null && Object.hasOwn(NEED_OPTIONS, n.kind);
+  const needIsOpen = (n: NeedInfo) => n.resolved_at === null && n.acknowledged_at == null && Object.hasOwn(NEED_OPTIONS, n.kind);
 
   return assembleNeutral({
     boot: "", seq: 0, now: 0, ...state, runtimes: runtimeHealth(db, state.runtimes),
@@ -183,7 +183,8 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
       const blockerId = reason === "merge_train" ? mergeTrainBlocker(view) : undefined;
       const blocker = blockerId === undefined ? undefined : cardsById.get(blockerId);
       const blockerRun = blocker && rows.runsByCard.get(blocker.id)?.find((run) => isOpenRunState(run.state));
-      const waitDeadlineAt = rows.deadlines.get(card.id) ?? (blocker &&
+      const waitDeadlineAt = runs.find((run) => isOpenRunState(run.state))?.deadline_at ??
+        card.publication_deadline_at ?? rows.deadlines.get(card.id) ?? (blocker &&
         (rows.deadlines.get(blocker.id) ?? blockerRun?.deadline_at ?? blocker.publication_deadline_at ?? undefined));
       return {
         id: card.id, projectId: card.project_id, number: card.source_key, title: card.title, url: card.url,
@@ -225,6 +226,9 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
         !(startReported && option === "confirm_missing") &&
         (option !== "review_current_head" || candidate !== null) &&
         (view === undefined || decisionHeadAvailable(view, n.kind, option)));
+      if (n.kind === "ready_to_merge" && options.length === 0 && view?.card?.pr_number != null) {
+        options.push("view_pull_request");
+      }
       const pullRequest = view && n.options.map((option) => decisionPullRequest(view, n.kind, option)).find((target) => target !== undefined);
       return {
         id: n.id, kind: n.kind, cardId: n.card_id, batchId: n.batch_id, openedAt: n.opened_at,

@@ -53,7 +53,7 @@ const KIND_LABEL: Record<NeedKind, string> = {
   cancel_unclear: "Cancel unclear", host_unhealthy: "Runtime host needs attention", run_failed: "Run failed", attempts_used: "Attempts used up",
   fix_not_published: "Fix not published", pr_not_observed: "Pull request not verified", review_head_churn: "Pull request head keeps changing",
   fix_rounds_used: "Fix rounds used up", pr_closed: "Pull request closed", blocked: "Blocked",
-  cannot_place: "Cannot place", batch_stuck: "Batch stuck",
+  cannot_place: "Cannot place", batch_stuck: "Batch stuck", wait_overdue: "Waiting for progress",
   awaiting_pr: "Waiting for a pull request", task_closed: "Issue closed",
   task_issue_access: "Issue access", delivery_unclear: "Delivery unconfirmed", label_delivery_unclear: "Label delivery unconfirmed", processing_failed: "Engine could not process work",
   report_application_failed: "Report could not be applied",

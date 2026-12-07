@@ -1,5 +1,6 @@
 // Project stored facts onto the Now contract. Shared by the database and test fixtures.
 
+import { LINK_OPTIONS, NEED_OPTIONS } from "../engine/policy.ts";
 import { compareBatches } from "./apply.ts";
 import {
   LANE_ORDER, OPEN_RUN_STATES,
@@ -190,41 +191,27 @@ const DEFAULT_NEXT_TEXT: Record<Stage, string> = {
   dropped: "Nothing. The card was dropped.",
 };
 
-const NEED_OPTIONS: Record<NeedKind, string[]> = {
-  gate_failed: ["retry_gate", "hold", "drop"],
-  merge_wait: ["check_merge", "hold", "drop"],
-  merge_conflict: ["acknowledge", "check_merge", "drop"],
-  train_stalled: ["check_train", "hold", "drop"],
-  ready_to_merge: ["merge_on_github", "send_back"],
-  run_overdue: ["wait_longer", "cancel_retry", "cancel_hold"],
-  start_unclear: ["look_again", "confirm_missing", "hold"],
-  cancel_unclear: ["look_again", "treat_as_gone"],
-  host_unhealthy: [],
-  fix_not_published: ["check_publication", "rerun_fix", "hold", "review_current_head"],
-  pr_not_observed: ["check_publication", "rerun_work", "hold", "review_current_head"],
-  review_head_churn: ["retry_review", "hold"],
-  run_failed: ["retry", "hold", "drop"],
-  attempts_used: ["one_more", "hold", "drop"],
-  fix_rounds_used: ["one_more", "hold", "drop"],
-  pr_closed: ["drop", "continue_new_pr"],
-  blocked: ["remove_dependency", "drop"],
-  cannot_place: ["change_settings", "hold"],
-  batch_stuck: [],
-  awaiting_pr: ["open_pr_on_github", "drop"],
-  task_closed: ["wait_for_pr", "drop"],
-  task_issue_access: [],
-  delivery_unclear: ["acknowledge"],
-  label_delivery_unclear: ["label_applied", "label_not_applied"],
-  report_application_failed: ["acknowledge"],
-  processing_failed: ["acknowledge"],
-};
-
 export function needOptionIds(kind: NeedKind): readonly string[] {
   return NEED_OPTIONS[kind];
 }
 
 function optionLabel(kind: NeedKind, id: string): string {
   switch (id) {
+    case "dismiss": return "Dismiss";
+    case "check_batch": return "Check the batch again";
+    case "start_batch": return "Start batch";
+    case "resume_batch": return "Resume batch";
+    case "stop_batch": return "Stop batch";
+    case "release_hold": return "Release hold";
+    case "add_to_new_batch": return "Add to a new draft batch";
+    case "view_issue": return "Open issue on GitHub";
+    case "view_dependency": return "Open dependency on GitHub";
+    case "view_pull_request": return "Open pull request on GitHub";
+    case "view_batches": return "View batches";
+    case "retry_delivery": return "Retry delivery";
+    case "check_delivery": return "Check delivery again";
+    case "confirm_delivery": return "I confirmed it was delivered";
+    case "skip_delivery": return "Stop checking delivery";
     case "acknowledge": return "Acknowledge";
     case "label_applied": return "The label change applied";
     case "label_not_applied": return "The label change did not apply";
@@ -392,7 +379,7 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
       actions.push({ kind: "remove_from_batch", label: "Remove from batch", href: null, enabled: viewerMayAct,
         disabledText: deniedText });
     }
-    if (card.canReleaseHold && needIds.length === 0) {
+    if (card.canReleaseHold) {
       actions.push({ kind: "release_hold", label: "Release hold", href: null, enabled: viewerMayAct, disabledText: deniedText });
     }
     cards.push({
@@ -477,8 +464,12 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
       .filter((id) => id !== "merge_on_github" || n.pullRequest?.headSha !== null);
     const options: NeedOption[] = choices.map((id, i) => {
       const href = id === "merge_on_github" ? prUrl : id === "change_settings" ? "/settings"
-        : id === "open_pr_on_github" ? n.newPrUrl ?? null : null;
-      const link = id === "merge_on_github" || id === "change_settings" || id === "open_pr_on_github";
+        : id === "open_pr_on_github" ? n.newPrUrl ?? null
+        : id === "view_issue" && card ? issueUrl(card)
+        : id === "view_dependency" && card ? card.deps.map(cardById).find((dep) => !dependencyDone(dep))?.url ?? null
+        : id === "view_pull_request" ? prUrl
+        : id === "view_batches" ? "/#batches" : null;
+      const link = LINK_OPTIONS.includes(id);
       return {
         id, label: n.optionLabels?.[id] ?? optionLabel(n.kind, id), recommended: i === 0 && n.kind !== "label_delivery_unclear", kind: link ? "link" : "decide", href,
         needsNote: id === "send_back", enabled: viewerMayAct,
@@ -492,7 +483,7 @@ export function assembleNeutral(world: NowFacts): NowSnapshot {
       });
     return {
       id: n.id, kind: n.kind, cardId: n.cardId, batchId: n.batchId, openedAt: n.openedAt,
-      title: card ? `${keyOf(card)} ${card.title}` : batchById(n.batchId!).name,
+      title: card ? `${keyOf(card)} ${card.title}` : n.batchId === null ? "Integration" : batchById(n.batchId).name,
       summary: (n.kind === "attempts_used" || n.kind === "fix_rounds_used") && !n.summary.includes("Release hold")
         ? `${n.summary.replace(/\.$/, "")}. If you choose Hold, use Release hold on the card to resume within the existing limits.`
         : n.summary,

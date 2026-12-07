@@ -576,7 +576,7 @@ export function apply(view: View, fact: Fact, now: Ms, policy: Policy): ApplyRes
   const d = new Draft(canonical(view), fact, now, policy);
   const outcome = handle(d, fact);
   if (outcome !== null) return { changes: [], reason: outcome };
-  if (d.changes.length === 0 && d.stage === d.originalStage && !d.holdReleased) return { changes: [], reason: "unchanged" };
+  if (fact.type !== "RefreshWait" && d.changes.length === 0 && d.stage === d.originalStage && !d.holdReleased) return { changes: [], reason: "unchanged" };
   d.finish();
   return { changes: d.changes, reason: d.changes.length > 0 ? "applied" : "unchanged" };
 }
@@ -610,7 +610,6 @@ function handle(d: Draft, fact: Fact): Outcome {
       if (run?.state !== "succeeded" || !isSha(run.head_sha)) return "unknown_run";
       const work = run.kind === "work" && validWork(run.result) ? run.result : null;
       if ((work && d.stage !== "working") || (!work && (run.kind !== "fix" || d.stage !== "fix"))) return "wrong_state";
-      d.setPublication(run.id, null);
       const reason = work
         ? `Pull request #${work.pr_number} has not been verified to contain reported commit ${run.head_sha}.`
         : `The pull request has not been observed at reported fix commit ${run.head_sha}.`;
@@ -706,6 +705,20 @@ function handle(d: Draft, fact: Fact): Outcome {
       return decision(d, fact);
     case "BatchCommand":
       return batchCommand(d, fact);
+    case "RefreshWait": {
+      const card = d.card;
+      if (card?.id !== fact.card_id) return "no_card";
+      if (!isFinalStage(card.stage) && isObservedHead(card, card.head_sha, "closed")) {
+        d.openNeed("pr_closed", `pull request ${card.pr_number} closed without a merge`);
+      } else if (d.stage === "merge" && !d.coreMerge && d.policy.merge === "owner" && card.pr_number !== null) {
+        d.openNeed("ready_to_merge", "review approved");
+      }
+      return null;
+    }
+    case "PlacementRestored":
+      if (d.card?.id !== fact.card_id) return "no_card";
+      for (const need of openNeedsOf(d.needs)) if (need.kind === "cannot_place") d.resolveNeed(need, "placement_restored", null);
+      return null;
     case "HostChanged": {
       if (!isId(fact.host_id) || typeof fact.enabled !== "boolean") return "invalid";
       if (d.card === null) return "no_card";
@@ -1022,6 +1035,10 @@ function pipeline(d: Draft, fact: PipelineFact): Outcome {
     d.openNeed("merge_conflict", fact.reason, {}, d.now, ["acknowledge"]);
     return null;
   }
+  if (fact.state === "gate_recovered") {
+    resolve("gate_failed");
+    return null;
+  }
   if (fact.state === "train_resolved") {
     resolve("train_stalled");
     return null;
@@ -1211,8 +1228,20 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
     }
     return null;
   }
+  if (need.kind === "task_issue_access") {
+    if (option !== "acknowledge" || !isId(by)) return "invalid_option";
+    if (need.acknowledged_at != null) return "resolved";
+    // Keep the entry open for scheduling until the task source confirms recovery.
+    d.changes.push({ type: "need_acknowledge", need_id: need.id, at: d.now });
+    return null;
+  }
   d.resolveNeed(need, option, by, true);
   switch (need.kind) {
+    case "batch_stuck":
+      if (option === "stop_batch" && d.batch !== null) {
+        return batchCommand(d, { type: "BatchCommand", batch_id: d.batch.id, command: "stop" });
+      }
+      break;
     case "pr_not_observed":
     case "fix_not_published": {
       const card = d.card;
@@ -1224,7 +1253,10 @@ function decision(d: Draft, fact: OwnerDecision): Outcome {
         d.setPublication(null, null);
         if (work) d.observePr(null);
       }
-      if (option === "hold") d.ownerHeld = true;
+      if (option === "hold") {
+        d.ownerHeld = true;
+        d.setPublication(runId, null);
+      }
       if (option === "review_current_head") {
         const run = d.runs.find((candidate) => candidate.id === runId);
         const current = publicationReviewHead(d.view());

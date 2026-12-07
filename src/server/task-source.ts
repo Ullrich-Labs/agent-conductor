@@ -18,6 +18,7 @@ export function storedTaskSource(db: Db, keys: Pick<ReturnType<typeof createKeyS
 
   return {
     separatePolls: true,
+    isConfigured: () => getSecretRevision(db, name) !== undefined,
     async readChanges(repo, cursor, ...options) {
       if (getSecretRevision(db, name) !== undefined) return source.readChanges(repo, cursor, ...options);
       return { cursor: cursor ?? { since: null, validators: {} }, issues: [], unavailable: [], pullRequests: [] };

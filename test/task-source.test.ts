@@ -205,7 +205,7 @@ test("GitHub PR reads publish every valid head before the next request", async (
       const poll = dedicatedLane ? { lane: "pulls" as const, intervalMs: 1_000 } : undefined;
       for (round = 0; round < 3; round++) {
         trace.length = expected.length = reads.length = 0;
-        const batch = await source.readChanges(repo, cursor, targets, undefined, undefined, poll, capture);
+        const batch: Awaited<ReturnType<TaskSource["readChanges"]>> = await source.readChanges(repo, cursor, targets, undefined, undefined, poll, capture);
         assert.deepEqual(reads, [1, 2, 3, 4, "page 1", "page 2", "page 3"]);
         assert.deepEqual(trace, expected, "each response publishes its heads before the next request");
         cursor = batch.cursor;

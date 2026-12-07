@@ -99,6 +99,8 @@ export type TaskPullHead = TaskPullRequest | { number: number; headSha: string; 
 export type CaptureTaskPull = (number?: number) => (pull: TaskPullHead) => void;
 
 export interface TaskSource {
+  /** True when a source can attempt to read, even if no work is returned by a poll. */
+  isConfigured?(): boolean;
   readonly separatePolls?: true;
   readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal,
     remainingMs?: () => number, poll?: TaskPoll, capturePull?: CaptureTaskPull): Promise<TaskSourceBatch>;

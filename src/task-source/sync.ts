@@ -322,7 +322,8 @@ function syncIssueAccess(
   }
 
   const pending = observation.missing;
-  if (pending !== undefined && (pending.reported || at <= pending.lastSeenAt)) return false;
+  if (pending?.reported) return false;
+  if (pending !== undefined && at <= pending.lastSeenAt) return false;
   const firstSeenAt = pending?.firstSeenAt ?? at;
   const observations = (pending?.observations ?? 0) + 1;
   const reported = observations >= MISSING_OBSERVATIONS && at - firstSeenAt >= MISSING_MINIMUM_MS;

@@ -1,14 +1,16 @@
 import * as db from "../db/index.ts";
 import { applyPullObservation, capturePullObservation } from "../db/task-source.ts";
 import { eligibleMerge } from "../db/migrations/0019-gate-and-merge.ts";
-import { approvedHeadChanged, coreDeadlines, currentGate } from "../db/gate.ts";
+import { approvedHeadChanged, coreDeadlines, currentGate, expiredCoreWaits } from "../db/gate.ts";
 import {
   gateOutcome, hasReportedMerge, sameCandidate, sameTarget, validGitHubSha, validTarget,
   type GateAttempt, type GateResult, type MergeCandidate, type MergeResult, type MergeTarget, type PullHeadObservation, type PullRequestState,
 } from "../engine/gate.ts";
-import type { AssignResult, CardInfo, Fact, PipelineEvent, View, Want } from "../engine/types.ts";
+import { NEED_OPTIONS } from "../engine/policy.ts";
+import type { AssignResult, CardInfo, Fact, PipelineEvent, ProcessingFailed, View, Want } from "../engine/types.ts";
 import { callPort, type PortCall } from "./call.ts";
 import type { Checkpoint } from "./outbox.ts";
+import { trainPrerequisiteProgress } from "./view.ts";
 import type { Clock, CorePipelinePorts, GateRunner, GitHubAdmission, ObservePullHead } from "./ports.ts";
 
 const MINUTE = 60_000;
@@ -38,6 +40,7 @@ interface Options {
   pollMs: number;
   assertOwner(): void;
   apply(fact: Fact, at: number): unknown;
+  tryItem(failure: ProcessingFailed, at: number, process: () => void): boolean;
   want(view: View): Want;
   wake(): void;
   onError(error: unknown): void;
@@ -55,8 +58,15 @@ const WAIT_REASON = {
   confirmation: "GitHub has not confirmed the outcome of the merge request.",
   ports: "GitHub admission ports are unavailable. Restore them before checking this merge.",
   runner: "The full gate runner is unavailable. Restore it before retrying the gate.",
+  timeout: "The full gate reached its deadline. Retry on the current candidate.",
   cleanup: "The previous full gate runner did not stop in time. Retry after it has stopped.",
 };
+
+function trainWaitReason(cause: string): string {
+  return cause === "train:prerequisite cycle"
+    ? "A prerequisite cycle blocks the merge train. A prerequisite must merge after the card waiting for it."
+    : `This card blocks the merge train while it waits on ${cause.slice(6)}.`;
+}
 
 export class GateMergeLoop {
   readonly #options: Options;
@@ -121,12 +131,14 @@ export class GateMergeLoop {
   }
 
   #wait(cardId: number, cause: string, at: number): void {
+    const existingTrain = "core_wait.deadline_at IS NOT NULL AND core_wait.cause LIKE 'train:%' AND excluded.cause LIKE 'train:%'";
     db.run(this.#db, `INSERT INTO core_wait(card_id, cause, deadline_at, timeout_ms)
       VALUES (:cardId, :cause, :deadline, :timeout)
-      ON CONFLICT(card_id) DO UPDATE SET cause = excluded.cause, deadline_at = excluded.deadline_at,
-        timeout_ms = excluded.timeout_ms, surfaced = 0
-      WHERE core_wait.deadline_at IS NULL OR (core_wait.cause <> excluded.cause
-        AND NOT (core_wait.cause LIKE 'train:%' AND excluded.cause LIKE 'train:%'))`,
+      ON CONFLICT(card_id) DO UPDATE SET cause = excluded.cause,
+        deadline_at = CASE WHEN ${existingTrain} THEN core_wait.deadline_at ELSE excluded.deadline_at END,
+        timeout_ms = excluded.timeout_ms,
+        surfaced = CASE WHEN ${existingTrain} THEN core_wait.surfaced ELSE 0 END
+      WHERE core_wait.deadline_at IS NULL OR core_wait.cause <> excluded.cause`,
     { cardId, cause, deadline: at + this.#waitMs, timeout: this.#waitMs });
   }
 
@@ -140,15 +152,10 @@ export class GateMergeLoop {
       WHERE invalidated_at IS NULL AND state = 'running' AND deadline_at <= :at`, { at })) {
       this.#recordGateOutcome(attempt, "timed_out", at);
     }
-    const waits = db.all<{ card_id: number; cause: string }>(this.#db,
-      `SELECT card_id, cause FROM core_wait w WHERE deadline_at <= :at AND (surfaced = 0 OR
-        (cause = 'merge' AND NOT EXISTS (
-          SELECT 1 FROM needs_owner n WHERE n.card_id = w.card_id AND n.kind = 'merge_wait' AND n.resolved_at IS NULL
-        )))`, { at });
-    for (const { card_id, cause } of waits) {
+    for (const { card_id, cause } of expiredCoreWaits(this.#db, at)) {
       db.run(this.#db, "UPDATE core_wait SET surfaced = 1 WHERE card_id = :card_id", { card_id });
       if (cause.startsWith("train:")) {
-        this.#fact(card_id, { state: "stalled", reason: `This card blocks the merge train while it waits on ${cause.slice(6)}.` }, at);
+        this.#fact(card_id, { state: "stalled", reason: trainWaitReason(cause) }, at);
       } else if (cause === "candidate" || cause === "merge") {
         if (!this.#options.ports && cause === "candidate" && db.getCard(this.#db, card_id)?.stage === "gate") {
           this.#fact(card_id, { state: "failed", reason: WAIT_REASON.runner }, at);
@@ -163,7 +170,8 @@ export class GateMergeLoop {
   }
 
   /** Expiry is synchronous. Slow inspection, gate execution and GitHub delivery run independently. */
-  tick(at: number, views: View[], schedule: AssignResult, pipelineBatches: ReadonlySet<number>): void {
+  tick(at: number, views: View[], schedule: AssignResult,
+    pipelineBatches: ReadonlySet<number>): void {
     const { ports } = this.#options;
     const actions = db.all<Action>(this.#db, ACTION + " ORDER BY i.outbox_id");
     const active = new Set(actions.map((action) => action.card_id));
@@ -184,13 +192,22 @@ export class GateMergeLoop {
       }
       this.#trackTrain(views, schedule, pipelineBatches, at);
       for (const { card, needs } of observed) {
+        const gate = currentGate(this.#db, card!.id);
+        const job = this.#gateJobs.get(card!.id);
+        const openFailure = db.one<{ reason: string }>(this.#db, `SELECT reason FROM needs_owner
+          WHERE card_id = :id AND kind = 'gate_failed' AND resolved_at IS NULL`, { id: card!.id });
+        if (gate?.state === "failed" && !openFailure) {
+          this.#fact(card!.id, { state: "failed", reason: gate.failure === "timed_out" ? WAIT_REASON.timeout
+            : "The last gate attempt failed. Retry the full gate on the current commits." }, at);
+        } else if (!job && openFailure?.reason === WAIT_REASON.cleanup) {
+          this.#fact(card!.id, { state: "gate_recovered" }, at);
+          this.#options.wake();
+        }
         if (hasReportedMerge(card!)) {
           if (!needs.some((need) => need.kind === "merge_conflict" && need.resolved_at === null)) {
             this.#fact(card!.id, { state: "evidence_missing" }, at);
           }
         } else if (card!.stage !== "review" && card!.hold === "none") {
-          const gate = currentGate(this.#db, card!.id);
-          const job = this.#gateJobs.get(card!.id);
           if (!gate && job) {
             this.#clearWait(card!.id, "candidate");
             if (job.cleanupBy !== undefined && job.cleanupBy <= at) {
@@ -252,18 +269,32 @@ export class GateMergeLoop {
     }
     const waiting = new Map(schedule.waits.map((wait) => [wait.card_id, wait.reason]));
     const tracked = new Set<number>();
-    for (const view of front.values()) {
+    let prerequisiteProgress: ReturnType<typeof trainPrerequisiteProgress> | undefined;
+    for (const [batchId, view] of front) {
       const { card, merge_intent_open } = view;
       if (!card || merge_intent_open || card.stage === "gate" || card.stage === "merge") continue;
-      const needs = view.needs.filter((need) => need.kind !== "train_stalled" || need.resolved_at !== null);
-      const reason = needs.length === view.needs.length ? waiting.get(card.id) : this.#options.want({
-        ...view, needs,
-        // Recompute the scheduling reason without the alert and its derived hold.
-        card: { ...card, hold: card.owner_held === 1 ? "blocked" : "none" },
-      }).blocked;
-      if (reason !== "pr_unobserved" && reason !== "dependency_open") continue;
-      tracked.add(card.id);
-      this.#wait(card.id, `train:${reason.replaceAll("_", " ")}`, at);
+      const evaluated = this.#options.tryItem({ type: "ProcessingFailed", item: "schedule", batch_id: batchId }, at, () => {
+        const needs = view.needs.filter((need) => need.kind !== "train_stalled" || need.resolved_at !== null);
+        const reason = needs.length === view.needs.length ? waiting.get(card.id) : this.#options.want({
+          ...view, needs,
+          // Recompute the scheduling reason without the alert and its derived hold.
+          card: { ...card, hold: card.owner_held === 1 ? "blocked" : "none" },
+        }).blocked;
+        if (reason !== "pr_unobserved" && reason !== "dependency_open") return;
+        const progress = reason === "dependency_open"
+          ? (prerequisiteProgress ??= trainPrerequisiteProgress(this.#db, views, at))(card.id)
+          : "waiting";
+        if (progress === "progress") return;
+        const cause = progress === "cycle" ? "train:prerequisite cycle" : `train:${reason.replaceAll("_", " ")}`;
+        this.#wait(card.id, cause, at);
+        const entry = view.needs.find((need) => need.kind === "train_stalled" && need.resolved_at === null);
+        if (entry) {
+          const options = NEED_OPTIONS.train_stalled;
+          db.refreshNeedsOwner(this.#db, entry.id, trainWaitReason(cause), options, options[0] ?? null);
+        }
+        tracked.add(card.id);
+      });
+      if (!evaluated) tracked.add(card.id); // Keep the last known wait if evaluation failed.
     }
     const alerts = db.all<{ card_id: number }>(this.#db, `SELECT card_id FROM needs_owner
       WHERE kind = 'train_stalled' AND resolved_at IS NULL AND card_id IS NOT NULL`);
@@ -347,7 +378,12 @@ export class GateMergeLoop {
       if (current?.state !== "running" && current?.state !== "failed") this.#wait(cardId, "candidate", at);
       return;
     }
-    if (this.#clearWait(cardId, "candidate")) this.#fact(cardId, { state: "candidate_ready" }, at);
+    if (this.#clearWait(cardId, "candidate")) {
+      const unavailableRunner = db.one(this.#db, `SELECT 1 FROM needs_owner WHERE card_id = :id
+        AND kind = 'gate_failed' AND resolved_at IS NULL AND reason = :reason`, { id: cardId, reason: WAIT_REASON.runner });
+      if (unavailableRunner) this.#fact(cardId, { state: "gate_recovered" }, at);
+      this.#fact(cardId, { state: "candidate_ready" }, at);
+    }
     if (current?.state === "passed") {
       this.#reserveMerge(current, at);
       return;
@@ -494,7 +530,7 @@ export class GateMergeLoop {
       failure: passed ? null : outcome === "timed_out" ? "timed_out" : "failed" });
     if (passed) this.#wait(attempt.card_id, "candidate", at);
     this.#fact(attempt.card_id, passed ? { state: "passed" } : { state: "failed", reason: outcome === "timed_out"
-      ? "The full gate reached its deadline. Retry on the current candidate."
+      ? WAIT_REASON.timeout
       : outcome === "interrupted" ? "The coordinator restarted before the full gate finished. Retry the interrupted gate."
         : reason ?? "The runner did not confirm a full gate pass on the assigned commit." }, at);
   }
