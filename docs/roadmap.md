@@ -26,7 +26,7 @@ Content:
 - Merge train: one card at a time, in order, through GitHub.
 - Publish accepted review summaries in the pull request conversation, with optional native GitHub approvals for the exact reviewed head.
 - A deadline on every wait.
-- Servers read over SSH: load, disk, worktrees, branches, containers. See the [inventory prototype](operations/ssh-inventory.md).
+- Servers read over SSH: load, disk, worktrees, branches, containers. See the [read-only inventory](operations/ssh-inventory.md).
 - Cleanup proposals that the owner approves. See the [worktree and branch preview](operations/cleanup-preview.md).
 - Deploy windows.
 

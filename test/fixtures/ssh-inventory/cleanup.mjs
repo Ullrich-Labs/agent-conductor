@@ -1,3 +1,18 @@
+export function physicalCheckout(path, overrides = {}) {
+  return {
+    path,
+    realPath: path,
+    device: "0:1",
+    inode: String(path.length),
+    mountId: "1",
+    mountPoint: "/",
+    mountRoot: "/",
+    filesystem: "ext4",
+    hasSubmounts: false,
+    ...overrides,
+  };
+}
+
 export function cleanupFixture(now = 1_800_000_000_000) {
   const route = { host: "cleanup.example.invalid", port: 22 };
   const repository = "/data/sample";
@@ -33,6 +48,7 @@ export function cleanupFixture(now = 1_800_000_000_000) {
   };
   const sample = {
     ...route, status: "partial", containers: { status: "missing_tool" }, repositories: [repo],
+    checkoutPaths: { status: "ok", data: worktrees.map(({ path }, index) => physicalCheckout(path, { inode: String(index + 1) })) },
   };
   const inventory = { startedAt: now - 3000, finishedAt: now - 2000, hosts: [sample] };
   const evidence = {
@@ -42,7 +58,11 @@ export function cleanupFixture(now = 1_800_000_000_000) {
     observedAt: now - 1000,
     protection: { complete: true, defaultBranch: { ...branches[0] }, protectedBranches: ["release"] },
     worktrees: worktrees.map(({ path, branch, head }) => ({ path, branch, head, activity: "inactive", dirty: false })),
-    branches: branches.map((branch) => ({ ...branch, activity: "inactive" })),
+    branches: branches.map((branch) => ({
+      ...branch,
+      activity: "inactive",
+      checkedOut: worktrees.some((worktree) => worktree.branch === `refs/heads/${branch.name}`),
+    })),
     ancestry: [
       { head: merged, baseHead: base, isAncestor: true },
       { head: unique, baseHead: base, isAncestor: false },
