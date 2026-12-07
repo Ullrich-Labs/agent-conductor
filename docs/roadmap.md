@@ -23,10 +23,10 @@ Done when: one real batch runs from start to review to fix without anyone asking
 Content:
 
 - The core runs the test gate on the exact commit.
-- Merge train: one card at a time, in order, through GitHub.
+- Merge train: one card at a time, in order, through GitHub. See the [gate and merge acceptance checks](design/gate-and-merge.md).
 - A deadline on every wait.
-- Servers read over SSH: load, disk, worktrees, branches, containers.
-- Cleanup proposals that the owner approves.
+- Servers read over SSH: load, disk, worktrees, branches, containers. See the [inventory prototype](operations/ssh-inventory.md).
+- Cleanup proposals that the owner approves. See the [worktree and branch preview](operations/cleanup-preview.md).
 - Deploy windows.
 
 Done when: a batch merges with no agent pushing to the main branch, and no card can stall without a "Needs you"
