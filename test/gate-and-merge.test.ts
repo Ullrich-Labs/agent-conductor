@@ -9,7 +9,8 @@ import test, { type TestContext } from "node:test";
 import * as db from "../src/db/index.ts";
 import { updateCardTaskPullRequest, updateProjectTaskCursor } from "../src/db/task-source.ts";
 import { gateOutcome, type GateAttempt, type GateResult, type MergeCandidate } from "../src/engine/gate.ts";
-import { EngineLoop, type Clock, type GateRunner, type GitHubAdmission, type LoopOptions } from "../src/loop/index.ts";
+import { EngineLoop, type Alert, type Clock, type GateRunner, type GitHubAdmission, type LoopOptions, type Notifier } from "../src/loop/index.ts";
+import { buildSchedule, trainPrerequisiteProgress } from "../src/loop/view.ts";
 import type { NowSnapshot } from "../src/now/contract.ts";
 import { personalizeSnapshot } from "../src/now/projection.ts";
 import { FakeAgentRuntime } from "../src/runtime/fake.ts";
@@ -150,6 +151,7 @@ function setup(t: TestContext, opts: {
   cards?: number; parallelLimit?: number; file?: boolean; safetyIntervalMs?: number; waitTimeoutMs?: number;
   admission?: GitHubAdmission;
   checkpoint?: LoopOptions["checkpoint"];
+  notifier?: LoopOptions["notifier"];
   runtime?: LoopOptions["runtime"];
   reviewPublication?: LoopOptions["reviewPublication"];
   taskSource?: LoopOptions["taskSource"] | ((conn: db.Db) => LoopOptions["taskSource"]);
@@ -177,7 +179,7 @@ function setup(t: TestContext, opts: {
     const taskSource = typeof opts.taskSource === "function" ? opts.taskSource(conn) : opts.taskSource;
     return { clock, runtime: opts.runtime ?? new FakeAgentRuntime(), retryBaseMs: 10, safetyIntervalMs: opts.safetyIntervalMs ?? 1_000,
       portTimeoutMs: 100, corePipeline: withPipeline ? { github: opts.admission ?? github, runner, gateTimeoutMs: 90, waitTimeoutMs: opts.waitTimeoutMs ?? 50 } : undefined,
-      checkpoint: opts.checkpoint, taskSource, reviewPublication: opts.reviewPublication,
+      checkpoint: opts.checkpoint, notifier: opts.notifier, taskSource, reviewPublication: opts.reviewPublication,
       onError: (error) => { errors.push(error); },
     };
   }
@@ -2263,6 +2265,135 @@ test("a train shares a live gate deadline through a prerequisite in another batc
   await f.tick(gate.deadline_at - f.clock.now());
   assert.ok(f.needs("gate_failed").some(({ card_id }) => card_id === 4));
   assert.deepEqual(f.needs("train_stalled"), []);
+});
+
+test("a train follows a merging prerequisite's deadline without flapping train_stalled or notifying", async (t) => {
+  const alerts: Alert[] = [];
+  const notifier: Notifier = {
+    async send(alert) { alerts.push(alert); return { state: "sent", value: undefined }; },
+    async lookup() { return { state: "not_found" }; },
+  };
+  const f = setup(t, { cards: 3, notifier });
+  moveToRunningBatch(f, 3);
+  waitForDependency(f, 1, 3);
+  f.github.reply = "pending";
+  f.approve(2);
+  f.approve(3);
+  await f.start();
+  await f.tick(10);
+  const job = (cardId: number) => f.runner.jobs.findIndex(({ attempt }) => attempt.card_id === cardId);
+  f.runner.pass(job(2));
+  f.runner.pass(job(3));
+  await drain();
+  await f.tick(10);
+  const mergeWait = db.one<{ cause: string; deadline_at: number }>(f.conn,
+    "SELECT cause, deadline_at FROM core_wait WHERE card_id = 3")!;
+  assert.equal(mergeWait.cause, "merge");
+  assert.equal(f.intentCount(), 1);
+  // Advance past when a front wait starting at the gate pass (1010 + 50 = 1060) would expire,
+  // while the prerequisite's own merge deadline (1020 + 50 = 1070) is still open.
+  await f.tick(mergeWait.deadline_at - f.clock.now() - 10);
+  assert.ok(f.clock.now() < mergeWait.deadline_at);
+  assert.deepEqual(f.needs("train_stalled"), []);
+  assert.deepEqual(f.needs("merge_wait"), []);
+  assert.deepEqual(alerts, []);
+  // Once the prerequisite's own merge deadline passes without progress, its own entry opens.
+  await f.tick(mergeWait.deadline_at - f.clock.now());
+  assert.deepEqual(f.needs("merge_wait").map(({ card_id }) => card_id), [3]);
+  assert.deepEqual(f.needs("train_stalled"), []);
+  assert.equal(db.all(f.conn, "SELECT id FROM needs_owner WHERE kind = 'train_stalled'").length, 0);
+  assert.deepEqual(alerts.map(({ kind, card_id }) => [kind, card_id]), [["merge_wait", 3]]);
+  await f.tick(50);
+  assert.equal(db.all(f.conn, "SELECT id FROM needs_owner WHERE kind = 'train_stalled'").length, 0);
+  assert.deepEqual(alerts.map(({ kind, card_id }) => [kind, card_id]), [["merge_wait", 3]]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a train follows a prerequisite's candidate preparation deadline without flapping", async (t) => {
+  for (const mode of ["unmergeable", "slow_inspect"] as const) {
+    await t.test(mode, async (t) => {
+      const alerts: Alert[] = [];
+      const notifier: Notifier = {
+        async send(alert) { alerts.push(alert); return { state: "sent", value: undefined }; },
+        async lookup() { return { state: "not_found" }; },
+      };
+      const f = setup(t, { cards: 3, notifier });
+      moveToRunningBatch(f, 3);
+      waitForDependency(f, 1, 3);
+      if (mode === "unmergeable") {
+        f.github.unmergeable.add(3);
+        f.approve(2);
+        f.approve(3);
+        await f.start();
+      } else {
+        const reviewer = db.insertHost(f.conn, { name: "reviewer" }, f.clock.now(), null);
+        db.addSlot(f.conn, reviewer, "reviewer", f.clock.now(), null);
+        const inspect = f.github.inspect;
+        f.github.inspect = (repo, pr, signal, observeHead) => pr === 3
+          ? new Promise((resolve) => { signal.addEventListener("abort", () => resolve({ state: "unavailable" }), { once: true }); })
+          : inspect(repo, pr, signal, observeHead);
+        f.approve(2);
+        await f.start();
+        await f.tick(10);
+        // Card 3's review approves after startup while its GitHub inspect stays in flight.
+        const { launch_key } = db.getOpenRun(f.conn, 3)!;
+        assert.equal(f.loop.accept({ type: "RunReported", card_id: 3, launch_key,
+          result: { verdict: "approve", reviewed_sha: H1, findings: [] } }).reason, "applied");
+        await drain();
+      }
+      const candidateWait = db.one<{ cause: string; deadline_at: number }>(f.conn,
+        "SELECT cause, deadline_at FROM core_wait WHERE card_id = 3")!;
+      assert.equal(candidateWait.cause, "candidate");
+      assert.equal(db.one<{ deadline_at: number | null }>(f.conn,
+        "SELECT deadline_at FROM core_wait WHERE card_id = 1")?.deadline_at ?? null, null);
+      if (mode === "unmergeable") {
+        await f.tick(candidateWait.deadline_at - f.clock.now() - 1);
+        assert.deepEqual(f.needs("train_stalled"), []);
+        assert.deepEqual(f.needs("merge_wait"), []);
+        assert.deepEqual(alerts, []);
+        await f.tick(1);
+      } else {
+        // Wake directly at the prerequisite's deadline without an intermediate pass.
+        await f.tick(candidateWait.deadline_at - f.clock.now());
+      }
+      assert.deepEqual(f.needs("merge_wait").map(({ card_id }) => card_id), [3]);
+      assert.deepEqual(f.needs("train_stalled"), []);
+      assert.equal(db.all(f.conn, "SELECT id FROM needs_owner WHERE kind = 'train_stalled'").length, 0);
+      assert.deepEqual(alerts.map(({ kind, card_id }) => [kind, card_id]), [["merge_wait", 3]]);
+      assert.deepEqual(f.errors, []);
+    });
+  }
+});
+
+test("expired prerequisite core waits, train waits, and overdue runs do not count as train progress", async (t) => {
+  await t.test("overdue open run", (t) => {
+    const f = setup(t, { cards: 3 });
+    moveToRunningBatch(f, 3);
+    waitForDependency(f, 1, 3);
+    f.approve(2);
+    db.run(f.conn, `INSERT INTO run
+      (card_id, kind, attempt, launch_key, state, started_at, deadline_at, created_at)
+      VALUES (3, 'work', 1, 'work-3-1', 'running', 1000, 1500, 1000)`);
+    const { views } = buildSchedule(f.conn);
+    assert.equal(trainPrerequisiteProgress(f.conn, views, 1_499)(1), "progress");
+    assert.equal(trainPrerequisiteProgress(f.conn, views, 1_500)(1), "waiting");
+    assert.equal(trainPrerequisiteProgress(f.conn, views, 1_501)(1), "waiting");
+  });
+
+  for (const cause of ["candidate", "merge", "train:dependency open"] as const) {
+    await t.test(`core_wait ${cause}`, (t) => {
+      const f = setup(t, { cards: 3 });
+      moveToRunningBatch(f, 3);
+      waitForDependency(f, 1, 3);
+      f.approve(2);
+      db.run(f.conn, `INSERT INTO core_wait (card_id, cause, deadline_at, timeout_ms)
+        VALUES (3, :cause, 1500, 50)`, { cause });
+      const { views } = buildSchedule(f.conn);
+      assert.equal(trainPrerequisiteProgress(f.conn, views, 1_499)(1), cause.startsWith("train:") ? "waiting" : "progress");
+      assert.equal(trainPrerequisiteProgress(f.conn, views, 1_500)(1), "waiting");
+      assert.equal(trainPrerequisiteProgress(f.conn, views, 1_501)(1), "waiting");
+    });
+  }
 });
 
 test("a held prerequisite with its own dependency supplies the train's owner action", async (t) => {

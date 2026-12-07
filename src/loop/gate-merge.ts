@@ -190,7 +190,6 @@ export class GateMergeLoop {
         this.#clearWait(card_id, "merge");
         this.#fact(card_id, { state: "merge_resolved" }, at);
       }
-      this.#trackTrain(views, schedule, pipelineBatches, at);
       for (const { card, needs } of observed) {
         const gate = currentGate(this.#db, card!.id);
         const job = this.#gateJobs.get(card!.id);
@@ -226,6 +225,7 @@ export class GateMergeLoop {
           AND b.state = 'running' AND m.state IN ('queued', 'active')
       ) AND card_id NOT IN (SELECT g.card_id FROM merge_intent i JOIN gate_attempt g ON g.id = i.gate_attempt_id
         WHERE i.resolved_at IS NULL)`);
+      this.#trackTrain(views, schedule, pipelineBatches, at);
       this.#expire(at);
     });
     this.#cancelObsoleteGates(at);

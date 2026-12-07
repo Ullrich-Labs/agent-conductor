@@ -175,7 +175,10 @@ export function trainPrerequisiteProgress(conn: db.Db, views: readonly View[], a
   const cardNeeds = new Set(ownerNeeds.flatMap(({ card_id }) => card_id === null ? [] : [card_id]));
   const batchNeeds = new Set(ownerNeeds.flatMap(({ batch_id }) => batch_id === null ? [] : [batch_id]));
   const runsWithDeadlines = new Set(db.listOpenRuns(conn)
-    .flatMap(({ card_id, deadline_at }) => deadline_at === null ? [] : [card_id]));
+    .flatMap(({ card_id, deadline_at }) => deadline_at !== null && deadline_at > at ? [card_id] : []));
+  const coreWaitsWithDeadlines = new Set(db.all<{ card_id: number }>(conn, `SELECT card_id FROM core_wait
+    WHERE cause IN ('candidate', 'merge') AND deadline_at IS NOT NULL AND deadline_at > :at`, { at })
+    .map(({ card_id }) => card_id));
   const results = new Map<number, PrerequisiteProgress>();
   let mergeAcks: ReturnType<typeof pendingExternalMergeAcks> | undefined;
 
@@ -229,7 +232,7 @@ export function trainPrerequisiteProgress(conn: db.Db, views: readonly View[], a
     }
     const gate = card?.stage === "gate" ? currentGate(conn, cardId) : undefined;
     const liveGate = gate?.state === "running" && gate.deadline_at > at;
-    if (covered || liveGate || (result.upstream.length === 0 && runsWithDeadlines.has(cardId))) {
+    if (covered || liveGate || coreWaitsWithDeadlines.has(cardId) || (result.upstream.length === 0 && runsWithDeadlines.has(cardId))) {
       result.status = "progress";
     }
     return result;
