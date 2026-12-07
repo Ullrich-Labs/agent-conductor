@@ -5,6 +5,7 @@ import type {
   AgentKind,
   CardInfo,
   CardStage,
+  DependencyInfo,
   FindingInfo,
   Id,
   NeedInfo,
@@ -51,6 +52,9 @@ export function canonical(view: View): View {
             needs: [...view.batch.needs].sort(byId).map(copyNeed),
           },
     pr_owner_card_id: view.pr_owner_card_id ?? null,
+    core_merge: view.core_merge,
+    merge_intent_open: view.merge_intent_open,
+    merge_intent_card_id: view.merge_intent_card_id,
   };
 }
 
@@ -165,9 +169,13 @@ export function unwaivedDropped(view: View): Id[] {
   return view.dependencies.filter((d) => d.stage === "dropped" && d.waived !== true).map((d) => d.card_id);
 }
 
-/** Whether a dependency is open: not done, and not dropped and waived by the owner. */
+export function dependencyDone(dependency: DependencyInfo): boolean {
+  return dependency.stage === "done" && !dependency.awaiting_merge_ack;
+}
+
+/** A dependency stays open until completed or dropped and waived by the owner. */
 export function dependencyOpen(view: View): boolean {
-  return view.dependencies.some((d) => d.stage !== "done" && !(d.stage === "dropped" && d.waived === true));
+  return view.dependencies.some((d) => d.waived !== true && !dependencyDone(d));
 }
 
 function latest(runs: readonly RunInfo[], test: (r: RunInfo) => boolean): RunInfo | undefined {
@@ -250,6 +258,17 @@ export function canReleaseHold(card: CardInfo, hasOpenNeed: boolean): boolean {
   return !isFinalStage(card.stage) && !hasOpenNeed && card.owner_held === 1;
 }
 
+export function mergeTrainBlocker(view: View): Id | undefined {
+  if (view.merge_intent_card_id !== undefined) {
+    return view.merge_intent_card_id === view.card?.id ? undefined : view.merge_intent_card_id;
+  }
+  const member = view.membership;
+  if (member === null) return;
+  return view.batch?.members
+    .filter((m) => m.position < member.position && (m.state === "queued" || m.state === "active"))
+    .sort((a, b) => a.position - b.position)[0]?.card_id;
+}
+
 export function wantOf(view: View, policy: Policy): Want {
   const card = view.card;
   const membership = view.membership;
@@ -282,6 +301,10 @@ export function wantOf(view: View, policy: Policy): Want {
     return blockedWant(base, need === "work" ? "work_publication" : "fix_publication", "merge");
   }
   if (need === "review" && !isObservedHead(card, card.head_sha)) return blockedWant(base, "pr_unobserved", "merge");
+  if (card.stage === "gate") return blockedWant(base, "gate_pending", "gate");
+  if (card.stage === "merge" && view.core_merge) {
+    return blockedWant(base, mergeTrainBlocker(view) === undefined ? "merge_pending" : "merge_train", "merge");
+  }
   if (need === "owner") return blockedWant(base, "owner_decision", "owner");
   if (need === "nothing") return blockedWant(base, "none", "nothing");
   if (exhaustion(view, need, policy) !== null) return blockedWant(base, "owner_decision", "owner");

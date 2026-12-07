@@ -1,15 +1,18 @@
 import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { hasReportedMerge } from "../engine/gate.ts";
 import { acquireLoopOwner, ownsLoop, releaseLoopOwner, renewLoopOwner } from "../db/loop-owner.ts";
 import * as db from "../db/index.ts";
+import { applyPullObservation, capturePullObservation } from "../db/task-source.ts";
 import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy, type ProcessingFailed } from "../engine/index.ts";
 import { hasStartReport, InvalidStoredReport, readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
 import { DEFAULT_SAFETY_INTERVAL_MS, type RuntimeHealth } from "../runtime/runtime.ts";
-import { syncProjectTasks } from "../task-source/sync.ts";
+import { StaleTaskSyncError, syncProjectTasks } from "../task-source/sync.ts";
 import { callPort, type PortCall } from "./call.ts";
+import { GateMergeLoop } from "./gate-merge.ts";
 import { applyFact, applyTaskFact } from "./facts.ts";
 import { enqueueTaskStatus, Outbox, type Checkpoint, type OutboxOptions, type TaskStatus } from "./outbox.ts";
-import type { Clock, Notifier, TaskSource } from "./ports.ts";
+import type { Clock, CorePipelinePorts, Notifier, TaskSource } from "./ports.ts";
 import { observedStatus, RunRuntime, type RuntimeProvider } from "./runtime.ts";
 import { buildSchedule } from "./view.ts";
 
@@ -43,6 +46,8 @@ export interface LoopOptions {
   runtime: RuntimeProvider;
   taskSource?: TaskSource;
   notifier?: Notifier;
+  /** Inject the vetted GitHub admission boundary and trusted runner together. */
+  corePipeline?: CorePipelinePorts;
   reporting?: OutboxOptions["reporting"];
   /** Read the latest routing and limits. The supplied installation id must remain the launch-key namespace. */
   policy?: (installationId: string, projectId?: number) => Policy;
@@ -63,6 +68,7 @@ export class EngineLoop {
   #db: db.Db;
   #clock: Clock;
   #outbox: Outbox;
+  #pipeline: GateMergeLoop;
   #runtime: RunRuntime;
   #safetyInterval: number;
   #retryBaseMs: number;
@@ -113,6 +119,14 @@ export class EngineLoop {
       apply: (fact, at) => this.#apply(fact, at, "outbox").reason === "applied",
     };
     this.#outbox = new Outbox(sender);
+    this.#pipeline = new GateMergeLoop({
+      db: this.#db, clock: this.#clock, call: this.#call, signal: () => this.#shutdown!.signal,
+      ports: options.corePipeline, pollMs: this.#retryBaseMs,
+      assertOwner: () => this.#assertOwner(),
+      apply: (fact, at) => this.#apply(fact, at, "core"),
+      want: (view) => want(view, this.policyFor(view.card?.project_id)),
+      wake: () => this.wake(), onError: (error) => this.#reportError(error), checkpoint: options.checkpoint,
+    });
   }
 
   start(): void {
@@ -125,6 +139,7 @@ export class EngineLoop {
         throw new LoopLeaseBusy();
       }
       this.#outbox.recover();
+      this.#pipeline.recover(at);
       this.#outbox.reviewFailedReminders(at);
       return at;
     });
@@ -150,7 +165,7 @@ export class EngineLoop {
     this.#stopping = this.#wakeContext!.runInAsyncScope(async () => {
       await Promise.resolve();
       try {
-        await Promise.allSettled([this.#safety, ...LANES.map((lane) => this.#lanes[lane].pending)]);
+        await Promise.allSettled([this.#safety, this.#pipeline.stop(), ...LANES.map((lane) => this.#lanes[lane].pending)]);
         releaseLoopOwner(this.#db, this.#ownerId);
       } finally {
         this.#wakeContext?.emitDestroy();
@@ -195,7 +210,13 @@ export class EngineLoop {
   }
 
   accept(fact: Fact, actor = "input"): ApplyResult {
-    const result = db.transaction(this.#db, () => this.#apply(fact, this.#clock.now(), actor));
+    const result = db.transaction(this.#db, () => {
+      const apply = () => this.#apply(fact, this.#clock.now(), actor);
+      const card = fact.type === "PullRequestObserved" ? db.getCard(this.#db, fact.card_id) : undefined;
+      if (!card) return apply();
+      const sequence = capturePullObservation(this.#db, card.project_id);
+      return applyPullObservation(this.#db, card.id, sequence, "core", apply)!.value;
+    });
     this.wake();
     return result;
   }
@@ -217,13 +238,15 @@ export class EngineLoop {
     });
   }
 
-  #policy(projectId?: number): Policy {
+  /** Effective policy for loop facts and server commands, including available admission ports. */
+  readonly policyFor = (projectId?: number): Policy => {
     const id = db.getInstallationId(this.#db);
-    return { ...(this.#options.policy ?? defaultPolicy)(id, projectId), installation_id: id };
-  }
+    return { ...(this.#options.policy ?? defaultPolicy)(id, projectId), installation_id: id,
+      gate: this.#options.corePipeline ? "core" : "off", merge: this.#options.corePipeline ? "core" : "owner" };
+  };
 
   #apply(fact: Fact, at: number, actor: string): ApplyResult {
-    return applyFact(this.#db, fact, at, (projectId) => this.#policy(projectId), actor);
+    return applyFact(this.#db, fact, at, this.policyFor, actor);
   }
 
   #pass(): void {
@@ -234,7 +257,8 @@ export class EngineLoop {
       this.#heartbeat(at);
       if (at >= this.#scheduleRetryAt) {
         try {
-          this.#schedule(at);
+          const { views, result, pipelineBatches } = this.#schedule(at);
+          this.#pipeline.tick(at, views, result, pipelineBatches);
           this.#scheduleRetryAt = 0;
         } catch (error) {
           this.#scheduleRetryAt = at + this.#safetyInterval;
@@ -268,7 +292,7 @@ export class EngineLoop {
       }));
       const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
       const nextReport = Math.min(...this.#reportRetries.values());
-      const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport), nextSafety, nextSend, this.#renewAt);
+      const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport), nextSafety, nextSend, this.#renewAt, this.#scheduleRetryAt || this.#pipeline.nextWake());
       if (this.#active && Number.isFinite(next)) this.#arm(next);
     } catch (error) {
       this.#reportError(error);
@@ -357,9 +381,9 @@ export class EngineLoop {
     }
   }
 
-  #schedule(at: number): void {
+  #schedule(at: number) {
     // Keep the slot snapshot and grants under one write lock. Individual facts get independent savepoints.
-    db.transaction(this.#db, () => {
+    return db.transaction(this.#db, () => {
       this.#assertOwner();
       this.#processDeadlines(db.listOpenRuns(this.#db), at);
       for (const wait of db.listPublicationDeadlines(this.#db)) {
@@ -370,12 +394,19 @@ export class EngineLoop {
       for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at);
       this.#outbox.reviewFailedLabels(at);
       const { views, slots, loads } = buildSchedule(this.#db);
-      const result = assign(views.map((view) => want(view, this.#policy(view.card?.project_id))), slots, loads, this.#policy());
-      for (const fact of [...result.grants, ...result.impossible, ...result.stuck]) {
+      const result = assign(views.map((view) => want(view, this.policyFor(view.card?.project_id))), slots, loads, this.policyFor());
+      const pipelineBatches = new Set<number>();
+      for (const { card, membership, merge_intent_open, core_merge } of views) {
+        if (card && membership && (merge_intent_open || card.stage === "gate" ||
+            (core_merge && (card.stage === "merge" || hasReportedMerge(card))))) pipelineBatches.add(membership.batch_id);
+      }
+      const stuck = result.stuck.filter((fact) => !pipelineBatches.has(fact.batch_id));
+      for (const fact of [...result.grants, ...result.impossible, ...stuck]) {
         const subject = "card_id" in fact ? { card_id: fact.card_id } : { batch_id: fact.batch_id };
         this.#tryItem({ type: "ProcessingFailed", item: "schedule", ...subject }, at,
           () => { this.#apply(fact, at, "scheduler"); });
       }
+      return { views, result, pipelineBatches };
     });
   }
 
@@ -471,9 +502,17 @@ export class EngineLoop {
       for (const poll of polls) await this.#tryRead(async () => {
         const at = this.#clock.now();
         await syncProjectTasks(this.#db, project.id, {
-          readChanges: (repo, cursor, targets) => {
+          readChanges: (repo, cursor, targets, _signal, _remainingMs, _poll, capturePull) => {
             const deadline = this.#clock.now() + this.#portTimeout;
-            return this.#call((signal) => taskSource.readChanges(repo, cursor, targets, signal, () => deadline - this.#clock.now(), poll));
+            return this.#call((signal) => taskSource.readChanges(repo, cursor, targets, signal, () => deadline - this.#clock.now(), poll,
+              capturePull && ((number) => {
+                signal.throwIfAborted();
+                const observePull = capturePull(number);
+                return (pull) => {
+                  signal.throwIfAborted();
+                  observePull(pull);
+                };
+              })));
           },
         }, {
           at,
@@ -481,7 +520,9 @@ export class EngineLoop {
             this.#shutdown!.signal.throwIfAborted();
             this.#assertOwner();
           },
-          applyFact: (fact) => applyTaskFact(this.#db, fact, at, (projectId) => this.#policy(projectId)),
+          applyFact: (fact) => applyTaskFact(this.#db, fact, at, this.policyFor),
+        }).catch((error: unknown) => {
+          if (!(error instanceof StaleTaskSyncError)) throw error;
         });
         this.wake();
       });

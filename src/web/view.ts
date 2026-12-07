@@ -47,6 +47,8 @@ export const actionKey = {
 };
 
 const KIND_LABEL: Record<NeedKind, string> = {
+  gate_failed: "Full gate failed", merge_wait: "GitHub merge waiting",
+  merge_conflict: "Unexpected GitHub merge", train_stalled: "Merge train stalled",
   ready_to_merge: "Ready to merge", run_overdue: "Past its deadline", start_unclear: "Start unclear",
   cancel_unclear: "Cancel unclear", host_unhealthy: "Runtime host needs attention", run_failed: "Run failed", attempts_used: "Attempts used up",
   fix_not_published: "Fix not published", pr_not_observed: "Pull request not verified", review_head_churn: "Pull request head keeps changing",
@@ -357,7 +359,8 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
   const openRun = run && OPEN_RUN.has(run.state) ? run : null;
   const happeningExtra: string[] = [];
   if (openRun?.startedAt != null) happeningExtra.push(`Running for <span data-since="${openRun.startedAt}">${span(m.now - openRun.startedAt)}</span>.`);
-  if (openRun?.deadlineAt != null) happeningExtra.push(`You get an alert at ${clock(openRun.deadlineAt, tz)} if it is still open.`);
+  const deadlineAt = openRun?.deadlineAt ?? c.waiting.deadlineAt;
+  if (deadlineAt != null) happeningExtra.push(`You get an alert at ${clock(deadlineAt, tz)} if it is still open.`);
   if (openRun?.cancelRequestedAt != null) happeningExtra.push(`Cancel asked for at ${clock(openRun.cancelRequestedAt, tz)}.`);
   if (openRun && openRun.nudges > 0) happeningExtra.push(`Reminded ${openRun.nudges === 1 ? "once" : `${openRun.nudges} times`}.`);
 

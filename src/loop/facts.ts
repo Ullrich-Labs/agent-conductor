@@ -1,4 +1,5 @@
 import * as db from "../db/index.ts";
+import { externalMergeAcknowledgments } from "../db/gate.ts";
 import { apply, type ApplyResult, type Change, type Fact, type Policy } from "../engine/index.ts";
 import type { TaskFact } from "../task-source/sync.ts";
 import { publicationReviewHead } from "../engine/want.ts";
@@ -73,10 +74,16 @@ function applyToSubject(
 /** Apply dependent-card facts within the transaction that changed the dependency. */
 export function notifyDependents(conn: db.Db, changes: readonly Change[], at: number, policy: FactPolicy): void {
   for (const change of changes) {
-    if (change.type !== "card_stage") continue;
-    if (change.to !== "dropped" && change.to !== "done") continue;
+    let id: number | undefined;
+    if (change.type === "card_stage" && (change.to === "dropped" || change.to === "done")) {
+      id = change.card_id;
+    } else if (change.type === "need_resolve" && change.resolution === "acknowledge") {
+      id = db.one<{ card_id: number }>(conn, `SELECT card_id FROM (${externalMergeAcknowledgments})
+        WHERE need_id = :need_id`, { need_id: change.need_id })?.card_id;
+    }
+    if (id === undefined) continue;
     const dependents = db.all<{ card_id: number }>(conn, `SELECT card_id FROM card_dependency
-      WHERE depends_on_card_id = :id AND waived_at IS NULL ORDER BY card_id`, { id: change.card_id });
+      WHERE depends_on_card_id = :id AND waived_at IS NULL ORDER BY card_id`, { id });
     for (const { card_id } of dependents) {
       applyToSubject(conn, { type: "TaskChanged", card_id, closed: false }, at, policy, "engine");
     }
@@ -91,6 +98,9 @@ export function applyTaskFact(conn: db.Db, fact: TaskFact, at: number, policy: F
     case "TaskChanged":
       // The source passes known dependencies. The view already carries their current stages and waivers.
       engineFact = { type: fact.kind, card_id, closed: fact.closed };
+      break;
+    case "PullRequestHeadWitnessed":
+      engineFact = { type: "CorePipeline", card_id, state: "changed", review: "current_head", witnessed_head_sha: fact.headSha };
       break;
     case "PullRequestObserved":
       engineFact = fact.state === "missing"

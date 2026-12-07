@@ -397,7 +397,9 @@ function fromEngineChange(change: E.Change, needKinds: ReadonlyMap<number, E.Nee
     case "run_nudge":
       return [{ kind: "update_run", runId: change.run_id, nudgeObservationId: change.observation_id }];
     case "cancel_retry":
-      // The rule-test contract has no operation to re-arm an existing outbox row.
+    case "gate_review":
+    case "core_retry":
+      // The slice 1 contract does not model these stored effects.
       return [];
     case "card_stage":
       return [{ kind: "move_card_stage", cardId: change.card_id, toStage: change.to, waitingOn: change.waiting_on, at: change.at, cause: change.cause }];

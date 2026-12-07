@@ -1,7 +1,7 @@
 import { cardLinkHref } from "../card-link.ts";
 import { isOpenRunState, listActivity, type CardSize, type Db, type EventRow, type RunRow } from "../db/index.ts";
 import { assign, NEED_OPTIONS, want, type NeedInfo, type WaitReason } from "../engine/index.ts";
-import { allowedFixRounds, canReleaseHold, decisionHeadAvailable, decisionPullRequest, publicationReviewHead } from "../engine/want.ts";
+import { allowedFixRounds, canReleaseHold, decisionHeadAvailable, decisionPullRequest, mergeTrainBlocker, publicationReviewHead } from "../engine/want.ts";
 import { ACTIVITY_LIMIT } from "../now/apply.ts";
 import type { LiveStatus, NowSnapshot, RunView } from "../now/contract.ts";
 import { assembleNeutral, type WCard, type WRun } from "../now/projection.ts";
@@ -111,10 +111,12 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
     return { ...rows.policy, max_fix_rounds: perProject.get(projectId)!.maxFixRounds };
   }
 
+  const coreMerge = [...views.values()].some((view) => view.core_merge);
+  const cardsById = new Map(rows.cards.map((card) => [card.id, card]));
   return assembleNeutral({
     boot: "", seq: 0, now: 0, ...state, runtimes: runtimeHealth(db, state.runtimes),
     policy: {
-      gate: rows.policy.gate, merge: rows.policy.merge, maxFixRounds: rows.policy.max_fix_rounds,
+      gate: coreMerge ? "core" : rows.policy.gate, merge: coreMerge ? "core" : rows.policy.merge, maxFixRounds: rows.policy.max_fix_rounds,
       maxAttempts: { ...rows.policy.max_attempts, gate: 1, merge: 1, triage: 1 },
     },
     projects: rows.projects.map((row) => ({ id: row.id, name: row.name, repo: row.repo, url: `https://github.com/${row.repo}` })),
@@ -131,14 +133,23 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
       const request = wantsByCard.get(card.id)!;
       const reason: WaitReason = request.blocked ?? schedulerWaits.get(card.id) ?? "no_free_slot";
       const runs = rows.runsByCard.get(card.id) ?? [];
+      const blockerId = reason === "merge_train" ? mergeTrainBlocker(view) : undefined;
+      const blocker = blockerId === undefined ? undefined : cardsById.get(blockerId);
+      const blockerRun = blocker && rows.runsByCard.get(blocker.id)?.find((run) => isOpenRunState(run.state));
+      const waitDeadlineAt = rows.deadlines.get(card.id) ?? (blocker &&
+        (rows.deadlines.get(blocker.id) ?? blockerRun?.deadline_at ?? blocker.publication_deadline_at ?? undefined));
       return {
         id: card.id, projectId: card.project_id, number: card.source_key, title: card.title, url: card.url,
         size: card.size === null ? null : SIZES[card.size], risk: card.risk, externalUrl: card.external_url,
         stage: card.stage, hold: card.hold, holdReason: card.hold_reason, stageSince: card.stage_since,
+        awaitingMergeAck: rows.pendingMergeAcks.has(card.id),
         reason, since: current?.entered_at ?? card.stage_since, waitingOn: current?.waiting_on,
         intervals: intervals.map((i) => ({ stage: i.stage, waitingOn: i.waiting_on, enteredAt: i.entered_at, leftAt: i.left_at, typicalMs: null })),
-        past: [], waitText: reason === "no_free_slot" && !schedulerWaits.has(card.id) ? "Waiting for scheduling." : null,
-        line: null, happening: null, nextText: null, next: null,
+        past: [], waitDeadlineAt,
+        waitText: blocker ? `Waiting for #${blocker.source_key} at the front of the merge train.`
+          : reason === "no_free_slot" && !schedulerWaits.has(card.id) ? "Waiting for scheduling." : null,
+        line: null, happening: null, nextText: view.core_merge && card.stage === "merge"
+          ? "GitHub confirms the merge of the gated commit before the next card can merge." : null, next: null,
         batch: membership && { id: membership.batch_id, position: membership.position, state: membership.state },
         runs: runs.map((r) => runFact(r, isOpenRunState(r.state) ? rows.leaseByRun.get(r.id)?.host_slot_id ?? null : null,
           (rows.findings.get(r.id) ?? []).map((f) => ({
@@ -146,7 +157,7 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
           })), link)),
         pr: card.pr_number === null ? null : { number: card.pr_number, headSha: card.head_sha ?? "" },
         closedAt: card.closed_at,
-        deps: view.dependencies.filter((d) => !d.waived || d.stage !== "dropped").map((d) => d.card_id),
+        deps: view.dependencies.filter((d) => !d.waived || (d.stage === "done" && !d.awaiting_merge_ack)).map((d) => d.card_id),
         maxFixRounds: policyFor(card.project_id).max_fix_rounds,
         grantedFix: allowedFixRounds(view, policyFor(card.project_id)) - policyFor(card.project_id).max_fix_rounds,
         canReleaseHold: canReleaseHold(view.card!, view.needs.some((need) => need.resolved_at === null)),

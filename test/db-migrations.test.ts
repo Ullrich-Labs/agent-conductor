@@ -29,7 +29,8 @@ import { sql as blockedEntryDependencies } from "../src/db/migrations/0006-block
 import { rawFixture } from "./support/db.ts";
 
 const TABLES = [
-  "audit", "batch", "batch_card", "card", "card_dependency", "engine_loop_owner", "event", "host", "host_slot", "needs_owner",
+  "audit", "batch", "batch_card", "card", "card_dependency", "core_wait", "engine_loop_owner", "event", "gate_attempt", "gate_review",
+  "host", "host_slot", "merge_intent", "merge_observation", "needs_owner",
   "outbox", "owner_action", "project", "review_finding", "run", "run_observation", "run_transition", "schema_migration", "secret",
   "session", "setting", "slot_lease", "stage_interval", "user",
 ];
@@ -81,6 +82,7 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 15, name: "host-health-time", applied_at: 1000 },
     { version: 16, name: "runtime-identity-state", applied_at: 1000 },
     { version: 17, name: "runtime-pairing", applied_at: 1000 },
+    { version: 18, name: "gate-and-merge", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
@@ -172,6 +174,7 @@ test("agent reports upgrade a database with the main branch's blocked dependency
     { version: 15, name: "host-health-time", applied_at: 2 },
     { version: 16, name: "runtime-identity-state", applied_at: 2 },
     { version: 17, name: "runtime-pairing", applied_at: 2 },
+    { version: 18, name: "gate-and-merge", applied_at: 2 },
   ]);
   assert.equal(getRun(upgraded, 1)?.result, JSON.stringify({ summary: "Existing result" }));
   assert.equal(getRun(upgraded, 1)?.report_applied_at, null);

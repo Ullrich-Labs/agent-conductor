@@ -13,8 +13,8 @@ export function storedTaskSource(db: Db, keys: Pick<ReturnType<typeof createKeyS
 
   return {
     separatePolls: true,
-    async readChanges(repo, cursor, targets, signal, remainingMs, poll) {
-      if (getSecretRevision(db, name) !== undefined) return source.readChanges(repo, cursor, targets, signal, remainingMs, poll);
+    async readChanges(repo, cursor, ...options) {
+      if (getSecretRevision(db, name) !== undefined) return source.readChanges(repo, cursor, ...options);
       return { cursor: cursor ?? { since: null, validators: {} }, issues: [], unavailable: [], pullRequests: [] };
     },
     findComment: (...args) => source.findComment(...args),

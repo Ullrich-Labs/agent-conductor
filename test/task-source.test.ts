@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
+import ts from "typescript";
 import {
   addDependency, addFinding, findCardBySource, getCard, getProject, insertCard, insertProject, listCardHistory, listFindings,
-  listProjectCards, openDatabase, reserveRun, setCardExternalLink, setCardPullRequest, setCardStage, setPublication, transitionRun, type Db,
+  listProjectCards, openDatabase, putSecret, reserveRun, setCardExternalLink, setCardPullRequest, setCardStage, setPublication, transitionRun, type Db,
 } from "../src/db/index.ts";
 import {
   GitHubRateLimitError, GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskCursor, type TaskSource,
@@ -12,6 +14,9 @@ import { applyFact, applyTaskFact } from "../src/loop/facts.ts";
 import { callPort } from "../src/loop/call.ts";
 import { systemClock } from "../src/loop/index.ts";
 import { defaultPolicy } from "../src/engine/index.ts";
+import { CONNECTIONS } from "../src/server/settings-data.ts";
+import { storedTaskSource } from "../src/server/task-source.ts";
+import type { CaptureTaskPull, TaskPullHead } from "../src/task-source/source.ts";
 
 const repo = "example/widgets";
 const issuesPath = `/repos/${repo}/issues`;
@@ -59,6 +64,155 @@ function setup(t: TestContext): { db: Db; project: number } {
   const project = insertProject(db, { name: "Widgets", repo }, start);
   return { db, project };
 }
+
+test("GitHub wire-format pull request heads are read only where they are recorded", () => {
+  const src = new URL("../src/", import.meta.url);
+  const keys = new Set(["head", "headRef", "headRefOid"]);
+  const bypasses: string[] = [];
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" }).filter((path) => /\.[cm]?[jt]sx?$/.test(path))) {
+    const source = ts.createSourceFile(file, readFileSync(new URL(file, src), "utf8"), ts.ScriptTarget.Latest, true);
+    const visit = (node: ts.Node) => {
+      if (file === "task-source/github.ts" && ts.isFunctionDeclaration(node) && node.name?.text === "recordPullHead") return;
+      const name = ts.isPropertyAccessExpression(node) ? node.name
+        : ts.isElementAccessExpression(node) ? node.argumentExpression
+        : ts.isBindingElement(node) ? node.propertyName ?? node.name
+        : undefined;
+      if (name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && keys.has(name.text)) {
+        const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
+        bypasses.push(`${file}:${line + 1}`);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  assert.deepEqual(bypasses, []);
+});
+
+test("per-PR capture checks project revisions without loading the cached payloads", async (t) => {
+  const { db, project } = setup(t);
+  let capturing = false;
+  const revisionRows: string[][] = [];
+  const observedDb = new Proxy(db, {
+    get(target, key, receiver) {
+      if (key !== "prepare") return Reflect.get(target, key, receiver);
+      return (sql: string) => {
+        const statement = target.prepare(sql);
+        return new Proxy(statement, {
+          get(target, key, receiver) {
+            if (key !== "get" || !/\bFROM project\b/i.test(sql)) {
+              const value: unknown = Reflect.get(target, key, receiver);
+              return typeof value === "function" ? value.bind(target) : value;
+            }
+            return (...args: Parameters<typeof statement.get>) => {
+              const row = statement.get(...args);
+              if (capturing && row) revisionRows.push(Object.keys(row));
+              return row;
+            };
+          },
+        });
+      };
+    },
+  });
+  await syncProjectTasks(observedDb, project, {
+    async readChanges(_repo, _cursor, _targets, _signal, _remainingMs, _poll, capturePull) {
+      capturing = true;
+      try {
+        const record = capturePull!(1);
+        record({ number: 1, state: "open", headSha });
+      } finally {
+        capturing = false;
+      }
+      return { cursor: { since: null, validators: {} }, issues: [], unavailable: [], pullRequests: [] };
+    },
+  }, { at: start, applyFact: () => undefined });
+  assert.equal(revisionRows.length, 2);
+  for (const columns of revisionRows) assert.ok(!columns.includes("task_cursor"), "per-PR revision check selected the cursor");
+});
+
+test("GitHub PR reads publish every valid head before the next request", async (t) => {
+  for (const { name, stored, dedicatedLane } of [
+    { name: "direct, combined poll", stored: false, dedicatedLane: false },
+    { name: "direct, pull poll", stored: false, dedicatedLane: true },
+    { name: "stored credential, pull poll", stored: true, dedicatedLane: true },
+  ]) {
+    await t.test(name, async (t) => {
+      const { db } = setup(t);
+      const changedHead = "b".repeat(40);
+      const replacementPath = `/commits/${headSha}/pulls`;
+      const targets = {
+        ...noTargets, pullRequests: [1, 2, 3, 4], reportedPullRequests: [{ number: 1, commit: headSha }],
+        headCommits: [headSha],
+      };
+      const trace: (string | TaskPullHead)[] = [];
+      const expected: (string | TaskPullHead)[] = [];
+      const reads: (number | string)[] = [];
+      const open = (number: number, sha: string) => ({ number, state: "open" as const, headSha: sha });
+      let round = 0;
+      const fetcher: typeof fetch = async (input, request) => {
+        const url = new URL(String(input));
+        if (url.pathname === issuesPath) return Response.json([]);
+        const sha = round === 0 ? headSha : changedHead;
+        if (url.pathname.endsWith(`/compare/${headSha}...${changedHead}`)) {
+          trace.push("compare");
+          expected.push("compare");
+          return Response.json({ status: "ahead", merge_base_commit: { sha: headSha } });
+        }
+        if (url.pathname.endsWith(replacementPath)) {
+          const page = url.searchParams.get("page") ?? "1";
+          reads.push(`page ${page}`);
+          trace.push(`page ${page}`);
+          expected.push("capture page", `page ${page}`);
+          switch (page) {
+            case "1":
+              expected.push(open(7, sha), { number: 8, state: null, headSha: sha });
+              return Response.json([{ number: 7, state: "open", head: { sha } }, { number: 8, state: "closed", head: { sha } }], {
+                headers: { link: '<?page=2>; rel="next"' },
+              });
+            case "2":
+              expected.push({ number: 9, state: "merged", headSha: sha });
+              return Response.json([{ number: 9, state: "closed", merged: true, head: { sha } }], {
+                headers: { link: `</repositories/55${replacementPath}?page=3>; rel="next"` },
+              });
+            case "3":
+              expected.push(open(10, sha));
+              return Response.json([{ number: 10, state: "open", head: { sha } }]);
+          }
+        }
+        const number = Number(url.pathname.split("/").at(-1));
+        assert.ok(targets.pullRequests.includes(number) && url.pathname.endsWith(`/pulls/${number}`));
+        reads.push(number);
+        trace.push(`fetch ${number}`);
+        expected.push(`capture ${number}`, `fetch ${number}`);
+        if (number === 3 && round === 2) {
+          assert.equal(new Headers(request?.headers).get("if-none-match"), `"${changedHead}"`);
+          expected.push(open(number, changedHead));
+          return new Response(null, { status: 304 });
+        }
+        const state = number === 4 ? null : "open";
+        expected.push({ number, state, headSha: sha });
+        return Response.json({ number, state, head: { sha } }, { headers: { etag: `"${sha}"` } });
+      };
+      const key = CONNECTIONS[0].secretName;
+      if (stored) putSecret(db, { name: key, key_version: 1, ciphertext: Buffer.alloc(32), nonce: Buffer.alloc(12) }, start, null);
+      const source = stored
+        ? storedTaskSource(db, { useStored: (_name, use) => use(Buffer.from(bearer)) }, fetcher)
+        : new GitHubTaskSource(bearer, { fetch: fetcher });
+      const capture: CaptureTaskPull = (number) => {
+        trace.push(`capture ${number ?? "page"}`);
+        return (pull) => { trace.push(pull); };
+      };
+      let cursor: TaskCursor | null = null;
+      const poll = dedicatedLane ? { lane: "pulls" as const, intervalMs: 1_000 } : undefined;
+      for (round = 0; round < 3; round++) {
+        trace.length = expected.length = reads.length = 0;
+        const batch = await source.readChanges(repo, cursor, targets, undefined, undefined, poll, capture);
+        assert.deepEqual(reads, [1, 2, 3, 4, "page 1", "page 2", "page 3"]);
+        assert.deepEqual(trace, expected, "each response publishes its heads before the next request");
+        cursor = batch.cursor;
+      }
+    });
+  }
+});
 
 test("follows API pagination and skips pull requests and malformed issue rows", async () => {
   const { source, requests } = fakeGitHub((url) => {

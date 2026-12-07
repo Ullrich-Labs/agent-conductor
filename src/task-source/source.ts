@@ -3,6 +3,8 @@ export interface TaskCursor {
   since: number | null;
   /** Provider-owned conditional request metadata. Commit only with the observations. */
   validators: Readonly<Record<string, string>>;
+  /** The PR payload paired with each cached PR validator, keyed by the same URL. */
+  validatedPullRequests?: Readonly<Record<string, TaskPullRequest>>;
   /** Attached pull requests that returned missing on the last committed poll. */
   missingPullRequests?: readonly number[];
   pullRequestMissesAt?: number;
@@ -74,10 +76,16 @@ export interface TaskTargets {
   headCommits?: readonly string[];
 }
 
+/** A summary can confirm the head before its closed or merged status is known. */
+export type TaskPullHead = TaskPullRequest | { number: number; headSha: string; state: null };
+
+/** Capture before requesting a PR or a page of PRs, then publish each head as soon as it is parsed. */
+export type CaptureTaskPull = (number?: number) => (pull: TaskPullHead) => void;
+
 export interface TaskSource {
   readonly separatePolls?: true;
   readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal,
-    remainingMs?: () => number, poll?: TaskPoll): Promise<TaskSourceBatch>;
+    remainingMs?: () => number, poll?: TaskPoll, capturePull?: CaptureTaskPull): Promise<TaskSourceBatch>;
   /** A marker identifies one outbox action. Use the same marker for lookup and every delivery attempt. */
   findComment(repo: string, issue: number, marker: string, signal?: AbortSignal): Promise<number | null>;
   postComment(repo: string, issue: number, body: string, marker: string, signal?: AbortSignal): Promise<void>;

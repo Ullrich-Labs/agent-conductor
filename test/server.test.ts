@@ -22,6 +22,7 @@ import {
   createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, T3CodeBridge, type ReportRelayRecovery, type RuntimeStart,
 } from "../src/runtime/index.ts";
 import { applyFact, applyTaskFact } from "../src/loop/facts.ts";
+import type { LoopOptions } from "../src/loop/index.ts";
 import { GitHubTaskSource, syncProjectTasks } from "../src/task-source/index.ts";
 import { defaultPolicy } from "../src/engine/index.ts";
 import { applyOps } from "../src/now/apply.ts";
@@ -1109,7 +1110,9 @@ for (const hook of ["restoreReportRelays", "recoverPendingStart"] as const) {
   });
 }
 
-function engineServer(t: TestContext, options: { now?: () => number; startupWaitMs?: number } = {}) {
+function engineServer(t: TestContext, options: {
+  now?: () => number; startupWaitMs?: number; policy?: LoopOptions["policy"];
+} = {}) {
   const db = openDatabase(":memory:");
   const admin = session(db, "engine-admin", "admin", FIXED_CLOCK);
   const project = insertProject(db, { name: "example", repo: "example/work" }, FIXED_CLOCK);
@@ -1124,7 +1127,7 @@ function engineServer(t: TestContext, options: { now?: () => number; startupWait
   const encoded = material.toString("base64");
   const app = createConfiguredApp(db, {
     origins: [ORIGIN], now: options.now ?? (() => FIXED_CLOCK),
-    engine: { runtime: new FakeAgentRuntime(), startupWaitMs: options.startupWaitMs },
+    engine: { runtime: new FakeAgentRuntime(), startupWaitMs: options.startupWaitMs, policy: options.policy },
   }, { APP_REPORT_SIGNING_KEY: encoded });
   t.after(async () => { await app.close(); db.close(); });
   const post = (url: string, body: unknown) => dispatch(app.handler, url, { ...admin, method: "POST", body });
@@ -1142,6 +1145,43 @@ function engineServer(t: TestContext, options: { now?: () => number; startupWait
   }
   return { db, project, card, worker, batch, app, post, settle, report };
 }
+
+test("batch stop uses the running engine's project cancellation deadline", async (t) => {
+  const cancel = 123_000;
+  const f = engineServer(t, { policy(id, projectId) {
+    const base = defaultPolicy(id);
+    return projectId === undefined ? base : { ...base, deadlines: { ...base.deadlines, cancel } };
+  } });
+  await f.app.start();
+  const path = `/api/batches/${f.batch}/command`;
+  assert.equal((await f.post(path, { command: "start" })).statusCode, 202);
+  await f.settle();
+  const run = getOpenRun(f.db, f.card);
+  assert.equal(run?.state, "running");
+  assert.equal((await f.post(path, { command: "stop" })).statusCode, 202);
+  assert.equal(getRun(f.db, run!.id)?.deadline_at, FIXED_CLOCK + cancel);
+});
+
+test("Release hold uses the running engine's project publication deadline", async (t) => {
+  const unknown = 123_000;
+  const f = engineServer(t, { policy(id, projectId) {
+    const base = defaultPolicy(id);
+    return projectId === undefined ? base : { ...base, deadlines: { ...base.deadlines, unknown } };
+  } });
+  f.app.write(() => {
+    const head = "1".repeat(40);
+    const run = reserveRun(f.db, { card_id: f.card, kind: "work", base_sha: null, deadline_at: FIXED_CLOCK }, FIXED_CLOCK);
+    transitionRun(f.db, run.id, "starting", FIXED_CLOCK, "test");
+    transitionRun(f.db, run.id, "succeeded", FIXED_CLOCK, "test", { head_sha: head,
+      result: { pr_number: 1, head_sha: head, summary: "Ready for review" } });
+    setCardStage(f.db, f.card, { stage: "working", waiting_on: "owner", at: FIXED_CLOCK, actor: "test" });
+    setPublication(f.db, f.card, run.id, null);
+    setCardHold(f.db, f.card, { hold: "blocked", reason: "held by the owner", owner_held: 1, at: FIXED_CLOCK, actor: "test" });
+  });
+  await f.app.start();
+  assert.equal((await f.post(`/api/cards/${f.card}/command`, { command: "release_hold" })).statusCode, 202);
+  assert.equal(getCard(f.db, f.card)?.publication_deadline_at, FIXED_CLOCK + unknown);
+});
 
 test("configured startup waits for a stale lease and caps the wait for a live owner", async (t) => {
   let now = FIXED_CLOCK;

@@ -1571,7 +1571,7 @@ test("batch stop cancels a lost start even after its valid report exhausted appl
       if (entryPoint === "loop") {
         assert.equal(loop.accept({ type: "BatchCommand", batch_id: batchId, command: "stop" }).reason, "applied");
       } else {
-        db.transaction(conn, () => batchCommand(conn, batchId, { command: "stop" }, owner, clock.now()));
+        db.transaction(conn, () => batchCommand(conn, batchId, { command: "stop" }, owner, clock.now(), loop.policyFor));
         loop.wake();
       }
       const key = `cancel:${run.launch_key}`;

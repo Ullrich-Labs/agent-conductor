@@ -160,7 +160,7 @@ const IN_LANE = "(:lane IS NULL OR (item.kind = 'cancel') = (:lane = 'cancel'))"
 
 export function interruptedEngineActions(db: Db, lane: OutboxLane | null = null): OutboxRow[] {
   return all<OutboxRow>(db, `SELECT item.* FROM outbox AS item WHERE item.state = 'sending'
-    AND item.kind <> 'settings_test' AND ${IN_LANE} ORDER BY item.id`, { lane });
+    AND item.kind NOT IN ('settings_test', 'merge') AND ${IN_LANE} ORDER BY item.id`, { lane });
 }
 
 /** Compare the GitHub issue and label in existing rows as well as newly enqueued ones. */
@@ -194,7 +194,7 @@ export function resolveLabelDelivery(db: Db, id: number, cardId: number, applied
 }
 
 // Wait for older uncertain label writes on the same issue. Other targets can keep sending.
-const READY_OUTBOX = `item.kind <> 'settings_test' AND item.state IN ('pending', 'unknown') AND (item.kind <> 'label' OR NOT EXISTS (
+const READY_OUTBOX = `item.kind NOT IN ('settings_test', 'merge') AND item.state IN ('pending', 'unknown') AND (item.kind <> 'label' OR NOT EXISTS (
   SELECT 1 FROM outbox AS earlier WHERE earlier.id < item.id AND earlier.kind = 'label'
     AND (earlier.state IN ('sending', 'unknown') OR (earlier.state = 'failed' AND earlier.last_error = 'lookup_unclear'))
     AND json_extract(earlier.payload, '$.repo') = json_extract(item.payload, '$.repo') COLLATE NOCASE

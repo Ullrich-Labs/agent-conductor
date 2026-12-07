@@ -77,7 +77,7 @@ function readAction(conn: db.Db, row: db.OutboxRow, run: db.RunRow | undefined):
   switch (row.kind) {
     case "settings_test":
     case "merge":
-      return null; // Core merges arrive in slice 2.
+      return null; // Each has its own sender.
     case "alert": {
       const id = payload?.needs_owner_id ?? payload?.need;
       const need = typeof id === "number" ? db.getNeedsOwner(conn, id) : undefined;
@@ -109,10 +109,11 @@ function readAction(conn: db.Db, row: db.OutboxRow, run: db.RunRow | undefined):
         .filter((finding) => findingIds.has(finding.id))
         .map(({ id, severity, title, location }) => ({ id, severity, title, location }));
       const { launch_key } = run;
+      const pr = run.review_pr_number ?? card.pr_number;
       const instructions = [
         `Perform ${run.kind} for issue ${card.source_key} in ${project.repo}.`,
         `Issue: ${card.url}`,
-        ...(card.pr_number === null ? [] : [`Pull request: #${card.pr_number}`]),
+        ...(pr === null ? [] : [`Pull request: #${pr}`]),
         ...(run.base_sha === null ? [] : [`Base commit: ${run.base_sha}`]),
         ...(findings.length === 0 ? [] : [`Review findings: ${JSON.stringify(findings)}`]),
         ...(run.kind === "fix" ? [

@@ -315,6 +315,7 @@ export class World {
       case "ProcessingFailed":
         return "card_id" in fact ? this.cardView(fact.card_id) : this.emptyView(fact.batch_id);
       case "OutboxLookupExhausted":
+      case "CorePipeline":
       case "Granted":
       case "CannotPlace":
         return this.cardView(fact.card_id);
@@ -421,6 +422,7 @@ export class World {
             external_ref: null,
             state: "reserved",
             base_sha: c.base_sha,
+            review_pr_number: c.review_pr_number,
             head_sha: null,
             deadline_at: c.deadline_at,
             cancel_requested_at: null,

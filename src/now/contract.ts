@@ -86,10 +86,12 @@ export interface Waiting {
   reason: WaitReason;
   since: Ms;
   text: string;
+  deadlineAt?: Ms;
 }
 
 export type WaitReason =
   | "none"
+  | "gate_pending" | "merge_pending" | "merge_train"
   | "fix_publication"
   | "work_publication"
   | "pr_unobserved"
@@ -172,6 +174,7 @@ export interface CardAction {
 }
 
 export type NeedKind =
+  | "gate_failed" | "merge_wait" | "merge_conflict" | "train_stalled"
   | "ready_to_merge" | "run_overdue" | "start_unclear" | "cancel_unclear" | "run_failed" | "host_unhealthy"
   | "fix_not_published" | "pr_not_observed" | "review_head_churn" | "attempts_used" | "fix_rounds_used" | "pr_closed" | "blocked" | "cannot_place" | "batch_stuck"
   | "awaiting_pr" | "task_closed" | "task_issue_access" | "delivery_unclear" | "label_delivery_unclear"

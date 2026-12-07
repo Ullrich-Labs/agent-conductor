@@ -45,11 +45,13 @@ export function createApp(db: Db, options: AppOptions) {
   const engineOptions = options.engine;
   const startup = new AbortController();
   let starting: Promise<void> | undefined;
+  const settingsPolicy = (projectId?: number) => projectPolicy(db, readPolicy(db), projectId);
   const loop = engineOptions && new EngineLoop({
     ...engineOptions, db, clock: engineOptions.clock ?? { ...systemClock, now },
-    policy: engineOptions.policy ?? ((_id, projectId) => projectPolicy(db, readPolicy(db), projectId)),
+    policy: engineOptions.policy ?? ((_id, projectId) => settingsPolicy(projectId)),
     taskSource: engineOptions.taskSource ?? (keyStore && storedTaskSource(db, keyStore, options.taskSourceFetch)),
   });
+  const commandPolicy = loop?.policyFor ?? settingsPolicy;
   function write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
     const result = live.write<T>(fn, correlation);
     loop?.wake();
@@ -95,7 +97,7 @@ export function createApp(db: Db, options: AppOptions) {
         if (match && nowCommand) {
           const id = Number(match[2]);
           if (!Number.isSafeInteger(id)) throw new CommandRefusal(400, "Invalid id.");
-          write(() => nowCommand(db, id, body, context.require("operator").userId, now()));
+          write(() => nowCommand(db, id, body, context.require("operator").userId, now(), commandPolicy));
         } else {
           const id = settingsCommandId(body);
           const refusal = write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id,

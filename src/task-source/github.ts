@@ -3,7 +3,7 @@ import { addAbortListener } from "node:events";
 import { checkHttpStatus, checkTransportError, type CheckOutcome } from "../connection-check.ts";
 import { DEFAULT_SAFETY_INTERVAL_MS } from "../runtime/runtime.ts";
 import type {
-  ObservedReportedPullRequest, TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullRequest, TaskPullRequestForCommit, TaskSource, TaskSourceBatch, TaskState,
+  CaptureTaskPull, ObservedReportedPullRequest, TaskCursor, TaskIssue, TaskIssueUnavailable, TaskPullHead, TaskPullRequest, TaskPullRequestForCommit, TaskSource, TaskSourceBatch, TaskState,
   TaskPoll, TaskTargets,
 } from "./source.ts";
 
@@ -98,7 +98,7 @@ export class GitHubTaskSource implements TaskSource {
   }
 
   async readChanges(repo: string, cursor: TaskCursor | null, targets: TaskTargets, signal?: AbortSignal,
-    remainingMs?: () => number, poll?: TaskPoll): Promise<TaskSourceBatch> {
+    remainingMs?: () => number, poll?: TaskPoll, capturePull?: CaptureTaskPull): Promise<TaskSourceBatch> {
     const root = repositoryPath(repo);
     const validators = poll ? { ...cursor?.validators } : {};
     const issueBatch = poll?.lane === "pulls" ? { cursor, issues: [], unavailable: [] }
@@ -113,13 +113,14 @@ export class GitHubTaskSource implements TaskSource {
       if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) continue;
       let pull = reportedByNumber.get(number);
       if (!reportedByNumber.has(number)) {
+        const observePull = capturePull?.(number);
         const response = await this.#request(new URL(`${root}/pulls/${positiveNumber(number)}`, API), { signal });
         if (response.status === 404 || response.status === 410) {
           await discardBody(response);
           pull = null;
         } else {
           requireSuccess(response);
-          pull = parsePullRequest(await readJson(response), number) ?? undefined;
+          pull = recordPullHead({ raw: await readJson(response), number }, observePull) ?? undefined;
         }
         reportedByNumber.set(number, pull);
       }
@@ -130,6 +131,7 @@ export class GitHubTaskSource implements TaskSource {
 
     const pullRequests: TaskPullRequest[] = [];
     const missingPullRequests: number[] = [];
+    const validatedPullRequests: Record<string, TaskPullRequest> = {};
     const now = this.#now();
     const age = now - (cursor?.pullRequestMissesAt ?? -Infinity);
     const missExpiryMs = 3 * (poll?.intervalMs ?? DEFAULT_SAFETY_INTERVAL_MS);
@@ -154,10 +156,16 @@ export class GitHubTaskSource implements TaskSource {
         else if (reported === null) observeMissing(number);
         continue;
       }
-      const etag = cursor?.validators[url.href];
+      const cached = cursor?.validatedPullRequests?.[url.href];
+      // An older cursor may have an ETag without its payload. Fetch the full PR in that case.
+      const etag = cached && cursor?.validators[url.href];
+      const observePull = capturePull?.(number);
       const response = await this.#request(url, { etag, signal });
-      if (response.status === 304 && etag !== undefined) {
+      if (response.status === 304 && etag !== undefined && cached) {
+        recordPullHead({ cached }, observePull);
         validators[url.href] = etag;
+        validatedPullRequests[url.href] = cached;
+        pullRequests.push(cached);
         continue;
       }
       delete validators[url.href];
@@ -167,10 +175,11 @@ export class GitHubTaskSource implements TaskSource {
         continue;
       }
       requireSuccess(response);
-      const pull = parsePullRequest(await readJson(response), number);
+      const pull = recordPullHead({ raw: await readJson(response), number }, observePull);
       if (pull !== null) {
         pullRequests.push(pull);
         saveValidator(validators, url, response);
+        if (validators[url.href] !== undefined) validatedPullRequests[url.href] = pull;
       }
     }
 
@@ -189,6 +198,7 @@ export class GitHubTaskSource implements TaskSource {
         if (visited.has(page.href)) throw new Error("GitHub returned a pagination loop");
         if (visited.size >= MAX_COMMIT_PULL_PAGES) throw new Error("GitHub commit pull requests exceed the page limit");
         visited.add(page.href);
+        const observePull = capturePull?.();
         const response = await this.#request(page, { signal });
         if (page === first && (response.status === 404 || response.status === 422)) {
           await discardBody(response);
@@ -198,8 +208,8 @@ export class GitHubTaskSource implements TaskSource {
         const rows = await readJson(response);
         if (!Array.isArray(rows)) throw new Error("GitHub commit pull requests response must be an array");
         for (const raw of rows) {
-          const pull = isRecord(raw) && typeof raw.number === "number" && raw.state === "open" ? parsePullRequest(raw, raw.number) : null;
-          if (pull !== null) open.push(pull);
+          const pull = recordPullHead({ raw }, observePull);
+          if (pull?.state === "open") open.push(pull);
         }
         page = nextPage(response, first, numericRepoPath);
       }
@@ -237,6 +247,7 @@ export class GitHubTaskSource implements TaskSource {
     return {
       cursor: {
         since: issueBatch.cursor?.since ?? null, validators,
+        ...(Object.keys(validatedPullRequests).length > 0 && { validatedPullRequests }),
         ...(issueBatch.cursor?.issuePage && { issuePage: issueBatch.cursor.issuePage }),
         ...(issueBatch.cursor?.nextIssue && { nextIssue: issueBatch.cursor.nextIssue }),
         ...(missedThisPoll.length > 0 && { missingPullRequests: missedThisPoll, pullRequestMissesAt: now }),
@@ -716,11 +727,23 @@ function parseLabels(value: unknown): string[] | undefined {
   return labels;
 }
 
-function parsePullRequest(value: unknown, number: number): TaskPullRequest | null {
-  if (!isRecord(value) || value.number !== number || !isRecord(value.head) ||
-    typeof value.head.sha !== "string" || !/^(?:[\da-f]{40}|[\da-f]{64})$/.test(value.head.sha) ||
-    (value.state !== "open" && value.state !== "closed")) return null;
-  // GET /pulls/:number reports merged explicitly. An incomplete closed response is ambiguous.
-  if (value.state === "closed" ? typeof value.merged !== "boolean" : value.merged === true) return null;
-  return { number, state: value.merged === true ? "merged" : value.state, headSha: value.head.sha };
+/** Decode a PR response and publish its head before returning it to any caller. */
+function recordPullHead(snapshot: { raw: unknown; number?: number } | { cached: TaskPullRequest },
+  record: ((pull: TaskPullHead) => void) | undefined): TaskPullRequest | null {
+  let pull: TaskPullHead;
+  if ("cached" in snapshot) {
+    pull = snapshot.cached;
+  } else {
+    const { raw, number } = snapshot;
+    if (!isRecord(raw) || !isId(raw.number) || (number !== undefined && raw.number !== number) || !isRecord(raw.head)) return null;
+    const headSha = raw.head.sha;
+    if (typeof headSha !== "string" || !/^(?:[\da-f]{40}|[\da-f]{64})$/.test(headSha)) return null;
+    // An incomplete or contradictory state can still carry a valid head.
+    let state: TaskPullHead["state"] = null;
+    if (raw.state === "open" && raw.merged !== true) state = "open";
+    if (raw.state === "closed" && typeof raw.merged === "boolean") state = raw.merged ? "merged" : "closed";
+    pull = { number: raw.number, state, headSha };
+  }
+  record?.(pull);
+  return pull.state === null ? null : pull;
 }

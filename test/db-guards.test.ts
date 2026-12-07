@@ -43,6 +43,40 @@ function twoRowsEach(db: Db = rawFixture()): Db {
   return db;
 }
 
+/** Add valid gate and merge facts so the generic row checks exercise every new table. */
+function withGateRows(db: Db): Db {
+  const head = "1".repeat(40);
+  const base = "2".repeat(40);
+  const candidate = "3".repeat(40);
+  for (const card of [1, 2]) {
+    db.exec(`
+      UPDATE card SET stage = 'review', pr_number = ${card}, head_sha = '${head}' WHERE id = ${card};
+      INSERT INTO run (id, card_id, kind, attempt, launch_key, state, base_sha, head_sha, review_pr_number, ended_at, created_at, result)
+        VALUES (${card + 2}, ${card}, 'review', 1, 'review-${card}', 'succeeded', '${head}', '${head}', ${card}, 0, 0, '{"verdict":"approve"}');
+      INSERT INTO gate_review (id, card_id, review_run_id, pr_number, head_sha)
+        VALUES (${card}, ${card}, ${card + 2}, ${card}, '${head}');
+      UPDATE card SET stage = 'gate' WHERE id = ${card};
+      INSERT INTO gate_attempt
+        (id, card_id, review_run_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, started_at, deadline_at)
+        VALUES (${card}, ${card}, ${card + 2}, ${card}, '${head}', 'main', '${base}', '${candidate}', 0, 10);
+      UPDATE gate_attempt SET state = 'passed', finished_at = 1 WHERE id = ${card};
+      UPDATE card SET stage = 'merge' WHERE id = ${card};
+      INSERT INTO outbox (id, kind, dedupe_key, payload, card_id, created_at)
+        VALUES (${card + 2}, 'merge', 'merge-${card}', '{}', ${card}, 1);
+      INSERT INTO merge_intent (id, outbox_id, gate_attempt_id, project_id, batch_id)
+        VALUES (${card}, ${card + 2}, ${card}, 1, 1);
+      INSERT INTO merge_observation (id, card_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, gated, observed_at)
+        VALUES (${card}, ${card}, ${card}, '${head}', 'main', '${base}', '${candidate}', 0, 2);
+      UPDATE outbox SET state = 'cancelled' WHERE id = ${card + 2};
+      UPDATE merge_intent SET resolved_at = 2, resolution = 'cancelled' WHERE id = ${card};
+      UPDATE card SET stage = 'done', stage_since = 2, closed_at = 2 WHERE id = ${card};
+      UPDATE batch_card SET state = 'finished' WHERE card_id = ${card};
+      INSERT INTO core_wait (id, card_id, cause, deadline_at, timeout_ms) VALUES (${card}, ${card}, 'candidate', NULL, 50);
+    `);
+  }
+  return db;
+}
+
 // Sessions are ephemeral credentials and are removed on sign-out or expiry.
 function tables(db: Db): string[] {
   return (
@@ -69,7 +103,7 @@ test("every table has a delete guard and a reused-id guard, and connections turn
 });
 
 test("INSERT OR REPLACE, REPLACE, UPDATE OR REPLACE and DELETE change no row of any table", () => {
-  const db = twoRowsEach();
+  const db = withGateRows(twoRowsEach());
   for (const table of tables(db)) {
     const before = snapshot(db, table);
     refuses(db, `INSERT OR REPLACE INTO ${table} SELECT * FROM ${table} WHERE id = 1`, GUARD);
@@ -128,7 +162,7 @@ test("REPLACE that reuses an existing id is refused even on a connection without
   const dir = mkdtempSync(join(tmpdir(), "app-db-guard-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "app.db");
-  const app = twoRowsEach(rawFixture(openDatabase(file)));
+  const app = withGateRows(twoRowsEach(rawFixture(openDatabase(file))));
   app.close();
   const raw = new DatabaseSync(file);
   t.after(() => raw.close());
@@ -199,7 +233,7 @@ test("a membership moves only forward: finished and removed are final", () => {
 });
 
 test("ids are positive, so an explicit id of -1 or 0 can never block an automatic id", () => {
-  const db = twoRowsEach();
+  const db = withGateRows(twoRowsEach());
   for (const table of tables(db)) {
     const columns = (db.prepare(`SELECT name FROM pragma_table_info('${table}') WHERE name <> 'id'`).all() as { name: string }[]).map((c) => c.name);
     for (const id of [-1, 0]) {

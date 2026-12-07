@@ -46,9 +46,8 @@ export interface Policy {
   max_attempts: Record<AgentKind, number>;
   max_nudges: number;
   max_fix_rounds: number;
-  /** Slice 1 supports only gate `off` and merge by `owner`. */
-  gate: "off";
-  merge: "owner";
+  gate: "off" | "core";
+  merge: "owner" | "core";
   routing: Record<AgentKind, Route>;
   /** A review never runs on the server of the card's latest work or fix run (scheduler rule 5). */
   reviewer_other_server: boolean;
@@ -58,6 +57,10 @@ export interface Policy {
 
 export type NeedKind =
   | "ready_to_merge"
+  | "gate_failed"
+  | "merge_wait"
+  | "merge_conflict"
+  | "train_stalled"
   | "run_overdue"
   | "start_unclear"
   | "cancel_unclear"
@@ -115,6 +118,7 @@ export interface RunInfo {
   external_ref: string | null;
   state: RunState;
   base_sha: string | null;
+  review_pr_number?: number | null;
   head_sha: string | null;
   deadline_at: Ms | null;
   cancel_requested_at: Ms | null;
@@ -172,6 +176,7 @@ export interface DependencyInfo {
   /** The card depended on. */
   card_id: Id;
   stage: CardStage;
+  awaiting_merge_ack?: boolean;
   /** `card_dependency.waived_at` is set (data-model.md rule 21): the owner removed it, it blocks nothing. */
   waived?: boolean;
 }
@@ -231,6 +236,10 @@ export interface View {
    * same transaction before calling `apply`. Null or absent: no other card has it.
    */
   pr_owner_card_id?: Id | null;
+  core_merge?: boolean;
+  merge_intent_open?: boolean;
+  /** The card whose outstanding merge intent holds the project's merge train. */
+  merge_intent_card_id?: Id;
 }
 
 // Facts ------------------------------------------------------------------------------------------------------------
@@ -377,7 +386,16 @@ export type ProcessingFailed = {
   item: "report" | "deadline" | "schedule" | "observation";
 } & ({ card_id: Id } | { batch_id: Id });
 
+export type PipelineEvent =
+  | { state: "passed" | "candidate_ready" | "merge_resolved" | "merged" | "train_resolved" }
+  | { state: "changed"; review?: "current_head" | "confirm_head"; witnessed_head_sha?: string }
+  | { state: "evidence_missing" | "retry_exhausted" }
+  | { state: "failed" | "waiting" | "stalled" | "external" | "external_notice"; reason: string };
+
+export type PipelineFact = { type: "CorePipeline"; card_id: Id } & PipelineEvent;
+
 export type Fact =
+  | PipelineFact
   | ProcessingFailed
   | { type: "ReportApplicationFailed"; run_id: Id }
   | { type: "ReportConfirmedStart"; run_id: Id; external_ref?: string }
@@ -440,6 +458,7 @@ export type Change =
       model: string;
       effort: string;
       base_sha: string | null;
+      review_pr_number?: number | null;
       deadline_at: Ms;
       at: Ms;
     }
@@ -459,6 +478,8 @@ export type Change =
   | { type: "card_stage"; card_id: Id; from: CardStage; to: CardStage; waiting_on: WaitingOn; at: Ms; cause: string }
   | { type: "card_waiting"; card_id: Id; waiting_on: WaitingOn; at: Ms }
   | { type: "card_hold"; card_id: Id; hold: CardHold; reason: string | null; owner_held?: 0 | 1; at: Ms }
+  | { type: "gate_review"; card_id: Id; review_run_id: Id; pr_number: number; head_sha: string }
+  | { type: "core_retry"; card_id: Id; kind: "gate_failed" | "merge_wait" | "train_stalled"; at: Ms }
   | { type: "card_pr"; card_id: Id; pr_number: number | null; head_sha: string | null }
   | { type: "card_pr_observed"; card_id: Id; observation: string | null }
   | { type: "card_publication"; card_id: Id; run_id: Id | null; deadline_at: Ms | null }
@@ -483,7 +504,7 @@ export type Change =
       outbox_id?: Id;
       at: Ms;
     }
-  | { type: "need_resolve"; need_id: Id; resolution: string; resolved_by: Id | null; at: Ms }
+  | { type: "need_resolve"; need_id: Id; resolution: string; resolved_by: Id | null; at: Ms; owner_decision?: true }
   | {
       type: "outbox";
       kind: OutboxKind;
@@ -546,6 +567,9 @@ export interface ApplyResult {
 export type WaitReason =
   | "none"
   | "fix_publication"
+  | "gate_pending"
+  | "merge_pending"
+  | "merge_train"
   | "work_publication"
   | "pr_unobserved"
   | "agent_working"

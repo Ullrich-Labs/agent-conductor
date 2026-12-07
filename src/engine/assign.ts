@@ -68,6 +68,7 @@ export function assign(
   const grantedBatches = new Set<Id>();
   const impossibleBatches = new Set<Id>();
   const readyBatches = new Set<Id>();
+  const pipelineBatches = new Set<Id>();
   const publicationWaits = new Map<Id, number>();
 
   for (const w of ordered) {
@@ -75,6 +76,9 @@ export function assign(
     if (w.blocked !== null || !isRunKind(w.need) || w.run === null || w.batch_id === null) {
       if (w.batch_id !== null && (w.blocked === "fix_publication" || w.blocked === "work_publication")) {
         publicationWaits.set(w.batch_id, (publicationWaits.get(w.batch_id) ?? 0) + 1);
+      }
+      if (w.batch_id !== null && (w.on === "gate" || w.blocked === "merge_pending" || w.blocked === "merge_train")) {
+        pipelineBatches.add(w.batch_id);
       }
       waits.push({ card_id: cardId, reason: w.blocked ?? "none", on: w.blocked === null ? "nothing" : w.on });
       continue;
@@ -148,7 +152,8 @@ export function assign(
   const stuck: BatchStuck[] = [];
   for (const batch of batchMap.values()) {
     if (batch.state !== "running" || batch.unfinished === 0 || batch.open_runs > 0 || batch.open_needs > 0) continue;
-    if (grantedBatches.has(batch.id) || impossibleBatches.has(batch.id) || readyBatches.has(batch.id) || publicationWaits.get(batch.id) === batch.unfinished) continue;
+    if (grantedBatches.has(batch.id) || impossibleBatches.has(batch.id) || readyBatches.has(batch.id) ||
+        pipelineBatches.has(batch.id) || publicationWaits.get(batch.id) === batch.unfinished) continue;
     stuck.push({
       type: "BatchStuck",
       batch_id: batch.id,

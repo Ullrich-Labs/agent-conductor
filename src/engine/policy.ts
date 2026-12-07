@@ -28,6 +28,10 @@ export function defaultPolicy(installationId: string): Policy {
 
 /** Option ids per entry kind, recommended first (now-screen-data.md section 4.3). */
 export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
+  gate_failed: ["retry_gate", "hold", "drop"],
+  merge_wait: ["check_merge", "hold", "drop"],
+  merge_conflict: ["acknowledge", "check_merge", "drop"],
+  train_stalled: ["check_train", "hold", "drop"],
   ready_to_merge: ["merge_on_github", "send_back"],
   run_overdue: ["wait_longer", "cancel_retry", "cancel_hold"],
   start_unclear: ["look_again", "confirm_missing", "hold"],
