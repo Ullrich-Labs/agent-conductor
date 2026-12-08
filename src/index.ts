@@ -1,13 +1,14 @@
-import { writeSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { loadMasterKeys } from "./auth/index.ts";
-import { getHost, getRunByLaunchKey, isOpenRunState, listHosts, listOpenRuns, MigrationBackupError, openDatabase, type Db, type HostRow } from "./db/index.ts";
+import { getHost, getRunByLaunchKey, isOpenRunState, listHosts, listOpenRuns, MigrationBackupError, openDatabase,
+  pinHostRuntimeIdentity, type Db, type HostRow } from "./db/index.ts";
 import {
-  createAgentReports, REPORT_PATH, REPORT_RELAY_RECOVERY_MS, T3CodeConfigurationError, T3CodeRuntime,
-  type ReportRelayRecovery, type T3CodeTransport,
+  CliSshRuntime, createAgentReports, parseCliInventory, REPORT_PATH, REPORT_RELAY_RECOVERY_MS,
+  RuntimeError, T3CodeConfigurationError, T3CodeRuntime, type CliSshTransport, type ReportRelayRecovery, type T3CodeTransport,
 } from "./runtime/index.ts";
 import { systemClock } from "./loop/index.ts";
 import { callPort } from "./loop/call.ts";
@@ -15,7 +16,7 @@ import { isReportRole } from "./runtime/report-schema.ts";
 import { createApp, type AppOptions } from "./server/app.ts";
 import { loadAssets } from "./server/assets.ts";
 import { SHUTDOWN_TIMEOUT_MS, stopServing } from "./server/shutdown.ts";
-import { createSettingsChecks } from "./server/settings-checks.ts";
+import { createSettingsChecks, type SettingsChecks } from "./server/settings-checks.ts";
 
 type TransportFactory = (host: HostRow) => T3CodeTransport;
 const RELAY_STARTUP_WAIT_MS = 250;
@@ -23,7 +24,11 @@ interface TransportModule {
   createTransport?: TransportFactory;
   settingsHealthFetch?: typeof fetch;
 }
-type ConfiguredOptions = Omit<AppOptions, "bearerPost" | "masterKeys" | "settingsChecks"> & TransportModule;
+interface CliSshOptions {
+  inventory: unknown;
+  transport: CliSshTransport;
+}
+type ConfiguredOptions = Omit<AppOptions, "bearerPost" | "masterKeys" | "settingsChecks"> & TransportModule & { cliSsh?: CliSshOptions };
 
 export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   env: NodeJS.ProcessEnv = process.env, fetcher: typeof fetch = fetch) {
@@ -42,35 +47,42 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
       material.fill(0);
     }
   }
-  const { createTransport, settingsHealthFetch, ...appOptions } = options;
-  if (createTransport !== undefined && reports === undefined) {
+  const { createTransport, settingsHealthFetch, cliSsh, ...appOptions } = options;
+  if (cliSsh && createTransport) throw new Error("The CLI trial requires a separate app from T3 Code.");
+  if ((createTransport || cliSsh) && reports === undefined) {
     throw new Error("The runtime requires an agent report signing key.");
   }
   const bridge = createTransport && runtimeProvider(db, createTransport, reports!);
-  const engine = bridge === undefined ? options.engine : {
+  const bridgeReporting = (bridge || cliSsh) && {
+    url: new URL(REPORT_PATH, options.origins[0]).href,
+    credential: reports!.bridgeCredential,
+  };
+  const cli = cliSsh && cliRuntimeProvider(db, cliSsh, reports!, options.engine?.reporting ?? bridgeReporting!);
+  const runtime = bridge?.forHost ?? cli?.forHost;
+  const engine = runtime === undefined ? options.engine : {
     ...options.engine,
-    runtime: bridge.forHost,
+    runtime,
     onError: options.engine?.onError ?? (() => console.error("The engine could not complete a loop operation.")),
   };
-  const reporting = engine?.reporting ?? (engine && reports && {
+  const reporting = engine?.reporting ?? bridgeReporting ?? (engine && reports && {
     url: new URL(REPORT_PATH, options.origins[0]).href,
-    credential: bridge === undefined ? reports.credential : reports.bridgeCredential,
+    credential: reports.credential,
   });
   const app = createApp(db, {
     ...appOptions, engine: engine && { ...engine, reporting }, masterKeys, bearerPost: reports?.route,
     githubReviewPublication: env.APP_GITHUB_REVIEW_PUBLICATION === "1",
-    settingsChecks: { ...createSettingsChecks(env, fetcher, settingsHealthFetch), pairing: bridge?.pairing },
+    settingsChecks: { ...createSettingsChecks(env, fetcher, settingsHealthFetch), pairing: bridge?.pairing, cliServer: cli?.settings },
     taskSourceFetch: fetcher,
   });
-  if (bridge === undefined) return app;
+  if (!bridge && !cli) return app;
   let closing: Promise<void> | undefined;
   let relayRecovery: Promise<void> | undefined;
   return {
     ...app,
     async start() {
-      bridge.validateTransports();
+      bridge?.validateTransports();
       await app.start();
-      if (reporting) {
+      if (bridge && reporting) {
         relayRecovery ??= bridge.restoreReportRelays(reporting).then((blocked) => {
           if (!closing) app.setReportRelayWarnings(blocked);
         }).catch(() => console.error("The app could not publish T3 Code report relay recovery status."));
@@ -80,10 +92,69 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
     close() {
       return closing ??= Promise.allSettled([
         Promise.resolve().then(app.close),
-        Promise.resolve().then(bridge.close),
+        Promise.resolve().then(bridge?.close ?? cli?.close),
       ]).then((results) => {
         if (results.some((result) => result.status === "rejected")) throw new Error("The engine could not close cleanly.");
       });
+    },
+  };
+}
+
+function cliRuntimeProvider(db: Db, { inventory, transport }: CliSshOptions, reports: ReturnType<typeof createAgentReports>,
+  reporting: { url: string; credential(runId: number): string }) {
+  const inventoryByName = new Map(parseCliInventory(inventory).map((host) => [host.name, host]));
+  if (typeof transport?.exchange !== "function") throw new Error("Invalid CLI SSH transport.");
+  const adapters = new Map<number, CliSshRuntime>();
+  const shutdown = new AbortController();
+  function adapterForHost(hostId: number) {
+    const existing = adapters.get(hostId);
+    if (existing) return existing;
+    const row = getHost(db, hostId);
+    const host = row && inventoryByName.get(row.name);
+    if (!host) return;
+    function scopedRun(launchKey: string) {
+      const run = getRunByLaunchKey(db, launchKey);
+      if (run?.host_id === hostId && isReportRole(run.kind)) return { id: run.id, kind: run.kind, state: run.state };
+    }
+    const adapter = new CliSshRuntime(host, transport, reports.result, {
+      identity(bind) {
+        if (bind && pinHostRuntimeIdentity(db, hostId, host.identity)) return host.identity;
+        return getHost(db, hostId)?.runtime_identity_fingerprint ?? null;
+      },
+      role: (launchKey) => scopedRun(launchKey)?.kind,
+      reporting(launchKey) {
+        const run = scopedRun(launchKey);
+        if (!run || !isOpenRunState(run.state)) return;
+        const bearer = reporting.credential(run.id);
+        return { url: reporting.url, token: bearer };
+      },
+    });
+    adapters.set(hostId, adapter);
+    return adapter;
+  }
+  const settings: NonNullable<SettingsChecks["cliServer"]> = {
+    configured: (name) => inventoryByName.has(name),
+    async test(id) {
+      const adapter = adapterForHost(id);
+      if (!adapter) return "configuration_error";
+      try {
+        const { available } = await callPort(systemClock, 10_000, shutdown.signal, (signal) => adapter.health(signal));
+        return available ? "passed" : "unreachable";
+      } catch {
+        return "unreachable";
+      }
+    },
+  };
+  return {
+    settings,
+    forHost(hostId: number) {
+      const adapter = adapterForHost(hostId);
+      if (!adapter) throw new RuntimeError("unclear");
+      return adapter;
+    },
+    async close() {
+      shutdown.abort();
+      await transport.close?.();
     },
   };
 }
@@ -176,6 +247,34 @@ async function configuredTransport(file: string | undefined): Promise<TransportM
   return { createTransport, settingsHealthFetch };
 }
 
+async function configuredCliSsh(file: string | undefined, module: string | undefined): Promise<CliSshOptions | undefined> {
+  if (file === undefined && module === undefined) return;
+  if (!file || !module) throw new Error("The CLI trial requires a private inventory and an SSH transport module.");
+  let inventory: unknown;
+  try {
+    inventory = JSON.parse(readFileSync(file, "utf8")) as unknown;
+  } catch {
+    throw new Error("The CLI runtime inventory could not be read.");
+  }
+  parseCliInventory(inventory);
+  const { createCliSshTransport } = await import(pathToFileURL(resolve(module)).href) as { createCliSshTransport?: () => CliSshTransport };
+  if (typeof createCliSshTransport !== "function") throw new Error("Missing CLI SSH transport factory.");
+  return { inventory, transport: createCliSshTransport() };
+}
+
+/** Load runtime wiring from the same environment used by the executable entry point. */
+export async function loadRuntimeConfiguration(env: NodeJS.ProcessEnv) {
+  const t3Module = env.APP_T3CODE_TRANSPORT_MODULE;
+  const cliInventory = env.APP_CLI_SSH_INVENTORY;
+  const cliModule = env.APP_CLI_SSH_TRANSPORT_MODULE;
+  if (t3Module !== undefined && (cliInventory !== undefined || cliModule !== undefined)) {
+    throw new Error("The CLI trial requires a separate app from T3 Code.");
+  }
+  const transport = await configuredTransport(t3Module);
+  const cliSsh = await configuredCliSsh(cliInventory, cliModule);
+  return { ...transport, cliSsh };
+}
+
 /** Serve an app owned by this process, including signal handling and the final shutdown deadline. */
 export function serve(db: Db, app: ReturnType<typeof createConfiguredApp>, host: string, port: number): void {
   const server = createServer(app.handler);
@@ -220,14 +319,14 @@ async function start(): Promise<void> {
   const authority = host.includes(":") ? `[${host}]` : host;
   const origins = process.env.APP_ORIGINS?.split(",").map((origin) => origin.trim()) ??
     [new URL("http://" + authority + ":" + port).origin];
-  const transport = await configuredTransport(process.env.APP_T3CODE_TRANSPORT_MODULE);
+  const runtime = await loadRuntimeConfiguration(process.env);
   const asset = loadAssets(new URL("../", import.meta.url));
   const keep = process.env.APP_DB_MIGRATION_BACKUP_KEEP;
   const db = openDatabase(process.env.APP_DB_FILE ?? "app.db", {
     migrationBackupKeep: keep === undefined ? undefined : Number(keep),
   });
   try {
-    const app = createConfiguredApp(db, { origins, timezone: process.env.APP_TIMEZONE, asset, ...transport });
+    const app = createConfiguredApp(db, { origins, timezone: process.env.APP_TIMEZONE, asset, ...runtime });
     serve(db, app, host, port);
   } catch (error) {
     db.close();

@@ -77,6 +77,13 @@ export function getHost(db: Db, id: number): HostRow | undefined {
   return one<HostRow>(db, "SELECT * FROM host WHERE id = :id", { id });
 }
 
+/** Atomically bind a CLI host on first dispatch. Existing pins can only be matched. */
+export function pinHostRuntimeIdentity(db: Db, hostId: number, identity: string): boolean {
+  return Boolean(one(db, `UPDATE host SET runtime_identity_fingerprint = :identity
+    WHERE id = :id AND runtime_identity_fingerprint IS NULL RETURNING id`, { id: hostId, identity })) ||
+    getHost(db, hostId)?.runtime_identity_fingerprint === identity;
+}
+
 export function listHosts(db: Db): HostRow[] {
   return all<HostRow>(db, "SELECT * FROM host ORDER BY name");
 }

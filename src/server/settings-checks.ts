@@ -1,6 +1,7 @@
 import type { KeyProbe } from "../auth/index.ts";
 import { probeT3CodeHealth } from "../runtime/index.ts";
 import { GitHubTaskSource } from "../task-source/index.ts";
+import type { TestOutcome } from "./settings-data.ts";
 
 export interface SettingsChecks {
   github: KeyProbe;
@@ -8,6 +9,10 @@ export interface SettingsChecks {
   project: (repo: string) => KeyProbe;
   runtime?: KeyProbe;
   server?: (name: string) => KeyProbe;
+  cliServer?: {
+    configured(name: string): boolean;
+    test(id: number): Promise<TestOutcome>;
+  };
   pairing?: {
     scope(id: number): string | undefined;
     identify(id: number): Promise<string | undefined>;

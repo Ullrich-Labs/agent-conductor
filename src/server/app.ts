@@ -65,7 +65,10 @@ export function createApp(db: Db, options: AppOptions) {
     } : undefined),
   });
   const policyFor = loop?.policyFor ?? settingsPolicy;
-  const live = createLiveData(db, { now, timezone, choices, agentLink: options.agentLink, githubReviewPublication, policyFor });
+  const live = createLiveData(db, {
+    now, timezone, choices, agentLink: options.agentLink, githubReviewPublication, policyFor,
+    isCliServer: options.settingsChecks?.cliServer?.configured,
+  });
   function write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
     const result = live.write<T>(fn, correlation);
     loop?.wake();

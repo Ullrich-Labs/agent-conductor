@@ -18,6 +18,7 @@ export function createLiveData(db: Db, options: {
   choices: Choices;
   agentLink?: AgentLink;
   githubReviewPublication?: boolean;
+  isCliServer?: (name: string) => boolean;
   policyFor: (projectId?: number) => Policy;
 }) {
   type Publication = PublishedState & { blockedReportRelays: ReadonlySet<number> };
@@ -31,11 +32,15 @@ export function createLiveData(db: Db, options: {
     return readNow(db, rows, state, options.agentLink, options.policyFor);
   }
 
+  function readServerSettings(rows: ReturnType<typeof readBoardRows>, state: Publication) {
+    return readSettings(db, rows, timezone, options.choices, state.blockedReportRelays, options.githubReviewPublication, options.isCliServer);
+  }
+
   function read(state: Publication) {
     const rows = readBoardRows(db);
     return {
       board: readBoard(rows, state),
-      settings: readSettings(db, rows, state.timezone, options.choices, state.blockedReportRelays, options.githubReviewPublication),
+      settings: readServerSettings(rows, state),
     };
   }
 
@@ -90,7 +95,7 @@ export function createLiveData(db: Db, options: {
     settingsSnapshot(viewer: Identity) {
       return snapshot(settings, viewer, () =>
         personalizeSettingsSnapshot(
-          readSettings(db, readBoardRows(db), timezone, options.choices, published.blockedReportRelays, options.githubReviewPublication), viewer.role));
+          readServerSettings(readBoardRows(db), published), viewer.role));
     },
     write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
       if (db.isTransaction) throw new Error("The publication must own the outer transaction.");

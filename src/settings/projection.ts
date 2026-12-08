@@ -40,6 +40,7 @@ export interface ServerFact {
   reachable: boolean;
   cancelConfirmation?: "configured" | "unchecked" | null;
   reportRelayWarning?: boolean;
+  cliSsh?: boolean;
   identityState?: SettingsServer["identityState"];
   checkedAt: Ms | null;
   slots: SlotCounts;
@@ -110,12 +111,15 @@ function serverView(s: ServerFact): SettingsServer {
     : s.checkedAt === null ? `${runs} · not checked yet`
       : state === "unreachable" ? `${runs} · not reachable at the last check` : `${runs} · ${busy} of ${total} slots busy · reachable`;
   const details = [line];
+  if (s.cliSsh) details.push("Agent CLI over SSH");
   if (s.cancelConfirmation === "unchecked") details.push("Cancel cannot be confirmed automatically");
   if (s.reportRelayWarning) details.push("Report relay recovery could not verify an open run");
   if (s.identityState === "unpaired") details.push("Pair the runtime environment to verify its identity");
-  if (s.identityState === "mismatch") details.push("The runtime answered with a different environment identity");
+  if (s.identityState === "mismatch") {
+    details.push(s.cliSsh ? "The configured runner differs from the saved identity" : "The runtime answered with a different environment identity");
+  }
   const commands = [testCommand(s.test), command("server.edit"), command("server.set_enabled")];
-  if (s.identityState === "unpaired" || s.identityState === "mismatch") {
+  if (!s.cliSsh && (s.identityState === "unpaired" || s.identityState === "mismatch")) {
     commands.push(command("server.pair", s.test?.state === "running" ? "A test is running." : null));
   }
   return {

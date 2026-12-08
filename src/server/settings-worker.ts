@@ -40,10 +40,11 @@ export function createSettingsWorker(db: Db, options: {
       const project = getProject(db, id);
       if (project) check = checks.project(project.repo);
     } else if (target === "server" && typeof id === "number") {
+      const host = getHost(db, id);
+      if (checks.cliServer) return host ? checks.cliServer.test(host.id) : "failed";
       name = CONNECTIONS[1].secretName;
       if (!checks.runtime && !checks.server) return "runtime_not_connected";
       if (!checks.server) return "server_check_not_connected";
-      const host = getHost(db, id);
       if (host) check = checks.server(host.name);
     } else {
       return "failed";

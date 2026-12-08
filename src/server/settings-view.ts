@@ -41,6 +41,7 @@ export function readSettings(
   db: Db, rows: ReturnType<typeof readBoardRows>, timezone: string, choices: Choices,
   blockedReportRelays?: ReadonlySet<number>,
   githubReviewPublication = false,
+  isCliServer?: (name: string) => boolean,
 ): SettingsSnapshot {
   const relayWarningHosts = new Set(blockedReportRelays?.size
     ? listOpenRuns(db).filter((run) => blockedReportRelays.has(run.id)).map((run) => run.host_id) : []);
@@ -94,6 +95,7 @@ export function readSettings(
       return {
         id: h.id, name: h.name, enabled: Boolean(h.enabled), reachable: h.state === "online", cancelConfirmation: h.cancel_confirmation,
         reportRelayWarning: relayWarningHosts.has(h.id),
+        cliSsh: isCliServer?.(h.name),
         identityState: h.runtime_identity_state ?? undefined,
         checkedAt: h.health_checked_at, test: testView(history?.latest), slots: counts.get(h.id) ?? emptyCounts(),
       };
