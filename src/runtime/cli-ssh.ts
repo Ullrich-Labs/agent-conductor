@@ -3,8 +3,8 @@ import { CLI_ID, cliRecord, type CliHost, type CliProfile } from "./cli-config.t
 import type { AgentReportRole } from "./report-schema.ts";
 import { REPORT_PATH } from "./reports.ts";
 import {
-  RuntimeError, type AgentRuntime, type ReportReader, type RuntimeHandle, type RuntimeHealth, type RuntimeObservation,
-  type RuntimeStart, type RuntimeStatus, type RuntimeStatusCheck,
+  RuntimeError, type AgentRuntime, type ReportedRoutingSettings, type ReportReader, type RuntimeHandle, type RuntimeHealth, type RuntimeObservation,
+  type RuntimeRoutingSettings, type RuntimeStart, type RuntimeStartResult, type RuntimeStatus, type RuntimeStatusCheck,
 } from "./runtime.ts";
 
 export interface CliCommand {
@@ -17,7 +17,8 @@ export interface CliCommand {
 }
 
 type CliPermissionMode = "plan" | "acceptEdits" | "read-only" | "workspace-write";
-export type CliEffectiveProfile = CliProfile & { readonly speed: "standard"; readonly permissionMode: CliPermissionMode };
+type VerifiedProfile = CliProfile & { readonly speed: "standard" };
+export type CliEffectiveProfile = VerifiedProfile & { readonly permissionMode: CliPermissionMode };
 export type DispatchEvidence = { readonly dedupeKey: string;
   readonly effective: Omit<CliEffectiveProfile, "speed"> & { readonly speed: "standard" | "fast" } };
 
@@ -95,11 +96,29 @@ function profileMatches(model: NonNullable<RuntimeStart["model"]>, profile: CliP
       (profile.provider === "codex" && option === "serviceTier" && value === "default"));
 }
 
-export function verifiedCliProfile(evidence: unknown, profile: CliProfile | CliEffectiveProfile): boolean {
+export function verifiedCliProfile(evidence: unknown, profile: CliProfile | CliEffectiveProfile): evidence is VerifiedProfile {
   const actual = cliRecord(evidence);
   return actual?.provider === profile.provider && actual.model === profile.model &&
     actual.effort === profile.effort && actual.speed === "standard" &&
     (!("permissionMode" in profile) || actual.permissionMode === profile.permissionMode);
+}
+
+function routingSettings(profile: CliProfile & { readonly speed: "standard" | "fast" }): RuntimeRoutingSettings {
+  return { runtime: "cli-ssh", model: `${profile.provider}/${profile.model}`, effort: profile.effort, speed: profile.speed };
+}
+
+function reportedRoutingSettings(evidence: unknown): ReportedRoutingSettings | undefined {
+  const reported = cliRecord(evidence);
+  const token = (value: unknown) => typeof value === "string" && /^[\w.-]{1,100}$/.test(value) &&
+    value !== "default" && value !== "unknown" ? value : null;
+  const provider = token(reported?.provider);
+  const model = token(reported?.model);
+  const effort = token(reported?.effort);
+  const speed = token(reported?.speed);
+  if (provider || model || effort || speed) {
+    return { runtime: "cli-ssh", model: provider && model ? `${provider}/${model}` : model, effort, speed,
+      ...(provider && !model && { provider }) };
+  }
 }
 
 function permissionMode(provider: CliProfile["provider"], role: AgentReportRole): CliPermissionMode {
@@ -211,10 +230,10 @@ export class CliSshRuntime implements AgentRuntime {
     return { ...this.#host.profile, speed: "standard", permissionMode: permissionMode(this.#host.profile.provider, role) };
   }
 
-  #verifiedKey(dispatch: Record<string, unknown> | undefined, handle: RuntimeHandle): string | undefined {
-    const dedupeKey = dispatch?.dedupeKey;
+  #verifiedDispatch(dispatch: Record<string, unknown> | undefined, handle: RuntimeHandle) {
+    const { dedupeKey, effective } = dispatch ?? {};
     if (typeof dedupeKey === "string" && CLI_LAUNCH_KEY.test(dedupeKey) &&
-        verifiedCliProfile(dispatch?.effective, this.#expected(handle.launchKey))) return dedupeKey;
+        verifiedCliProfile(effective, this.#expected(handle.launchKey))) return { dedupeKey, effective };
   }
 
   async #enableRelay(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]) {
@@ -230,10 +249,10 @@ export class CliSshRuntime implements AgentRuntime {
     throw new RuntimeError("unclear");
   }
 
-  async #cancelUnverified(handle: RuntimeHandle, signal?: AbortSignal): Promise<never> {
+  async #cancelUnverified(handle: RuntimeHandle, signal?: AbortSignal, conflictingSettings?: ReportedRoutingSettings): Promise<never> {
     // The dispatch may already be running. Reconcile its journal even if the stop request fails.
     await this.cancel(handle, signal).catch(() => undefined);
-    throw new RuntimeError("unclear");
+    throw new RuntimeError("unclear", conflictingSettings && { settingsConflict: { handle, effective: conflictingSettings } });
   }
 
   async #verifiedObservation(reply: Record<string, unknown>, handle: RuntimeHandle, operation: "start" | "recover" | "lookup" | "status",
@@ -241,17 +260,26 @@ export class CliSshRuntime implements AgentRuntime {
     const observation = this.#observation(reply, handle);
     const dispatch = cliRecord(reply.dispatch);
     if (operation !== "status" && dispatch?.dedupeKey !== handle.launchKey) throw new RuntimeError("unclear");
-    const originalKey = this.#verifiedKey(dispatch, handle);
+    const original = this.#verifiedDispatch(dispatch, handle);
     const current = operation === "lookup" && Object.hasOwn(reply, "currentDispatch") ? cliRecord(reply.currentDispatch) : dispatch;
-    const dedupeKey = originalKey === undefined ? undefined : this.#verifiedKey(current, handle);
-    if (dedupeKey !== undefined) {
+    const verified = current === dispatch ? original : original && this.#verifiedDispatch(current, handle);
+    if (verified !== undefined) {
+      const { dedupeKey, effective } = verified;
       if (!TERMINAL.has(observation.status)) await this.#enableRelay(handle, dedupeKey, signal, reporting);
+      if (dedupeKey === handle.launchKey && observation.status !== "queued" && observation.status !== "gone") {
+        return { ...observation, effective: routingSettings(effective) };
+      }
       return observation;
     }
+    const unverified = original === undefined ? dispatch : current;
+    const conflictingSettings = unverified?.dedupeKey === handle.launchKey && observation.status !== "queued" && observation.status !== "gone"
+      ? reportedRoutingSettings(unverified.effective) : undefined;
     if (observation.status === "queued" && current === undefined) throw new RuntimeError("unclear");
-    if (!TERMINAL.has(observation.status)) return this.#cancelUnverified(handle, signal);
-    if (operation === "start" || operation === "recover") throw new RuntimeError("unclear");
-    return { id: observation.id, status: "errored" };
+    if (!TERMINAL.has(observation.status)) return this.#cancelUnverified(handle, signal, conflictingSettings);
+    if (operation === "start" || operation === "recover") {
+      throw new RuntimeError("unclear", conflictingSettings && { settingsConflict: { handle, effective: conflictingSettings } });
+    }
+    return { id: observation.id, status: "errored", ...(conflictingSettings && { conflictingSettings }) };
   }
 
   #observation(reply: Record<string, unknown>, handle: RuntimeHandle): RuntimeObservation {
@@ -292,18 +320,29 @@ export class CliSshRuntime implements AgentRuntime {
     const invocation = cliCommand(this.#expected(launchKey), request.prompt, resume !== undefined, reporting);
     const reply = await this.#exchange({ operation, handle, project, repository: projects[project], command: invocation, ...target }, signal);
     if (operation === "recover" && reply.kind === "not-pending" && reply.reference === handle.reference) return;
-    await this.#verifiedObservation(reply, handle, operation, signal, reporting);
-    return handle;
+    const { effective } = await this.#verifiedObservation(reply, handle, operation, signal, reporting);
+    return { handle, effective };
+  }
+
+  async startObserved(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeStartResult> {
+    const result = await this.#start("start", request, signal);
+    if (!result) throw new RuntimeError("unclear");
+    return result;
   }
 
   async start(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle> {
-    const handle = await this.#start("start", request, signal);
-    if (!handle) throw new RuntimeError("unclear");
-    return handle;
+    return (await this.startObserved(request, signal)).handle;
   }
 
-  recoverPendingStart(request: RuntimeStart, signal?: AbortSignal) {
-    return this.#start("recover", request, signal);
+  routingProfile(project: string, model: RuntimeStart["model"]): RuntimeRoutingSettings | undefined {
+    const { projects, profile } = this.#host;
+    if (Object.hasOwn(projects, project.toLowerCase()) && (model === undefined || profileMatches(model, profile))) {
+      return routingSettings({ ...profile, speed: "standard" });
+    }
+  }
+
+  async recoverPendingStart(request: RuntimeStart, signal?: AbortSignal) {
+    return (await this.#start("recover", request, signal))?.handle;
   }
 
   async status(handle: RuntimeHandle, signal?: AbortSignal, check?: RuntimeStatusCheck): Promise<RuntimeObservation> {
@@ -343,7 +382,7 @@ export class CliSshRuntime implements AgentRuntime {
 
   async #verifySend(reply: Record<string, unknown>, handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal,
     reporting?: RuntimeStart["reporting"]) {
-    if (this.#verifiedKey(cliRecord(reply.dispatch), handle) !== dedupeKey) return this.#cancelUnverified(handle, signal);
+    if (this.#verifiedDispatch(cliRecord(reply.dispatch), handle)?.dedupeKey !== dedupeKey) return this.#cancelUnverified(handle, signal);
     await this.#enableRelay(handle, dedupeKey, signal, reporting);
   }
 

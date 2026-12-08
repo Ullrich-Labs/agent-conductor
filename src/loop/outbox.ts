@@ -2,14 +2,14 @@ import * as db from "../db/index.ts";
 import { approvedHeadChanged } from "../db/gate.ts";
 import { applyPullObservation, capturePullObservation, invalidateProjectTaskPoll } from "../db/task-source.ts";
 import type { PortCall } from "./call.ts";
-import type { Fact } from "../engine/index.ts";
 import type { ReviewResult } from "../engine/types.ts";
 import { reportInstructions } from "../runtime/report-instructions.ts";
 import { isReportRole } from "../runtime/report-schema.ts";
 import { GitHubCredentialUnavailable, GitHubRateLimitError, GitHubRequestError, GitHubReviewerError } from "../task-source/github.ts";
 import type { ApprovalPublication, PullRequestReviewer } from "../task-source/source.ts";
-import { RuntimeError, type RuntimeRun, type RuntimeStart } from "../runtime/runtime.ts";
-import { observedStatus, runtimeHandle, type RunRuntime } from "./runtime.ts";
+import { RuntimeError, type RuntimeRun, type RuntimeStart, type RuntimeStartResult } from "../runtime/runtime.ts";
+import type { Fact, RunSettingsFact } from "../engine/index.ts";
+import { observedSettingsFact, observedStatus, runtimeConflictFact, runtimeHandle, runtimeModel, type RunRuntime } from "./runtime.ts";
 import {
   ALERT_RECOVERY_INTERVAL_MS, alertRecoveryEndsAt, alertsEnabledSince, lastAlertAttempt, pauseAlertLane,
   recordAlertAttempt, startAlertLookupRecovery,
@@ -60,13 +60,15 @@ export type TaskStatus =
   | { kind: "comment"; body: string }
   | { kind: "label"; label: string; present: boolean };
 
-type DeliveryResult = (Delivery<string | void> & { detail?: string }) | (AlertDelivery & { detail?: string })
+type SettingsConflictResult = { state: "unclear"; settingsConflict: RunSettingsFact };
+type DeliveryResult = (Delivery<RuntimeStartResult | void> & { detail?: string }) | (AlertDelivery & { detail?: string })
+  | SettingsConflictResult
   | (Extract<ApprovalPublication, { state: "skipped" }> & { observationSequence?: number })
   | { state: "deferred"; reason: string; until?: number }
   | { state: "cancelled" };
-type Refusal = Extract<Delivery<string | void>, { state: "refused" }>["error_class"];
+type Refusal = Extract<Delivery<void>, { state: "refused" }>["error_class"];
 type LookupResult = Lookup<RuntimeRun | void> | AlertLookupUnavailable | AlertRateLimit | { state: "not_found"; refusal: Refusal }
-  | { state: "deferred"; reason: string; until?: number };
+  | { state: "deferred"; reason: string; until?: number } | SettingsConflictResult;
 
 function isReviewPublication(kind: db.OutboxKind): boolean {
   return kind === "review_summary" || kind === "review_approval";
@@ -160,15 +162,13 @@ function readAction(conn: db.Db, row: db.OutboxRow, run: db.RunRow | undefined):
       } : implementationPrompt(conn, row, run, card, project, payload);
       const { launch_key } = run;
       instructions.push(reportInstructions({ run_id: run.id, card_id: card.id, launch_key, role: run.kind }));
-      const [provider, name] = run.model?.split("/", 2) ?? [];
       return {
         kind: "start", run,
         request: {
           launchKey: run.launch_key, project: project.repo, prompt: instructions.join("\n\n"), resume,
           ...(evidence && { reportOnly: true }),
           worktree: !evidence && resume === undefined ? { base: run.base_sha ?? project.default_branch } : undefined,
-          model: provider && name ? { provider, name, options: run.effort && run.effort !== "default"
-            ? { reasoningEffort: run.effort } : undefined } : undefined,
+          model: runtimeModel(run.model, run.effort),
         },
       };
     }
@@ -346,9 +346,11 @@ export class Outbox {
     this.#write(() => {
       const at = clock.now();
       const id = row.run_id!;
+      const started = result.state === "sent" ? result.value : undefined;
       if (isStart(claim.action)) {
-        if (result.state === "sent" && typeof result.value === "string" && result.value.trim() !== "") {
-          apply({ type: "StartConfirmed", run_id: id, external_ref: result.value }, at);
+        if (started) {
+          apply({ type: "StartConfirmed", run_id: id, external_ref: started.handle.reference }, at);
+          if (started.effective) apply({ type: "RunSettingsObserved", run_id: id, external_ref: started.handle.reference, effective: started.effective }, at);
         } else if (result.state === "refused") {
           if (db.getRun(conn, id)?.state === "unknown") {
             apply({ type: "LookupNotFound", run_id: id, refusal: result.error_class }, at);
@@ -358,9 +360,9 @@ export class Outbox {
         } else {
           apply({ type: "StartUnclear", run_id: id }, at);
         }
+        if ("settingsConflict" in result) apply(result.settingsConflict, at);
       }
-      const unclear = result.state === "unclear" ||
-        (isStart(claim.action) && result.state === "sent" && !(typeof result.value === "string" && result.value.trim()));
+      const unclear = result.state === "unclear" || (isStart(claim.action) && result.state === "sent" && !started);
       if (unclear) {
         db.moveOutbox(conn, row.id, "sending", "unknown", { next_attempt_at: at, last_error: "delivery_unclear" });
       } else if (result.state === "refused") {
@@ -386,7 +388,8 @@ export class Outbox {
         const card = this.#currentApprovalCard(claim.action);
         if (pull !== undefined && card !== undefined && observationSequence !== undefined) {
           const observed = applyPullObservation(conn, card.id, observationSequence, "core", () =>
-            apply({ type: "PullRequestObserved", card_id: card.id, number: pull.number, state: pull.state, head_sha: pull.headSha }, at));
+            apply({ type: "PullRequestObserved", card_id: card.id, number: pull.number, state: pull.state, head_sha: pull.headSha,
+              merged_at: pull.mergedAt }, at));
           if (observed?.value) invalidateProjectTaskPoll(conn, card.project_id);
           // Even a displaced response can disprove the approval for the exact run that requested it.
           if (approvedHeadChanged(conn, card.id, id, pull.number, pull.headSha)) {
@@ -501,6 +504,10 @@ export class Outbox {
       }
       return { state: "sent", value: undefined };
     } catch (error) {
+      if (isStart(action)) {
+        const settingsConflict = runtimeConflictFact(action.run, error);
+        if (settingsConflict) return { state: "unclear", settingsConflict };
+      }
       if (error instanceof RuntimeError && error.kind !== "unclear") {
         return { state: "refused", error_class: runtimeRefusal(error) };
       }
@@ -580,6 +587,12 @@ export class Outbox {
         return;
       }
       let run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
+      const recordSettings = () => {
+        if (isStart(action) && run !== undefined && found !== undefined) {
+          const settings = observedSettingsFact(run.id, found.handle.reference, found.observation);
+          if (settings) apply(settings, at);
+        }
+      };
       if (run !== undefined && run.report_id !== null && run.report_applied_at === null) {
         if (!consumeReport(run, at, found?.handle.reference)) {
           db.moveOutbox(conn, row.id, "unknown", "unknown", { next_attempt_at: at + this.#options.retryBaseMs });
@@ -587,6 +600,7 @@ export class Outbox {
         }
         run = db.getRun(conn, run.id);
       }
+      if ("settingsConflict" in lookup) apply(lookup.settingsConflict, at);
       const current = db.getOutbox(conn, row.id);
       const start = isStart(action);
       if (current?.state !== "unknown") {
@@ -595,9 +609,13 @@ export class Outbox {
           apply({ type: "LookupFound", run_id: run.id, external_ref: found.handle.reference,
             status: observedStatus(found.observation) }, at);
         }
+        recordSettings();
         return;
       }
-      if (start && run !== undefined && db.settleClosedStart(conn, run, at)) return;
+      if (start && run !== undefined && db.settleClosedStart(conn, run, at)) {
+        recordSettings();
+        return;
+      }
 
       if (lookup.state === "deferred") {
         db.moveOutbox(conn, row.id, "unknown", "unknown", {
@@ -611,6 +629,7 @@ export class Outbox {
           apply({ type: "LookupFound", run_id: run!.id, external_ref: found.handle.reference,
             status: observedStatus(found.observation) }, at);
         }
+        recordSettings();
         db.moveOutbox(conn, row.id, "unknown", "sent", { sent_at: at, next_attempt_at: null, last_error: null });
         return;
       }
@@ -715,7 +734,7 @@ export class Outbox {
       if (action.kind === "label") return { state: "unclear" };
       if (action.kind === "start") {
         const found = await runtime.lookup(action.run).catch(async (error) => {
-          if (!(error instanceof RuntimeError) || error.kind !== "unclear") throw error;
+          if (!(error instanceof RuntimeError) || error.kind !== "unclear" || error.settingsConflict) throw error;
           if (action.run.kind === "triage" && !this.#eligibleTriageDispatch(action.run)) throw error;
           const recovered = await runtime.recoverPendingStart(action.run, this.#startRequest(action));
           if (recovered === undefined) throw error;
@@ -732,6 +751,10 @@ export class Outbox {
       return sent ? { state: "found", value: undefined } : { state: "not_found" };
     } catch (error) {
       if (action.kind === "alert") return { state: "unavailable" };
+      if (isStart(action)) {
+        const settingsConflict = runtimeConflictFact(action.run, error);
+        if (settingsConflict) return { state: "unclear", settingsConflict };
+      }
       if (isStart(action) && error instanceof RuntimeError && error.retainedStartRefusal) {
         return { state: "not_found", refusal: runtimeRefusal(error) };
       }

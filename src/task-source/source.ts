@@ -34,6 +34,7 @@ export interface TaskPullRequest {
   number: number;
   state: "open" | "closed" | "merged";
   headSha: string;
+  mergedAt?: number;
 }
 
 export interface PullRequestApproval {

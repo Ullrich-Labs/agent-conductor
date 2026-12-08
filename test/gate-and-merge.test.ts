@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test, { after, type TestContext } from "node:test";
 import * as db from "../src/db/index.ts";
 import { reserveQueuePublicId } from "../src/db/queue-public-correlation.ts";
+import { recordRoutingContext } from "../src/db/routing-evidence.ts";
 import { updateCardTaskPullRequest, updateProjectTaskCursor } from "../src/db/task-source.ts";
 import { defaultPolicy } from "../src/engine/policy.ts";
 import { gateOutcome, type GateAttempt, type GateResult, type MergeCandidate } from "../src/engine/gate.ts";
@@ -16,6 +17,7 @@ import { buildSchedule, trainPrerequisiteProgress } from "../src/loop/view.ts";
 import type { NowSnapshot } from "../src/now/contract.ts";
 import { personalizeSnapshot } from "../src/now/projection.ts";
 import type { InsightsSnapshot } from "../src/insights/contract.ts";
+import { readRoutingHistory } from "../src/insights/routing-data.ts";
 import { createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, RuntimeError, T3CodeRuntime, type RuntimeStart } from "../src/runtime/index.ts";
 import { createQueueAdmission, createQueueAdmissionForFixture as createFixtureQueue, createRestAdmission,
   createRestAdmissionForFixture, type MergeQueueChecks } from "../src/pipeline/github-admission.ts";
@@ -3245,6 +3247,7 @@ class OfflineGitHub {
   beforePull?: (pr: number) => Response | void;
   beforeCheck?: (commitSha: string, key: string | null) => Response | void;
   beforeEnqueue?: () => Response | void;
+  mergedAt?: number;
   repositoryId = REPO_ID;
 
   get puts() { return this.requests.filter(({ method }) => method === "PUT"); }
@@ -3318,6 +3321,7 @@ class OfflineGitHub {
     }
     return Response.json({
       number: pr, node_id: `pull-${pr}`, state: landed ? "closed" : "open", merged: !!landed,
+      ...(landed && this.mergedAt !== undefined && { merged_at: new Date(this.mergedAt).toISOString() }),
       head: { sha: current.head_sha },
       base: { ref: current.target_branch, sha: this.state.bases.get(current.target_branch), repo: { id: this.repositoryId } },
       mergeable, merge_commit_sha: mergeable ? current.candidate_sha : null,
@@ -3346,6 +3350,7 @@ function restFixture(t: TestContext, options: Parameters<typeof setup>[1] = {}, 
 
 test("offline G1 and M1 record the exact candidate and deliver only in train order", async (t) => {
   const { f, http, credentials } = restFixture(t, { cards: 2 });
+  http.mergedAt = f.clock.now();
   f.approve(1);
   f.approve(2);
   await f.start();
@@ -3366,6 +3371,9 @@ test("offline G1 and M1 record the exact candidate and deliver only in train ord
   assert.equal(firstMerge.merge_method, "merge");
   assert.equal(firstMerge.commit_message, undefined);
   assert.equal(f.stage(), "done");
+  const closed = db.getCard(f.conn, 1)!;
+  assert.equal(closed.source_merged_at, http.mergedAt);
+  assert.ok(closed.closed_at! > http.mergedAt, "the core observed the source merge later");
   assert.equal(f.stage(2), "gate");
   const landedA = http.state.merged.get(1)!;
   assert.notEqual(landedA.candidate_sha, initialA.candidate_sha);
@@ -3383,6 +3391,40 @@ test("offline G1 and M1 record the exact candidate and deliver only in train ord
   assert.ok(http.requests.every(({ authorization }) => authorization === `Bearer ${TEST_BEARER}`));
   assert.ok(credentials.every((name) => name === CONNECTIONS[0].secretName));
   assert.ok(http.puts.every(({ key }) => key?.startsWith("merge:")));
+});
+
+test("the core gate supplies exact merge and reviewer evidence to routing history", async (t) => {
+  const { f, http } = restFixture(t);
+  const card = db.getCard(f.conn, 1)!;
+  const at = f.clock.now();
+  const policy = f.loop.policyFor(card.project_id);
+  db.updateCardDetails(f.conn, card.id, { title: card.title, url: card.url, size: "s", risk: "low", task_type: "feature" });
+  const worker = db.insertHost(f.conn, { name: "Worker" }, at, f.user);
+  const reviewer = db.insertHost(f.conn, { name: "Reviewer" }, at, f.user);
+  const work = db.reserveRun(f.conn, { card_id: card.id, host_id: worker, kind: "work", deadline_at: at + 30_000 }, at);
+  db.transitionRun(f.conn, work.id, "starting", at, "test");
+  db.transitionRun(f.conn, work.id, "succeeded", at, "test");
+  const review = db.reserveRun(f.conn, { card_id: card.id, kind: "review", host_id: reviewer,
+    base_sha: H1, review_pr_number: 1, deadline_at: at + 30_000 }, at);
+  recordRoutingContext(f.conn, review, policy);
+  db.transitionRun(f.conn, review.id, "starting", at, "test");
+  db.transitionRun(f.conn, review.id, "running", at, "test", { external_ref: "reviewer-run" });
+  const effective = { runtime: "cli-ssh", model: "claude/review", effort: "medium", speed: "standard" };
+  f.loop.accept({ type: "RunSettingsObserved", run_id: review.id, external_ref: "reviewer-run", effective });
+  const { launch_key } = review;
+  f.loop.accept({ type: "RunReported", card_id: card.id, launch_key,
+    result: { verdict: "approve", reviewed_sha: H1, findings: [] } });
+
+  http.beforePut = () => { http.mergedAt = f.clock.now(); };
+  await f.start();
+  f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.stage(), "done");
+  assert.equal(db.getCard(f.conn, card.id)?.source_merged_at, http.mergedAt);
+  const outcome = readRoutingHistory(f.conn, [card.project_id], at, f.clock.now() + 1)?.find((entry) => entry.kind === "review");
+  assert.equal(outcome?.reviewer_profile, JSON.stringify(["cli-ssh", "claude/review", "medium", "standard"]));
+  assert.equal(outcome.escaped_defects, null);
 });
 
 test("offline G2 and M2 feed the REST head rejection through the single head recorder", async (t) => {

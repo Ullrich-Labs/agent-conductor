@@ -1,5 +1,6 @@
 import * as db from "../db/index.ts";
 import { externalMergeAcknowledgments } from "../db/gate.ts";
+import { recordedEffectiveSettings } from "../db/routing-evidence.ts";
 import { apply, type ApplyResult, type Change, type Fact, type Policy } from "../engine/index.ts";
 import type { TaskFact } from "../task-source/sync.ts";
 import { publicationReviewHead } from "../engine/want.ts";
@@ -49,6 +50,11 @@ function applyToSubject(
 ): ApplyResult {
   const target = subject(conn, fact);
   const view = buildView(conn, { ...target, cardId: cardIdOverride ?? target.cardId });
+  const settingsFact = fact.type === "RunSettingsObserved" || fact.type === "RunSettingsConflicted";
+  if (settingsFact) {
+    const run = view.runs.find(({ id }) => id === fact.run_id);
+    if (run) run.effective_settings = recordedEffectiveSettings(conn, run.id, at);
+  }
   const current = typeof policy === "function" ? policy(view.card?.project_id ?? (target.batchId === undefined ? undefined : db.getBatch(conn, target.batchId)?.project_id)) : policy;
   if (fact.type === "OwnerDecision" && fact.option === "review_current_head" && view.card !== null) {
     const pr = publicationReviewHead(view);
@@ -57,10 +63,11 @@ function applyToSubject(
   const input = fact.type === "RunReported" && view.runs.some((run) => run.id === target.runId && run.kind === "triage")
     ? { ...fact, result: sanitizeTriageResult(fact.result) } : fact;
   const result = apply(view, input, at, current);
-  if (!recorded && (fact.type !== "RefreshWait" || result.reason === "applied")) {
+  let eventId: number | undefined;
+  if (!recorded && ((fact.type !== "RefreshWait" && !settingsFact) || result.reason === "applied")) {
     // Reports are stored on their run when accepted. The audit keeps the key and disposition even for invalid reports.
     const detail = fact.type === "RunReported" ? { launch: fact.launch_key } : fact;
-    db.recordEvent(conn, {
+    eventId = db.recordEvent(conn, {
       at, kind: fact.type, card_id: view.card?.id, run_id: target.runId, actor,
       data: { fact: detail, outcome: result.reason },
     });
@@ -69,7 +76,7 @@ function applyToSubject(
     db.recordOwnerAction(conn, { user_id: fact.user_id, kind: "decide", card_id: view.card?.id,
       needs_owner_id: fact.need_id, at, detail: { option: fact.option, ...(fact.pull_request && { pullRequest: fact.pull_request }) } });
   }
-  writeEngineChanges(conn, result.changes, at, actor);
+  writeEngineChanges(conn, result.changes, at, actor, current, eventId);
   notifyDependents(conn, result.changes, at, policy);
   return result;
 }
@@ -109,7 +116,8 @@ export function applyTaskFact(conn: db.Db, fact: TaskFact, at: number, policy: F
       engineFact = fact.state === "missing"
         ? { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: null }
         : { type: fact.kind, card_id, state: fact.state, number: fact.number, head_sha: fact.headSha,
-            contains_sha: fact.containsSha, fix_base_sha: fact.fixBaseSha, fix_ancestry_pending: fact.fixAncestryPending };
+            contains_sha: fact.containsSha, fix_base_sha: fact.fixBaseSha, fix_ancestry_pending: fact.fixAncestryPending,
+            merged_at: fact.mergedAt };
       break;
     case "TaskIssueAccessChanged":
       engineFact = fact.status === "needs_owner"

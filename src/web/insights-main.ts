@@ -30,6 +30,7 @@ const routingReasons: Record<string, string> = {
   comparison_facts_unknown: "The recorded data lacks the facts needed to compare routes.",
   no_eligible_alternative: "No alternative route is eligible.",
   insufficient_evidence: "A comparison needs at least three comparable cards on each route and complete outcome evidence.",
+  evidence_incomplete: "Some matching cards have incomplete or conflicting evidence.",
   no_configured_route: "No configured server fits this role.",
   subscription_exhausted: "The recorded subscription allowance is exhausted.",
   verify_risk: "Verify the card’s risk before choosing a route.",

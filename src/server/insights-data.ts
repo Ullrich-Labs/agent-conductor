@@ -7,7 +7,7 @@ import type { BatchInsight, InsightsSnapshot, WeeklyBatch, WeeklyReportPeriod, W
 import { scoreBatchForecast, type BatchTiming } from "../insights/forecast.ts";
 import { reportWeeks, type ReportWeek } from "../insights/report-week.ts";
 import { readOwnerAlertHealth } from "./owner-alert-health.ts";
-import { readRoutingPreview } from "./routing-preview.ts";
+import { readRoutingPreview, type RoutingProfileForHost } from "./routing-preview.ts";
 
 const ACTIVITY_WINDOW_MS = 30 * 86_400_000;
 const RECENT_BATCH_LIMIT = 20;
@@ -54,7 +54,7 @@ function readTriage(db: Db, window: { from: number; until: number }): Pick<Insig
 }
 
 export function readInsights(db: Db, until: number, timezone: string, policyFor: (projectId?: number) => Policy,
-  previewChoice: string | null, alertsEnabled = false): InsightsSnapshot {
+  previewChoice: string | null, alertsEnabled = false, routingProfile?: RoutingProfileForHost): InsightsSnapshot {
   const from = until - ACTIVITY_WINDOW_MS;
   return readTransaction(db, () => {
     const window = { from, until };
@@ -67,7 +67,7 @@ export function readInsights(db: Db, until: number, timezone: string, policyFor:
       ownerAlerts: readOwnerAlertHealth(db, alertsEnabled),
       batches: batches.map((batch) => ({ ...batchInsight(db, batch, until), state: batch.state })),
       ...readTriage(db, window),
-      routing: readRoutingPreview(db, policyFor, window, previewChoice),
+      routing: readRoutingPreview(db, policyFor, window, previewChoice, routingProfile),
     };
   });
 }

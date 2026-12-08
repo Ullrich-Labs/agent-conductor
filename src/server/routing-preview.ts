@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { all, getCard, getRun, listHosts, listOpenRuns, type BatchRow, type Db } from "../db/index.ts";
+import { routingAcceptance, routingLoad } from "../db/routing-evidence.ts";
 import { assign, want, type BatchLoad, type Policy, type View, type Want } from "../engine/index.ts";
 import { compareWants } from "../engine/assign.ts";
 import { exhaustion, reviewChurnLimit } from "../engine/want.ts";
@@ -7,6 +8,11 @@ import type { RoutingBatchPreview, RoutingCardPreview } from "../insights/contra
 import { outcomesFor, readRoutingHistory } from "../insights/routing-data.ts";
 import { recommendRouting, selectRoutingPreview, type RoutingObservation, type RoutingRole, type RoutingRoute } from "../insights/routing.ts";
 import { buildBatch, buildSlots, buildView } from "../loop/view.ts";
+import type { RuntimeRoutingSettings } from "../runtime/runtime.ts";
+
+export type RoutingProfileForHost = (
+  hostId: number, project: string, route: Policy["routing"][RoutingRole],
+) => RuntimeRoutingSettings | undefined;
 
 function observationFor(view: View, role: RoutingRole, policy: Policy): RoutingObservation | undefined {
   if (role !== "review") return;
@@ -26,13 +32,15 @@ type PreparedWant = {
   policy: Policy;
   blocker: string | undefined;
   workerHost: number | null;
+  repo: string;
 };
 
 export function readRoutingPreview(
   db: Db, policyFor: (projectId?: number) => Policy, window: { from: number; until: number }, choice: string | null,
+  routingProfile?: RoutingProfileForHost,
 ): { batches: RoutingBatchPreview[]; choiceAccepted: boolean } {
-  const batches = all<Pick<BatchRow, "id" | "project_id" | "name"> & { enabled: number }>(db, `
-    SELECT b.id, b.project_id, b.name, p.enabled FROM batch b JOIN project p ON p.id = b.project_id
+  const batches = all<Pick<BatchRow, "id" | "project_id" | "name"> & { enabled: number; repo: string }>(db, `
+    SELECT b.id, b.project_id, b.name, p.enabled, p.repo FROM batch b JOIN project p ON p.id = b.project_id
     WHERE b.state IN ('draft', 'running', 'paused') AND b.created_at <= :until
       AND EXISTS (SELECT 1 FROM batch_card m WHERE m.batch_id = b.id AND m.state IN ('queued', 'active'))
     ORDER BY b.id DESC`, { until: window.until });
@@ -59,7 +67,7 @@ export function readRoutingPreview(
       const workerHost = view.runs.filter((run) => (run.kind === "work" || run.kind === "fix") && run.host_id !== null).at(-1)?.host_id ?? null;
       const run = request.run.kind === "review" ? { ...request.run, exclude_host_id: workerHost } : request.run;
       return [{
-        request: { ...request, run }, view, load, policy, workerHost,
+        request: { ...request, run }, view, load, policy, workerHost, repo: batchRow.repo,
         blocker: batchRow.enabled ? request.blocked ?? undefined : "project_disabled",
       }];
     });
@@ -69,7 +77,7 @@ export function readRoutingPreview(
   let choiceAccepted = false;
   const cardPreviews = new Map<number, RoutingCardPreview>();
   const ordered = requestsByBatch.flatMap(({ requests }) => requests).sort((a, b) => compareWants(a.request, b.request));
-  for (const { request, view, load, policy, blocker, workerHost } of ordered) {
+  for (const { request, view, load, policy, blocker, workerHost, repo } of ordered) {
     const card = getCard(db, request.card_id!)!;
     const plan = request.run;
     const role = plan.kind;
@@ -83,37 +91,38 @@ export function readRoutingPreview(
       [{ ...load, state: "running", open_runs: 0 }], policy).grants[0]?.host_id;
     const affinity = roleSlots.some((slot) => slot.host_enabled && slot.host_id === plan.agent_host_id);
     const parent = affinity && plan.parent_run_id !== null ? getRun(db, plan.parent_run_id) : undefined;
-    const profile = {
-      id: role, roles: [role], approved: true,
-      ...(affinity ? {
-        runtime: parent?.runtime ?? "unknown", model: parent?.model ?? "unknown", effort: parent?.effort ?? "unknown",
-      } : policy.routing[role]),
-      speed: null, billing: null,
-    };
+    const requested = affinity ? {
+      runtime: parent?.runtime ?? "unknown", model: parent?.model ?? "unknown", effort: parent?.effort ?? "unknown",
+    } : policy.routing[role];
     const candidates = [...hosts].flatMap(([id, host]): RoutingRoute[] => {
       const available = roleSlots.filter((slot) => slot.host_id === id);
       if (available.length === 0) return [];
+      const fixed = affinity ? undefined : routingProfile?.(id, repo, requested);
       return [{
-        id: String(id), server: String(id), profile, enabled: Boolean(host.enabled), health: health.get(id)!,
+        id: String(id), server: String(id), enabled: Boolean(host.enabled), health: health.get(id)!,
+        profile: { id: role, roles: [role], approved: true, ...requested, speed: null, ...fixed, billing: null },
         freeSlots: available.filter((slot) => slot.run_id === null).length, evidenceAt: host.health_checked_at,
+        load: routingLoad(slots.filter((slot) => slot.host_id === id)),
       }];
     });
     const defaultRoute = candidates.find((route) => route.id === String(hostId)) ?? null;
-    const { outcomes, screenedCards } = outcomesFor(history, card, role);
+    const { outcomes, screenedCards } = outcomesFor(history, card, role, new Set(candidates.map(({ server }) => server)));
+    const acceptance = routingAcceptance(policy);
     const fresh = recommendRouting({
       card: {
-        id: String(card.id), risk: card.risk, role, taskType: null, acceptance: null, load: null,
+        id: String(card.id), risk: card.risk, size: card.size, role, taskType: card.task_type, acceptance, load: null,
         workerServer: workerHost === null ? undefined : String(workerHost),
         fixServer: affinity ? String(plan.agent_host_id) : undefined,
       },
-      defaultRoute, candidates, history: outcomes, allowance: "unknown", blocker,
+      defaultRoute, candidates, history: outcomes, allowance: "unknown", blocker, compareElapsedOnly: true,
       batchFull: load.open_runs >= load.parallel_limit,
       observation: observationFor(view, role, policy),
     });
     const alternative = candidates.find((route) => route.id === fresh.proposedRoute);
     // The offer is scoped to this card, attempt, head, and pair of routes. Recompute it on every request.
     const offer = alternative === undefined ? null : createHash("sha256").update(JSON.stringify([
-      card.id, load.id, role, plan.attempt, plan.base_sha, defaultRoute?.id, defaultRoute?.profile, alternative.id, alternative.profile,
+      card.id, load.id, role, plan.attempt, plan.base_sha, card.task_type, card.risk, card.size, acceptance,
+      defaultRoute?.id, defaultRoute?.profile, defaultRoute?.load, alternative.id, alternative.profile, alternative.load,
     ])).digest("hex");
     const accepted = offer !== null && choice === offer;
     const selected = selectRoutingPreview(fresh, fresh, accepted ? alternative!.id : null);
@@ -134,7 +143,7 @@ export function readRoutingPreview(
     cardPreviews.set(card.id, {
       cardId: card.id, title: card.title, role, decision: fresh.decision, reason: fresh.reason,
       defaultRoute: describe(defaultRoute), alternative: describe(alternative), selectedRoute: selected.selectedRoute,
-      evidence: fresh.evidence, screenedCards, offer,
+      evidence: fresh.evidence, screenedCards, exclusions: fresh.exclusions, offer,
     });
   }
   return {

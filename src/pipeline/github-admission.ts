@@ -72,7 +72,7 @@ class GitHubRepository {
     const { status, data } = await this.request(this.path(repo, pr), { signal });
     if (status !== 200) return { state: UNAVAILABLE };
     let observed: PullHeadObservation | undefined;
-    recordPullHead({ raw: data, number: pr }, ({ headSha, state }) => {
+    const pull = recordPullHead({ raw: data, number: pr }, ({ headSha, state }) => {
       if (validGitHubSha(headSha)) {
         observed = { pr_number: pr, head_sha: headSha,
           state: state === "open" || state === "closed" ? state : undefined };
@@ -105,7 +105,7 @@ class GitHubRepository {
       if (baseSha === undefined) return unavailable;
       const candidate = { ...target, base_sha: baseSha, candidate_sha: landed };
       if (!validTarget(candidate)) return unavailable;
-      return { state: { state: "merged", candidate }, nodeId, landing: {
+      return { state: { state: "merged", candidate, ...(pull?.mergedAt !== undefined && { merged_at: pull.mergedAt }) }, nodeId, landing: {
         secondParentSha: parents.length === 2 ? sha(object(parents[1]).sha) : undefined,
         treeSha: sha(object(commit.tree).sha),
       } };

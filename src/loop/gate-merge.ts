@@ -347,7 +347,7 @@ export class GateMergeLoop {
     if (!reportedMerge && card.stage !== "gate" && card.stage !== "merge" && !this.#awaitsAdmissionObservation(card)) return;
     const cardId = card.id;
     if (state.state === "merged" && state.candidate.pr_number === pr) {
-      if (this.#recordMerge(cardId, state.candidate, undefined, review, at)) return;
+      if (this.#recordMerge(cardId, state.candidate, undefined, review, at, state.merged_at)) return;
     } else if (reportedMerge) {
       return;
     } else if (state.state === "closed" && state.pr_number === pr && validGitHubSha(state.head_sha)) {
@@ -635,7 +635,7 @@ export class GateMergeLoop {
     if (row.state !== "pending") return;
     if (preflight.state === "merged" && preflight.candidate.pr_number === action.pr_number) {
       // No request is outstanding in pending. The observed merge comes from elsewhere.
-      if (this.#recordMerge(action.card_id, preflight.candidate, action, review, at)) {
+      if (this.#recordMerge(action.card_id, preflight.candidate, action, review, at, preflight.merged_at)) {
         this.#closeIntent(action, "pending", "external", at);
         return;
       }
@@ -703,7 +703,7 @@ export class GateMergeLoop {
         : (acceptedSha !== undefined || row.last_error === UNCERTAIN_REPLY) &&
           result.rest_intent_key === action.dedupe_key && sameTarget(action, result.candidate);
       const gated = result.external !== true && replyMatchesLanding && testedLanding;
-      if (this.#recordMerge(action.card_id, result.candidate, action, review, at, gated, result.rest_intent_key)) {
+      if (this.#recordMerge(action.card_id, result.candidate, action, review, at, result.merged_at, gated, result.rest_intent_key)) {
         this.#closeIntent(action, from, gated ? "merged" : "external", at);
         this.#pollAt = at;
         return;
@@ -771,7 +771,7 @@ export class GateMergeLoop {
   }
 
   #recordMerge(cardId: number, candidate: MergeCandidate, action: Action | undefined,
-    review: number | undefined, at: number, gated = false, restIntentKey?: string): boolean {
+    review: number | undefined, at: number, merged_at?: number, gated = false, restIntentKey?: string): boolean {
     if (!validTarget(candidate) || !validGitHubSha(candidate.candidate_sha)) {
       // A changed head can void approval while the merge is still unconfirmed.
       this.#witnessHead(cardId, candidate.pr_number, candidate.head_sha, review, at);
@@ -786,9 +786,9 @@ export class GateMergeLoop {
     if (written === 0) return true;
     const attached = db.getCard(this.#db, cardId)?.pr_number === candidate.pr_number;
     if (gated) {
-      if (attached) this.#fact(cardId, { state: "merged" }, at);
+      if (attached) this.#fact(cardId, { state: "merged", merged_at }, at);
     } else {
-      this.#fact(cardId, { state: attached ? "external" : "external_notice",
+      this.#fact(cardId, { state: attached ? "external" : "external_notice", merged_at,
         reason: `GitHub merged pull request #${candidate.pr_number} without confirmation of the requested gated merge.` }, at);
     }
     if (attached) this.#clearWait(cardId, "candidate");

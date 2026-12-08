@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  all, CARD_RISKS, CARD_SIZES, findCardByPullRequest, findCardBySource, getCard, getProject, getRun, insertCard,
+  all, CARD_RISKS, CARD_SIZES, CARD_TASK_TYPES, findCardByPullRequest, findCardBySource, getCard, getProject, getRun, insertCard,
   listDependencies, listProjectCards, one, recordEvent, transaction, updateCardDetails, type CardRow, type Db, type ProjectRow,
 } from "../db/index.ts";
 import { approvedHeadChanged } from "../db/gate.ts";
@@ -289,10 +289,11 @@ function syncIssue(
     url: issue.url,
     size: labels === undefined ? card?.size ?? null : labelValue(labels, "size", CARD_SIZES),
     risk: labels === undefined ? card?.risk ?? null : labelValue(labels, "risk", CARD_RISKS),
+    task_type: labels === undefined ? card?.task_type ?? null : labelValue(labels, "type", CARD_TASK_TYPES),
   };
 
   const changedDetails = card === undefined || card.title !== details.title || card.url !== details.url ||
-    card.size !== details.size || card.risk !== details.risk;
+    card.size !== details.size || card.risk !== details.risk || card.task_type !== details.task_type;
   const cardId = card?.id ?? insertCard(db, { project_id: projectId, source_key: sourceKey, ...details }, at, "github");
   if (changedDetails && card !== undefined) updateCardDetails(db, cardId, details);
   const bodyChanged = bodyDigest !== (before?.bodyDigest ?? null);
