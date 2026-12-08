@@ -12,6 +12,7 @@ import {
 } from "./runtime/index.ts";
 import { systemClock } from "./loop/index.ts";
 import { callPort } from "./loop/call.ts";
+import { CliSshConfigurationError } from "./runtime/openssh-transport.ts";
 import { isReportRole } from "./runtime/report-schema.ts";
 import { createApp, type AppOptions } from "./server/app.ts";
 import { loadAssets } from "./server/assets.ts";
@@ -336,7 +337,7 @@ async function start(): Promise<void> {
 
 if (import.meta.main) {
   void start().catch((error: unknown) => {
-    console.error(error instanceof MigrationBackupError
+    console.error(error instanceof MigrationBackupError || error instanceof CliSshConfigurationError
       ? error.message
       : "The app could not start. Check the database, assets and startup configuration.");
     process.exitCode = 1;

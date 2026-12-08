@@ -1,9 +1,9 @@
 # Claude Code and Codex over SSH
 
-This checkout supplies the Slice 3 adapter, a transport contract, and an offline
-fake runner. The trial uses the existing `AgentRuntime` interface on a separate
-app and database. T3 Code retains production routing authority. The real transport,
-runner and second-person batch are outstanding.
+This checkout supplies the Slice 3 adapter and an OpenSSH transport. The trial
+uses the existing `AgentRuntime` interface with a separate app, database and stub
+runner. T3 Code retains production routing authority. The live runner and
+second-person batch are outstanding.
 
 ## Runner contract
 
@@ -44,10 +44,24 @@ point. Use an existing SSH agent or managed identity file. Follow the
 out of band. Keep SSH and provider credentials outside Git and app configuration.
 Handle application keys under [ADR 0002](../adr/0002-local-auth-and-keys.md).
 
+The SSH process receives only `PATH=/usr/bin:/bin`, `HOME`, `SSH_AUTH_SOCK`,
+and `LANG=C`. The app checks the deadline wrapper once as it configures the
+transport and stops startup if the wrapper is missing or incompatible.
+On the app host, `/usr/bin/timeout` by default enforces a five-second health deadline
+and a ten-second deadline for runner exchanges, including start and cancel.
+The local watchdog enforces the deadline even if the app exits. On app
+shutdown or an aborted exchange it forwards termination, escalates after a
+one-second grace period, and reaps the SSH client before shutdown returns.
+A killed SSH connection leaves any remote worker to journal reconciliation.
+
 Use one bounded UTF-8 JSON request and reply over stdin and stdout per exchange.
+The request envelope contains `identity` and `request`, with `reporting` present
+only for `enable-relay`. The fixed remote entry point is
+`app-cli-runner`. Every reply includes the runner identity.
 The prompt or reminder is limited to 128 KiB including report instructions. Cap
-the full request at 1 MiB and the reply at 64 KiB. Treat oversized or malformed
-messages as unclear. Never log stdin, raw CLI output, or reporting credentials.
+the full request at 1 MiB and cap stdout and stderr at 64 KiB each. Treat
+oversized or malformed messages as unclear. Never log stdin, raw CLI output,
+or reporting credentials.
 Pass repository data and prompts as data, with the prompt on CLI stdin. Keep
 checkouts in an allowlisted, case-insensitive repository map and validate Git
 refs before using them. The live runner must also validate the resolved checkout
@@ -101,12 +115,27 @@ Each entry provides the Settings `name`, SSH `host`, `user`, optional `port`,
 absolute `knownHosts` file, journal `identity`, repository `projects` map,
 and a `profile` with `provider` (`claude` or `codex`), exact `model` and
 `effort`. `APP_CLI_SSH_TRANSPORT_MODULE` names a trusted module exporting
-`createCliSshTransport()`. The executable loads this configuration and rejects
-mixing it with T3 Code. Settings can test configured server names.
+`createCliSshTransport()`, such as the built `dist/runtime/openssh-transport.js`.
+The executable loads this configuration and rejects mixing it with T3 Code.
+Settings can test configured server names.
 
-Implement and test the OpenSSH process boundary with a fake SSH executable when
-the live transport is added. Before enrolling a real host, obtain approval for
-the machine and account, SSH and repository access, and provider usage.
-Then verify both pinned CLIs, publication access, report reachability and
-restart recovery with a disposable run. A second person can attempt the batch
-once those steps pass on their machine.
+`npm run check` exercises the transport with a fake SSH executable and stub
+CLIs. A second person using macOS or BSD must have a coreutils-compatible
+deadline wrapper, such as `gtimeout`. Configure its absolute path as the
+second argument to the built-in `createCliSshTransport` from a trusted
+transport module, using `undefined` as the first argument for the default SSH
+executable. On a Linux machine with OpenSSH client and server installed, run
+`APP_TEST_OPENSSH=1 node --test test/cli-openssh.test.ts` to also use a temporary
+loopback-only SSH server. The trial pins its host public key and verifies
+rejection of a different key. It uses a throwaway Git repository, a separate
+SQLite journal and app database, and a loopback HTTP report listener. Both paths
+cover a lost start reply, app restart and lookup of the original worker, the
+stub-observed profiles, private reporting, and cancellation of that worker
+while another remains active.
+
+The fixture covers the initial start and recovery path. Before a second-person
+batch, the live runner needs session resume and reminder handling, recovery
+after a runner restart, OS-enforced mounts and egress controls, an approved
+checkout and publication path, and reachability to the isolated app over HTTPS.
+On the approved account, verify effective model, effort, speed and permissions
+from each pinned CLI's real dispatch metadata.
