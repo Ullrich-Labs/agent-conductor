@@ -3870,7 +3870,7 @@ test("offline queue uses stable opaque IDs on both write paths, including after 
   assert.doesNotMatch(JSON.stringify([...http.graph, ...http.checks]), /synthetic-private-installation/);
 });
 
-test("offline queue sends neither write when its public ID store is unavailable", async () => {
+test("offline queue reports a definitive refusal without sending when the public ID store is unavailable", async () => {
   const http = new OfflineGitHub();
   const group = http.state.candidate(1);
   const database = db.openDatabase(":memory:");
@@ -3880,9 +3880,9 @@ test("offline queue sends neither write when its public ID store is unavailable"
   }, database);
   database.close();
   const { signal } = new AbortController();
-  assert.equal((await admission.enqueue(OFFLINE_REPO, group, "private", signal, () => true)).state, "unknown");
+  assert.equal((await admission.enqueue(OFFLINE_REPO, group, "private", signal, () => true)).state, "absent");
   active = true;
-  assert.equal((await admission.merge(OFFLINE_REPO, group, "private", signal, () => true)).state, "unknown");
+  assert.equal((await admission.merge(OFFLINE_REPO, group, "private", signal, () => true)).state, "absent");
   assert.equal(http.graph.length + http.checks.length, 0);
 });
 

@@ -41,6 +41,8 @@ function twoRowsEach(db: Db = rawFixture()): Db {
     INSERT INTO run_observation (id, run_id, observation_id, created_at) VALUES (1, 1, 'obs-1', 0), (2, 2, 'obs-2', 0);
     INSERT INTO wait_deadline (id, key, deadline_at, cause, repeat_ms)
       VALUES (1, 'poll:source:1:all', 50, 'Task sync', 30), (2, 'schedule:card:2', 50, 'Missing head', 30);
+    INSERT INTO queue_public_correlation (id, repository_id, operation, intent_digest, public_id)
+      VALUES (1, 1, 'enqueue', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'public-a'), (2, 1, 'check', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'public-b');
   `);
   return db;
 }
@@ -146,6 +148,7 @@ test("REPLACE on a unique index other than the id is refused (needs recursive tr
     ["batch_card", "INSERT OR REPLACE INTO batch_card (batch_id, card_id, project_id, position, created_at) VALUES (1, 2, 1, 0, 0)"],
     // Rule 15: record the same outside action again.
     ["outbox", "INSERT OR REPLACE INTO outbox (kind, dedupe_key, payload, created_at) VALUES ('alert', 'key-1', '{}', 0)"],
+    ["queue_public_correlation", "INSERT OR REPLACE INTO queue_public_correlation (repository_id, operation, intent_digest, public_id) SELECT repository_id, operation, intent_digest, 'public-c' FROM queue_public_correlation WHERE id = 1"],
     // Rule 16: a second entry for the same cause, or a second open entry of a kind.
     ["needs_owner", "INSERT OR REPLACE INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at) VALUES (2, 'k', 'r', 1, 0, 0)"],
     ["needs_owner", "INSERT OR REPLACE INTO needs_owner (card_id, kind, reason, cause_event_id, opened_at, created_at) VALUES (1, 'run_failed', 'r', 2, 0, 0)"],

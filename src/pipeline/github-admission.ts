@@ -259,6 +259,15 @@ export function createQueueAdmissionForFixture(bearer: WithBearer, options: Fixt
 
 function queueAdmission(github: GitHubRepository, checks: MergeQueueChecks, db: Db): QueueAdmission {
   const checkName = checks.checkName;
+  function publicIdFor(repositoryId: number, operation: "enqueue" | "check", key: string): string | undefined {
+    try {
+      return reserveQueuePublicId(db, repositoryId, operation, key);
+    } catch {
+      // No request has started. The caller can retry after a fresh eligibility check.
+      return undefined;
+    }
+  }
+
   async function group(repo: string, target: MergeTarget, signal: AbortSignal): Promise<string | null> {
     if (!validTarget(target)) return null;
     try {
@@ -281,7 +290,8 @@ function queueAdmission(github: GitHubRepository, checks: MergeQueueChecks, db: 
       if (nodeId === undefined || !checkName?.trim()) return withObservedHead(ABSENT, state);
       try {
         if (await group(repo, target, signal)) return { state: "pending" };
-        const publicId = reserveQueuePublicId(db, github.id(repo), "enqueue", key);
+        const publicId = publicIdFor(github.id(repo), "enqueue", key);
+        if (publicId === undefined) return withObservedHead(ABSENT, state);
         const { status, data } = await github.request("/graphql", {
           method: "POST", singleSend: true, signal, key: publicId, stillEligible,
           body: { query: ENQUEUE, variables: { pull: nodeId, head: target.head_sha, key: publicId } },
@@ -307,7 +317,8 @@ function queueAdmission(github: GitHubRepository, checks: MergeQueueChecks, db: 
       if (!checkName?.trim()) return withObservedHead(ABSENT, state);
       try {
         const repositoryId = github.id(repo);
-        const publicId = reserveQueuePublicId(db, repositoryId, "check", key);
+        const publicId = publicIdFor(repositoryId, "check", key);
+        if (publicId === undefined) return withObservedHead(ABSENT, state);
         const { status, data } = await github.request(`/repositories/${repositoryId}/check-runs`, {
           method: "POST", singleSend: true, signal, key: publicId, stillEligible,
           body: { name: checkName, head_sha: candidate.candidate_sha, external_id: publicId, status: "completed", conclusion: "success" },

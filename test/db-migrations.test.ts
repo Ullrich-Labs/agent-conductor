@@ -31,7 +31,8 @@ import { rawFixture } from "./support/db.ts";
 const TABLES = [
   "audit", "batch", "batch_card", "card", "card_dependency", "core_wait", "engine_loop_owner", "event", "gate_attempt", "gate_review",
   "host", "host_slot", "merge_intent", "merge_observation", "needs_owner",
-  "outbox", "owner_action", "project", "review_finding", "run", "run_observation", "run_transition", "schema_migration", "secret",
+  "outbox", "owner_action", "project", "queue_public_correlation", "review_finding", "run", "run_observation",
+  "run_transition", "schema_migration", "secret",
   "session", "setting", "slot_lease", "stage_interval", "user", "wait_deadline",
 ];
 
