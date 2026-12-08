@@ -129,6 +129,7 @@ export class GitHubHttp {
         const headers = new Headers({
           accept: "application/vnd.github+json",
           authorization: authorization(bearer),
+          "user-agent": "Merge-Queue-Client",
           "x-github-api-version": "2022-11-28",
         });
         if (options.key !== undefined) headers.set("idempotency-key", options.key);

@@ -3475,10 +3475,12 @@ for (const response of ["open", "incomplete", "missing repo ID", "conflicting re
 
 test("a GitHub admission write sends once when a loopback server replies 421", async (t) => {
   const connections: (string | undefined)[] = [];
+  const agents: (string | undefined)[] = [];
   let eligibilityChecks = 0;
   const server = createServer((request, response) => {
     request.resume();
     connections.push(request.headers.connection);
+    agents.push(request.headers["user-agent"]);
     if (connections.length === 1) response.writeHead(421);
     else response.writeHead(200);
     response.end("{}");
@@ -3496,6 +3498,7 @@ test("a GitHub admission write sends once when a loopback server replies 421", a
   await response.text();
   assert.equal(connections.length, 1, "one eligibility decision must authorize only one physical request");
   assert.deepEqual(connections, ["close"]);
+  assert.deepEqual(agents, ["Merge-Queue-Client"]);
   assert.equal(eligibilityChecks, 1);
   assert.equal(response.status, 421);
   await assert.rejects(client.request(url, {
