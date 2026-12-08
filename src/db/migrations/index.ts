@@ -20,6 +20,7 @@ import { sql as reviewPublication } from "./0018-review-publication.ts";
 import { sql as gateAndMerge } from "./0019-gate-and-merge.ts";
 import { sql as restMergeEvidence } from "./0020-rest-merge-evidence.ts";
 import { sql as waitDeadlines } from "./0021-wait-deadlines.ts";
+import { sql as queuePublicCorrelation } from "./0022-queue-public-correlation.ts";
 
 export interface Migration {
   readonly version: number;
@@ -50,4 +51,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 19, name: "gate-and-merge", sql: gateAndMerge },
   { version: 20, name: "rest-merge-evidence", sql: restMergeEvidence },
   { version: 21, name: "wait-deadlines", sql: waitDeadlines },
+  { version: 22, name: "queue-public-correlation", sql: queuePublicCorrelation },
 ];

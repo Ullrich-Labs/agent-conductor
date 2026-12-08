@@ -1,3 +1,5 @@
+import type { Db } from "../db/connection.ts";
+import { readQueuePublicId, reserveQueuePublicId } from "../db/queue-public-correlation.ts";
 import {
   sameTarget, validGitHubSha, validTarget, type MergeCandidate, type MergeResult, type MergeTarget,
   type PullHeadObservation, type PullRequestState,
@@ -228,7 +230,7 @@ export interface MergeQueueChecks {
   checkName: string;
   observe(repositoryId: number, target: MergeTarget, signal: AbortSignal): Promise<MergeCandidate | null>;
   /** GitHub evidence must rule out both a landing and any pending admission for this intent. */
-  proveAbsent?(repositoryId: number, candidate: MergeCandidate, key: string, signal: AbortSignal): Promise<boolean>;
+  proveAbsent?(repositoryId: number, candidate: MergeCandidate, publicId: string, signal: AbortSignal): Promise<boolean>;
 }
 
 const ENQUEUE = `mutation QueuePull($pull: ID!, $head: GitObjectID!, $key: String!) {
@@ -247,15 +249,15 @@ interface QueueAdmission extends GitHubAdmission {
  * Requires an owner-approved repository setup. Startup never enables the queue.
  * Enqueue prepares a protected merge group. The normal merge port only releases an already gated group.
  */
-export function createQueueAdmission(bearer: WithBearer, options: Options, checks: MergeQueueChecks): QueueAdmission {
-  return queueAdmission(new GitHubRepository(new GitHubHttp(bearer, options), options), checks);
+export function createQueueAdmission(bearer: WithBearer, options: Options, checks: MergeQueueChecks, db: Db): QueueAdmission {
+  return queueAdmission(new GitHubRepository(new GitHubHttp(bearer, options), options), checks, db);
 }
 
-export function createQueueAdmissionForFixture(bearer: WithBearer, options: FixtureOptions, checks: MergeQueueChecks): QueueAdmission {
-  return queueAdmission(new GitHubRepository(GitHubHttp.forFixture(bearer, options), options), checks);
+export function createQueueAdmissionForFixture(bearer: WithBearer, options: FixtureOptions, checks: MergeQueueChecks, db: Db): QueueAdmission {
+  return queueAdmission(new GitHubRepository(GitHubHttp.forFixture(bearer, options), options), checks, db);
 }
 
-function queueAdmission(github: GitHubRepository, checks: MergeQueueChecks): QueueAdmission {
+function queueAdmission(github: GitHubRepository, checks: MergeQueueChecks, db: Db): QueueAdmission {
   const checkName = checks.checkName;
   async function group(repo: string, target: MergeTarget, signal: AbortSignal): Promise<string | null> {
     if (!validTarget(target)) return null;
@@ -279,10 +281,13 @@ function queueAdmission(github: GitHubRepository, checks: MergeQueueChecks): Que
       if (nodeId === undefined || !checkName?.trim()) return withObservedHead(ABSENT, state);
       try {
         if (await group(repo, target, signal)) return { state: "pending" };
-        const { status, data } = await github.request("/graphql", { method: "POST", singleSend: true, signal, key, stillEligible,
-          body: { query: ENQUEUE, variables: { pull: nodeId, head: target.head_sha, key } } });
+        const publicId = reserveQueuePublicId(db, github.id(repo), "enqueue", key);
+        const { status, data } = await github.request("/graphql", {
+          method: "POST", singleSend: true, signal, key: publicId, stillEligible,
+          body: { query: ENQUEUE, variables: { pull: nodeId, head: target.head_sha, key: publicId } },
+        });
         const queued = object(object(data.data).enqueuePullRequest);
-        if (status === 200 && queued.clientMutationId === key && typeof object(queued.mergeQueueEntry).id === "string") {
+        if (status === 200 && queued.clientMutationId === publicId && typeof object(queued.mergeQueueEntry).id === "string") {
           return { state: "pending" };
         }
         const after = await github.inspect(repo, target.pr_number, signal, observeHead);
@@ -301,9 +306,11 @@ function queueAdmission(github: GitHubRepository, checks: MergeQueueChecks): Que
       if (current !== candidate.candidate_sha) return { state: "changed", observed_target: candidate };
       if (!checkName?.trim()) return withObservedHead(ABSENT, state);
       try {
-        const { status, data } = await github.request(`/repositories/${github.id(repo)}/check-runs`, {
-          method: "POST", singleSend: true, signal, key, stillEligible,
-          body: { name: checkName, head_sha: candidate.candidate_sha, external_id: key, status: "completed", conclusion: "success" },
+        const repositoryId = github.id(repo);
+        const publicId = reserveQueuePublicId(db, repositoryId, "check", key);
+        const { status, data } = await github.request(`/repositories/${repositoryId}/check-runs`, {
+          method: "POST", singleSend: true, signal, key: publicId, stillEligible,
+          body: { name: checkName, head_sha: candidate.candidate_sha, external_id: publicId, status: "completed", conclusion: "success" },
         });
         if (status === 201 && data.name === checkName && data.head_sha === candidate.candidate_sha &&
             data.status === "completed" && data.conclusion === "success") return { state: "pending" };
@@ -316,7 +323,11 @@ function queueAdmission(github: GitHubRepository, checks: MergeQueueChecks): Que
       const state = await github.inspect(repo, candidate.pr_number, signal, observeHead);
       if (state.state === "merged") return state;
       try {
-        if (await checks.proveAbsent?.(github.id(repo), candidate, key, signal)) return withObservedHead(ABSENT, state);
+        const repositoryId = github.id(repo);
+        const publicId = checks.proveAbsent && readQueuePublicId(db, repositoryId, "check", key);
+        if (publicId !== undefined && await checks.proveAbsent?.(repositoryId, candidate, publicId, signal)) {
+          return withObservedHead(ABSENT, state);
+        }
       } catch {
         // The group read can still supply evidence of a pending admission.
       }

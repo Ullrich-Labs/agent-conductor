@@ -33,7 +33,7 @@ export interface AppOptions extends HttpOptions {
   engine?: Omit<LoopOptions, "db" | "clock"> & { clock?: Clock; startupWaitMs?: number };
   taskSourceFetch?: typeof fetch;
   githubReviewPublication?: boolean;
-  githubCorePipeline?: (bearer: WithBearer) => CorePipelinePorts;
+  githubCorePipeline?: (bearer: WithBearer, db: Db) => CorePipelinePorts;
 }
 
 export function createApp(db: Db, options: AppOptions) {
@@ -55,7 +55,7 @@ export function createApp(db: Db, options: AppOptions) {
   const loop = engineOptions && new EngineLoop({
     ...engineOptions, db, clock: engineOptions.clock ?? { ...systemClock, now },
     policy: engineOptions.policy ?? ((_id, projectId) => settingsPolicy(projectId)),
-    corePipeline: engineOptions.corePipeline ?? (keyStore && options.githubCorePipeline?.(storedGitHubBearer(keyStore))),
+    corePipeline: engineOptions.corePipeline ?? (keyStore && options.githubCorePipeline?.(storedGitHubBearer(keyStore), db)),
     taskSource: engineOptions.taskSource ?? (keyStore && storedTaskSource(db, keyStore, options.taskSourceFetch)),
     reviewPublication: engineOptions.reviewPublication ?? (githubReviewPublication ? {
       get reviewer() {

@@ -15,8 +15,8 @@ eligibility immediately before sending. Passing an injected read transport to
 a production factory disables writes.
 
 ```ts
-githubCorePipeline: (bearer) => ({
-  github: createQueueAdmissionForFixture(bearer, { repositoryIds, fetch: trialFetch, singleSend: trialWrite }, queueChecks),
+githubCorePipeline: (bearer, db) => ({
+  github: createQueueAdmissionForFixture(bearer, { repositoryIds, fetch: trialFetch, singleSend: trialWrite }, queueChecks, db),
   runner: createGateRunner({ projects }),
 })
 ```
@@ -89,6 +89,13 @@ The queue trial has two steps.
    matching landed evidence completes the gated intent.
    A different landing requires owner acknowledgment. An unclear release stays
    pending until GitHub confirms it or positively rules out a landing.
+
+Pass the instance database to `createQueueAdmission`. Before sending an enqueue
+or check request, the connector saves a random public ID for that repository,
+operation, and intent. Retries use the saved ID in the request header and
+GitHub's correlation field. The queue lookup gives `proveAbsent` that same
+public ID. Without a saved ID, lookup cannot use this callback to clear an
+ambiguous delivery. Keep the database with the trial instance across restarts.
 
 The trusted merge group feed, check configuration and credentials, and durable
 queue preparation driver still need an approved trial integration. Verify that

@@ -5,8 +5,9 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import test, { type TestContext } from "node:test";
+import test, { after, type TestContext } from "node:test";
 import * as db from "../src/db/index.ts";
+import { reserveQueuePublicId } from "../src/db/queue-public-correlation.ts";
 import { updateCardTaskPullRequest, updateProjectTaskCursor } from "../src/db/task-source.ts";
 import { gateOutcome, type GateAttempt, type GateResult, type MergeCandidate } from "../src/engine/gate.ts";
 import { EngineLoop, type Alert, type Clock, type GateRunner, type GitHubAdmission, type LoopOptions, type Notifier } from "../src/loop/index.ts";
@@ -14,7 +15,7 @@ import { buildSchedule, trainPrerequisiteProgress } from "../src/loop/view.ts";
 import type { NowSnapshot } from "../src/now/contract.ts";
 import { personalizeSnapshot } from "../src/now/projection.ts";
 import { FakeAgentRuntime } from "../src/runtime/fake.ts";
-import { createQueueAdmission, createQueueAdmissionForFixture, createRestAdmission,
+import { createQueueAdmission, createQueueAdmissionForFixture as createFixtureQueue, createRestAdmission,
   createRestAdmissionForFixture, type MergeQueueChecks } from "../src/pipeline/github-admission.ts";
 import { createApp } from "../src/server/app.ts";
 import { readBoardRows } from "../src/server/board-rows.ts";
@@ -2962,6 +2963,17 @@ test("M5 each blocked merge train offers an owner action again if a check cannot
 const OFFLINE_REPO = "example/tasks";
 const REPO_ID = 1357;
 const TEST_BEARER = "fixture";
+const queueDb = db.openDatabase(":memory:");
+const publicQueueId = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+after(() => queueDb.close());
+
+function createQueueAdmissionForFixture(
+  bearer: Parameters<typeof createFixtureQueue>[0],
+  options: Parameters<typeof createFixtureQueue>[1],
+  checks: MergeQueueChecks,
+) {
+  return createFixtureQueue(bearer, options, checks, queueDb);
+}
 
 interface CommitEvidence {
   sha: string;
@@ -3592,7 +3604,7 @@ test("offline production admission does not use a marked fixture write transport
   let group: MergeCandidate | null = null;
   const queue = createQueueAdmission(bearer, http.options, {
     checkName: GATE_CHECK_NAME, observe: async () => group,
-  });
+  }, queueDb);
   const signal = new AbortController().signal;
   assert.deepEqual(await rest.merge(OFFLINE_REPO, candidate, "fixture", signal, () => true), { state: "absent", observed_head: OPEN_HEAD });
   assert.deepEqual(await queue.enqueue(OFFLINE_REPO, candidate, "fixture", signal, () => true), { state: "absent", observed_head: OPEN_HEAD });
@@ -3778,8 +3790,9 @@ test("offline queue prepares one reviewed PR and admits only the gated group SHA
       assert.equal(http.graph.length, 1);
       const enqueue = http.graph[0]!.body as { query: string; variables: Record<string, string> };
       assert.match(enqueue.query, /expectedHeadOid: \$head/);
-      assert.deepEqual(enqueue.variables, { pull: "pull-1", head: H1, key: "prepare-1" });
-      assert.equal(http.graph[0]!.key, "prepare-1");
+      const enqueueId = http.graph[0]!.key!;
+      assert.match(enqueueId, publicQueueId);
+      assert.deepEqual(enqueue.variables, { pull: "pull-1", head: H1, key: enqueueId });
       active = group;
       await f.tick();
       assert.equal(f.attempts()[0]!.candidate_sha, group.candidate_sha);
@@ -3793,7 +3806,9 @@ test("offline queue prepares one reviewed PR and admits only the gated group SHA
       assert.deepEqual(check.body, {
         name: GATE_CHECK_NAME, head_sha: group.candidate_sha, external_id: check.key, status: "completed", conclusion: "success",
       });
-      assert.equal(check.key, db.listOutboxInState(f.conn, "unknown").find(({ kind }) => kind === "merge")?.dedupe_key);
+      assert.match(check.key!, publicQueueId);
+      assert.notEqual(check.key, db.listOutboxInState(f.conn, "unknown").find(({ kind }) => kind === "merge")?.dedupe_key);
+      assert.notEqual(check.key, enqueueId);
       http.confirm(landing === "matching" ? group : { ...group, candidate_sha: "e".repeat(40) });
       await f.tick();
       assert.equal(f.stage(), "done");
@@ -3803,6 +3818,72 @@ test("offline queue prepares one reviewed PR and admits only the gated group SHA
       assert.equal(http.checks.length, 1);
     });
   }
+});
+
+test("offline queue uses stable opaque IDs on both write paths, including after reconnect", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "queue-correlation-fixture-"));
+  const databasePath = join(directory, "app.db");
+  const http = new OfflineGitHub();
+  const group = http.state.candidate(1);
+  const signal = new AbortController().signal;
+  const internalKey = "merge:synthetic-private-installation:42";
+  let active = false;
+  let checkedFor: string | undefined;
+  const checks: MergeQueueChecks = {
+    checkName: GATE_CHECK_NAME,
+    observe: async () => active ? group : null,
+    proveAbsent: async (_repo, _candidate, id) => { checkedFor = id; return true; },
+  };
+  let database = db.openDatabase(databasePath);
+  t.after(() => {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const connector = () => createFixtureQueue((use) => use(TEST_BEARER), http.options, checks, database);
+  const before = connector();
+  assert.deepEqual(await before.lookup(OFFLINE_REPO, group, internalKey, signal),
+    { state: "unknown", observed_head: OPEN_HEAD });
+  assert.equal(checkedFor, undefined);
+  assert.equal(db.one<{ count: number }>(database, "SELECT count(*) AS count FROM queue_public_correlation")?.count, 0);
+  assert.equal((await before.enqueue(OFFLINE_REPO, group, internalKey, signal, () => true)).state, "pending");
+  active = true;
+  assert.equal((await before.merge(OFFLINE_REPO, group, internalKey, signal, () => true)).state, "pending");
+  const firstEnqueue = http.graph[0]!.key!;
+  const firstCheck = http.checks[0]!.key!;
+  assert.match(firstEnqueue, publicQueueId);
+  assert.match(firstCheck, publicQueueId);
+  assert.notEqual(firstEnqueue, firstCheck);
+  assert.notEqual(reserveQueuePublicId(database, REPO_ID + 1, "check", internalKey), firstCheck);
+  assert.throws(() => db.transaction(database, () => reserveQueuePublicId(database, REPO_ID, "check", internalKey)),
+    /committed before dispatch/);
+  database.close();
+  database = db.openDatabase(databasePath);
+  const afterRestart = connector();
+  assert.deepEqual(await afterRestart.lookup(OFFLINE_REPO, group, internalKey, signal),
+    { state: "absent", observed_head: OPEN_HEAD });
+  assert.equal(checkedFor, firstCheck);
+  assert.equal((await afterRestart.merge(OFFLINE_REPO, group, internalKey, signal, () => true)).state, "pending");
+  active = false;
+  assert.equal((await afterRestart.enqueue(OFFLINE_REPO, group, internalKey, signal, () => true)).state, "pending");
+  assert.deepEqual(http.graph.map(({ key }) => key), [firstEnqueue, firstEnqueue]);
+  assert.deepEqual(http.checks.map(({ key }) => key), [firstCheck, firstCheck]);
+  assert.doesNotMatch(JSON.stringify([...http.graph, ...http.checks]), /synthetic-private-installation/);
+});
+
+test("offline queue sends neither write when its public ID store is unavailable", async () => {
+  const http = new OfflineGitHub();
+  const group = http.state.candidate(1);
+  const database = db.openDatabase(":memory:");
+  let active = false;
+  const admission = createFixtureQueue((use) => use(TEST_BEARER), http.options, {
+    checkName: GATE_CHECK_NAME, observe: async () => active ? group : null,
+  }, database);
+  database.close();
+  const { signal } = new AbortController();
+  assert.equal((await admission.enqueue(OFFLINE_REPO, group, "private", signal, () => true)).state, "unknown");
+  active = true;
+  assert.equal((await admission.merge(OFFLINE_REPO, group, "private", signal, () => true)).state, "unknown");
+  assert.equal(http.graph.length + http.checks.length, 0);
 });
 
 test("offline G1 actual app wiring uses its stored credential and gates a detached checkout",
