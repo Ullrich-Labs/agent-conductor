@@ -14,6 +14,7 @@ import type {
   SlotRole,
   WaitingOn,
 } from "../db/enums.ts";
+import type { ReportedRoutingSettings, RuntimeRoutingSettings } from "../runtime/runtime.ts";
 
 export type { BatchCardState, BatchState, CardHold, CardStage, FindingSeverity, OutboxKind, RunKind, RunState, SlotRole, WaitingOn };
 
@@ -97,6 +98,7 @@ export interface CardInfo {
   hold_reason: string | null;
   pr_number: number | null;
   head_sha: string | null;
+  source_merged_at?: Ms | null;
   /** Task source observation encoded as [PR number, state, head]. */
   task_pull_request?: string | null;
   publication_run_id?: Id | null;
@@ -139,6 +141,8 @@ export interface RunInfo {
    * `last_observation_id` is known.
    */
   observation_ids?: readonly string[];
+  /** Loaded for settings facts when the run has a routing context. */
+  effective_settings?: readonly (ReportedRoutingSettings & { conflicting: 0 | 1 })[];
   /** What the agent reported (parsed `run.result`). */
   result: unknown;
   error_class: string | null;
@@ -302,6 +306,10 @@ export interface RunReported {
   findings_recorded?: true;
 }
 export interface RunObserved { type: "RunObserved"; run_id: Id; observation_id: string; status: ObservedStatus; external_ref?: string }
+export type RunSettingsFact = { run_id: Id; external_ref: string } & (
+  | { type: "RunSettingsObserved"; effective: RuntimeRoutingSettings }
+  | { type: "RunSettingsConflicted"; effective: ReportedRoutingSettings }
+);
 export interface OutboxLookupExhausted {
   type: "OutboxLookupExhausted";
   card_id: Id;
@@ -318,13 +326,21 @@ export interface ReminderRefused {
 export interface CancelConfirmed { type: "CancelConfirmed"; run_id: Id }
 export interface DeadlinePassed { type: "DeadlinePassed"; run_id: Id; deadline_at: Ms }
 export type PullRequestObserved = { type: "PullRequestObserved"; card_id: Id; number: number } & (
-  | { state: "open" | "merged" | "closed"; head_sha: string; contains_sha?: string; fix_base_sha?: string; fix_ancestry_pending?: true }
+  | { state: "open" | "merged" | "closed"; head_sha: string; contains_sha?: string; fix_base_sha?: string; fix_ancestry_pending?: true; merged_at?: Ms }
   | { state: "missing"; head_sha: null }
 );
 export interface PublicationDeadlinePassed {
   type: "PublicationDeadlinePassed"; card_id: Id; run_id: Id; deadline_at: Ms;
 }
 export interface ReleaseHold { type: "ReleaseHold"; card_id: Id; user_id: Id }
+export interface ConfirmedDefect { id: string; severity: FindingSeverity; foundAt: Ms }
+export interface DefectFollowup {
+  type: "DefectFollowup";
+  card_id: Id;
+  user_id: Id;
+  confirmed_at: Ms;
+  defects: ConfirmedDefect[];
+}
 
 export interface TaskChanged {
   type: "TaskChanged";
@@ -396,10 +412,11 @@ export type ProcessingFailed = {
 } & ({ card_id: Id } | { batch_id: Id });
 
 export type PipelineEvent =
-  | { state: "passed" | "candidate_ready" | "merge_resolved" | "merged" | "train_resolved" | "gate_recovered" }
+  | { state: "passed" | "candidate_ready" | "merge_resolved" | "train_resolved" | "gate_recovered" }
+  | { state: "merged"; merged_at?: Ms }
   | { state: "changed"; review?: "current_head" | "confirm_head"; witnessed_head_sha?: string }
   | { state: "evidence_missing" | "retry_exhausted" }
-  | { state: "failed" | "waiting" | "stalled" | "external" | "external_notice"; reason: string };
+  | { state: "failed" | "waiting" | "stalled" | "external" | "external_notice"; reason: string; merged_at?: Ms };
 
 export type PipelineFact = { type: "CorePipeline"; card_id: Id } & PipelineEvent;
 
@@ -416,6 +433,7 @@ export type Fact =
   | LookupNotFound
   | RunReported
   | RunObserved
+  | RunSettingsFact
   | CancelConfirmed
   | OutboxLookupExhausted
   | ReminderRefused
@@ -423,6 +441,7 @@ export type Fact =
   | PullRequestObserved
   | PublicationDeadlinePassed
   | ReleaseHold
+  | DefectFollowup
   | TaskChanged
   | TaskIssueAccessChanged
   | OwnerDecision
@@ -454,6 +473,7 @@ export interface RunFields {
  * outbox row (`alert:needs_owner:<id>`).
  */
 export type Change =
+  | (Omit<DefectFollowup, "type"> & { type: "defect_followup"; window_start: Ms; window_end: Ms })
   | {
       /** A new run in `reserved`, its slot lease and nothing else; the start request is a separate `outbox`. */
       type: "run_reserve";
@@ -484,9 +504,10 @@ export type Change =
       patch: RunFields;
     }
   | { type: "run_set"; run_id: Id; patch: RunFields }
+  | (Omit<RunSettingsFact, "type" | "effective"> & { type: "run_effective_settings"; effective: ReportedRoutingSettings; conflicting: 0 | 1 })
   | { type: "run_nudge"; run_id: Id; observation_id: string }
   | { type: "cancel_retry"; run_id: Id }
-  | { type: "card_stage"; card_id: Id; from: CardStage; to: CardStage; waiting_on: WaitingOn; at: Ms; cause: string }
+  | { type: "card_stage"; card_id: Id; from: CardStage; to: CardStage; waiting_on: WaitingOn; at: Ms; cause: string; source_merged_at?: Ms }
   | { type: "card_waiting"; card_id: Id; waiting_on: WaitingOn; at: Ms }
   | { type: "card_hold"; card_id: Id; hold: CardHold; reason: string | null; owner_held?: 0 | 1; at: Ms }
   | { type: "gate_review"; card_id: Id; review_run_id: Id; pr_number: number; head_sha: string }

@@ -28,6 +28,7 @@ export interface RoutingCardPreview {
   selectedRoute: string | null;
   evidence: "supported" | "unknown";
   screenedCards: number | null;
+  exclusions: Record<string, Record<string, number>>;
   offer: string | null;
 }
 

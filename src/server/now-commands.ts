@@ -1,5 +1,6 @@
-import { findCardByPullRequest, getCard, getNeedsOwner, getProject, insertBatch, recordEvent, recordOwnerAction, resolveNeedsOwner, type NeedsOwnerRow, type Db } from "../db/index.ts";
-import { apply, LINK_OPTIONS, type BatchCommand, type OwnerDecision, type Policy, type PullRequestSelection, type ReleaseHold } from "../engine/index.ts";
+import { FINDING_SEVERITIES, findCardByPullRequest, getCard, getNeedsOwner, getProject, insertBatch, recordEvent, recordOwnerAction, resolveNeedsOwner, type NeedsOwnerRow, type Db } from "../db/index.ts";
+import { recordedDefectFollowup } from "../db/routing-evidence.ts";
+import { apply, LINK_OPTIONS, type BatchCommand, type ConfirmedDefect, type DefectFollowup, type OwnerDecision, type Policy, type PullRequestSelection, type ReleaseHold } from "../engine/index.ts";
 import { publicationReviewHead } from "../engine/want.ts";
 import { needInfo, readBoardRows } from "./board-rows.ts";
 import { isId, refuse } from "./command-error.ts";
@@ -87,11 +88,35 @@ export function batchCommand(db: Db, id: number, body: Body, userId: number, at:
 }
 
 export function cardCommand(db: Db, id: number, body: Body, userId: number, at: number, policyFor: PolicyFor): void {
+  if (body.command === "confirm_defect_followup") {
+    const defects = readConfirmedDefects(body.defects);
+    const existing = recordedDefectFollowup(db, id);
+    if (existing === JSON.stringify(defects)) return;
+    if (existing !== undefined) refuse(409, "Defect follow-up has already been confirmed for this card.");
+    return applyCommand(db, { type: "DefectFollowup", card_id: id, user_id: userId, confirmed_at: at, defects }, id, undefined, userId, at, policyFor);
+  }
   if (body.command !== "release_hold") refuse(400, "Unknown card command.", "command");
   applyCommand(db, { type: "ReleaseHold", card_id: id, user_id: userId }, id, undefined, userId, at, policyFor);
 }
 
-function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold, cardId: number | undefined,
+function readConfirmedDefects(input: unknown): ConfirmedDefect[] {
+  if (!Array.isArray(input) || input.length > 100) refuse(422, "Send a list of up to 100 confirmed defects.", "defects");
+  const ids = new Set<string>();
+  const defects: ConfirmedDefect[] = input.map((value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) refuse(422, "Send a valid confirmed defect.", "defects");
+    const { id, foundAt, severity } = value as Body;
+    const knownSeverity = FINDING_SEVERITIES.find((item) => item === severity);
+    if (typeof id !== "string" || !/^[a-zA-Z0-9][\w.:-]{0,119}$/.test(id) || ids.has(id) ||
+        typeof foundAt !== "number" || !Number.isSafeInteger(foundAt) || knownSeverity === undefined) {
+      refuse(422, "Each defect needs a distinct reference, discovery time and severity.", "defects");
+    }
+    ids.add(id);
+    return { id, foundAt, severity: knownSeverity };
+  });
+  return defects.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold | DefectFollowup, cardId: number | undefined,
   batchId: number | undefined, userId: number, at: number, policyFor: PolicyFor): void {
   const view = readBoardRows(db).view(cardId, batchId);
   const policy = policyFor(view.card?.project_id ?? view.batch?.project_id);
@@ -101,6 +126,8 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold, 
   }
   const result = apply(view, fact, at, policy);
   if (result.reason !== "applied") {
+    if (fact.type === "DefectFollowup" && result.reason === "invalid") refuse(422, "Defects must have been found during the follow-up window.", "defects");
+    if (fact.type === "DefectFollowup" && result.reason === "wrong_state") refuse(409, "Confirm follow-up seven days after a verified source merge.");
     if (result.reason === "empty_batch") refuse(409, "Add cards to the batch first.");
     if (result.reason === "pull_request_changed" ||
         (result.reason === "resolved" && fact.type === "OwnerDecision" && fact.pull_request !== undefined)) {
@@ -118,13 +145,15 @@ function applyCommand(db: Db, fact: BatchCommand | OwnerDecision | ReleaseHold, 
   const kind = decision
     ? (result.changes.some((change) => change.type === "cancel_retry") ? "need.retry_requested"
       : result.changes.some((change) => change.type === "need_acknowledge") ? "need.acknowledged" : "need.resolved")
-    : fact.type === "ReleaseHold" ? "card.hold_released" : `batch.${fact.command}`;
+    : fact.type === "DefectFollowup" ? "card.defect_followup_confirmed"
+      : fact.type === "ReleaseHold" ? "card.hold_released" : `batch.${fact.command}`;
   const detail = decision ? { option: fact.option, ...(fact.pull_request && { pullRequest: fact.pull_request }) }
+    : fact.type === "DefectFollowup" ? { defects: fact.defects.length }
     : fact.type === "ReleaseHold" ? { reason: "Owner requested to resume the card within its existing limits." }
       : { batch_id: fact.batch_id };
   recordOwnerAction(db, { user_id: userId, kind, card_id: cardId,
     needs_owner_id: decision ? fact.need_id : null, at, detail });
   recordEvent(db, { at, kind, card_id: cardId, actor, data: detail });
-  writeEngineChanges(db, result.changes, at, actor);
+  writeEngineChanges(db, result.changes, at, actor, policy);
   notifyDependents(db, result.changes, at, policyFor);
 }

@@ -4,8 +4,9 @@ import { canEverPlace } from "../engine/assign.ts";
 import { hasReportedMerge } from "../engine/gate.ts";
 import { acquireLoopOwner, ownsLoop, releaseLoopOwner, renewLoopOwner } from "../db/loop-owner.ts";
 import * as db from "../db/index.ts";
+import { recentlyFinishedRoutingRuns } from "../db/routing-evidence.ts";
 import { applyPullObservation, capturePullObservation } from "../db/task-source.ts";
-import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy, type ProcessingFailed } from "../engine/index.ts";
+import { assign, defaultPolicy, due, want, type ApplyResult, type Fact, type Policy, type ProcessingFailed, type RunSettingsFact } from "../engine/index.ts";
 import { hasStartReport, InvalidStoredReport, readStoredAgentReport, reportedFact } from "../runtime/reports.ts";
 import { DEFAULT_SAFETY_INTERVAL_MS, type RuntimeHealth } from "../runtime/runtime.ts";
 import { StaleTaskSyncError, syncProjectTasks } from "../task-source/sync.ts";
@@ -17,7 +18,7 @@ import {
   alertLaneReadyAt, alertsEnabledSince, monitorAlertAging, monitorAlertLookupRecovery, openAlertedNeed, retirePendingAlerts,
 } from "./owner-alerts.ts";
 import type { Clock, CorePipelinePorts, Notifier, TaskSource } from "./ports.ts";
-import { observedStatus, RunRuntime, type RuntimeProvider } from "./runtime.ts";
+import { observedSettingsFact, observedStatus, RunRuntime, runtimeConflictFact, type RuntimeProvider } from "./runtime.ts";
 import { buildSchedule, trackedBatchDependencyWaits } from "./view.ts";
 import { monitorIntegrations, monitorOutbox, monitorSchedule, monitorSettingsWaits, nextWaitDeadline, recordIntegrationWait } from "./wait-deadlines.ts";
 
@@ -202,13 +203,15 @@ export class EngineLoop {
     this.#renewAt = renewedAt + Math.floor(this.#leaseMs / 3);
   }
 
-  #acceptObservation(fact: Extract<Fact, { type: "RunObserved" }>): void {
+  #acceptObservation(fact: Extract<Fact, { type: "RunObserved" }> | undefined, settings?: RunSettingsFact): void {
     db.transaction(this.#db, () => {
       this.#shutdown!.signal.throwIfAborted();
       this.#assertOwner();
+      const at = this.#clock.now();
+      if (settings) this.#apply(settings, at, "safety");
+      if (!fact) return;
       const run = db.getRun(this.#db, fact.run_id);
       if (run?.state !== "running") return;
-      const at = this.#clock.now();
       if (!this.#consumeReport(run, at, fact.external_ref)) return;
       if (db.getRun(this.#db, run.id)?.state === "running") {
         this.#tryItem({ type: "ProcessingFailed", item: "observation", card_id: run.card_id }, at,
@@ -552,14 +555,20 @@ export class EngineLoop {
   async #check(): Promise<void> {
     const { taskSource } = this.#options;
     // These reads have independent failures. A project or host that cannot answer must not hide the rest.
-    for (const run of db.listOpenRuns(this.#db)) {
+    const recent = recentlyFinishedRoutingRuns(this.#db, this.#clock.now() - 2 * this.#safetyInterval);
+    for (const run of [...db.listOpenRuns(this.#db), ...recent]) {
       if (!this.#active) return;
-      if (run.state !== "running" || run.host_id === null) continue;
+      if ((run.state !== "running" && run.state !== "succeeded") || run.host_id === null) continue;
       await this.#tryRead(async () => {
-        const found = await this.#runtime.status(run, this.#safetyInterval);
+        const found = await this.#runtime.status(run, this.#safetyInterval, run.state === "succeeded").catch((error: unknown) => {
+          const conflict = runtimeConflictFact(run, error);
+          if (this.#active && conflict) this.#acceptObservation(undefined, conflict);
+          throw error;
+        });
         if (!this.#active || found === undefined) return;
         this.#acceptObservation({ type: "RunObserved", run_id: run.id, observation_id: found.observation.id,
-          status: observedStatus(found.observation), external_ref: found.handle.reference });
+          status: observedStatus(found.observation), external_ref: found.handle.reference },
+        observedSettingsFact(run.id, found.handle.reference, found.observation));
       });
     }
     for (const project of taskSource === undefined ? [] : db.listProjects(this.#db)) {

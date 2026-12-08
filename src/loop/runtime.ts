@@ -1,11 +1,16 @@
 import type { RunRow } from "../db/index.ts";
-import type { ObservedStatus } from "../engine/index.ts";
+import type { ObservedStatus, RunSettingsFact } from "../engine/index.ts";
 import {
-  RuntimeError, type AgentRuntime, type RuntimeHandle, type RuntimeObservation, type RuntimeRun, type RuntimeStart,
+  RuntimeError, type AgentRuntime, type RuntimeHandle, type RuntimeObservation, type RuntimeRun, type RuntimeStart, type RuntimeStartResult,
 } from "../runtime/runtime.ts";
 import type { PortCall } from "./call.ts";
 
 export type RuntimeProvider = AgentRuntime | ((hostId: number) => AgentRuntime);
+
+export function runtimeModel(model: string | null, effort: string | null): RuntimeStart["model"] {
+  const [provider, name] = model?.split("/", 2) ?? [];
+  if (provider && name) return { provider, name, options: effort && effort !== "default" ? { reasoningEffort: effort } : undefined };
+}
 
 export function runtimeHandle(run: Pick<RunRow, "external_ref" | "launch_key">): RuntimeHandle | undefined {
   return run.external_ref ? { reference: run.external_ref, launchKey: run.launch_key } : undefined;
@@ -13,6 +18,19 @@ export function runtimeHandle(run: Pick<RunRow, "external_ref" | "launch_key">):
 
 export function observedStatus(observation: RuntimeObservation): ObservedStatus {
   return observation.status === "running" || observation.status === "queued" ? "active" : observation.status;
+}
+
+export function observedSettingsFact(runId: number, reference: string, observation: RuntimeObservation): RunSettingsFact | undefined {
+  const target = { run_id: runId, external_ref: reference };
+  if (observation.conflictingSettings) return { ...target, type: "RunSettingsConflicted", effective: observation.conflictingSettings };
+  if (observation.effective) return { ...target, type: "RunSettingsObserved", effective: observation.effective };
+}
+
+export function runtimeConflictFact(run: RunRow, error: unknown): RunSettingsFact | undefined {
+  const conflict = error instanceof RuntimeError ? error.settingsConflict : undefined;
+  if (conflict?.handle.launchKey === run.launch_key) {
+    return { type: "RunSettingsConflicted", run_id: run.id, external_ref: conflict.handle.reference, effective: conflict.effective };
+  }
 }
 
 function requireConfirmedObservation(observation: RuntimeObservation): RuntimeObservation {
@@ -35,10 +53,12 @@ export class RunRuntime {
     return this.#call((signal) => invoke(typeof this.#provider === "function" ? this.#provider(hostId) : this.#provider, signal));
   }
 
-  async start(run: RunRow, request: RuntimeStart): Promise<string> {
-    const handle = await this.#invoke(run.host_id, (runtime, signal) => runtime.start(request, signal));
+  async start(run: RunRow, request: RuntimeStart): Promise<RuntimeStartResult> {
+    const started = await this.#invoke(run.host_id, async (runtime, signal) =>
+      runtime.startObserved ? runtime.startObserved(request, signal) : { handle: await runtime.start(request, signal) });
+    const { handle } = started;
     if (handle.launchKey !== run.launch_key || !handle.reference?.trim()) throw new RuntimeError("unclear");
-    return handle.reference;
+    return started;
   }
 
   async lookup(run: RunRow): Promise<RuntimeRun | undefined> {
@@ -89,11 +109,12 @@ export class RunRuntime {
     }
   }
 
-  async status(run: RunRow, safetyIntervalMs: number): Promise<RuntimeRun | undefined> {
+  async status(run: RunRow, safetyIntervalMs: number, evidenceOnly = false): Promise<RuntimeRun | undefined> {
     const handle = runtimeHandle(run);
-    if (handle === undefined) return this.lookup(run);
-    const observation = await this.#invoke(run.host_id, (runtime, signal) => runtime.status(handle, signal, { safetyIntervalMs }));
-    return { handle, observation: requireConfirmedObservation(observation) };
+    if (handle === undefined) return evidenceOnly ? undefined : this.lookup(run);
+    const observation = await this.#invoke(run.host_id, (runtime, signal) =>
+      evidenceOnly && !runtime.startObserved ? Promise.resolve(undefined) : runtime.status(handle, signal, { safetyIntervalMs }));
+    if (observation !== undefined) return { handle, observation: requireConfirmedObservation(observation) };
   }
 
   health(hostId: number) {

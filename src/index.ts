@@ -12,9 +12,11 @@ import {
 } from "./runtime/index.ts";
 import { systemClock } from "./loop/index.ts";
 import { callPort } from "./loop/call.ts";
+import { runtimeModel } from "./loop/runtime.ts";
 import { CliSshConfigurationError } from "./runtime/openssh-transport.ts";
 import { isReportRole } from "./runtime/report-schema.ts";
 import { createApp, type AppOptions } from "./server/app.ts";
+import type { RoutingProfileForHost } from "./server/routing-preview.ts";
 import { loadAssets } from "./server/assets.ts";
 import { configuredNtfy } from "./server/ntfy.ts";
 import { SHUTDOWN_TIMEOUT_MS, stopServing } from "./server/shutdown.ts";
@@ -72,6 +74,7 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   });
   const app = createApp(db, {
     ...appOptions, engine: engine && { ...engine, reporting }, masterKeys, bearerPost: reports?.route,
+    routingProfile: cli?.routingProfile ?? appOptions.routingProfile,
     githubReviewPublication: env.APP_GITHUB_REVIEW_PUBLICATION === "1",
     ntfy: configuredNtfy(env.APP_OWNER_ALERT_NTFY_TOPIC_URL, options.origins[0]!, fetcher, options.engine?.clock?.now ?? options.now,
       env.APP_OWNER_ALERT_NTFY_AUTHORITATIVE_CACHE === "1"),
@@ -149,8 +152,14 @@ function cliRuntimeProvider(db: Db, { inventory, transport }: CliSshOptions, rep
       }
     },
   };
+  const routingProfile: RoutingProfileForHost = (id, project, route) => {
+    const profile = adapterForHost(id)?.routingProfile(project, runtimeModel(route.model, route.effort));
+    if (profile && (route.runtime === "default" || route.runtime === profile.runtime) &&
+        (route.model === "default" || route.model === profile.model) &&
+        (route.effort === "default" || route.effort === profile.effort)) return profile;
+  };
   return {
-    settings,
+    settings, routingProfile,
     forHost(hostId: number) {
       const adapter = adapterForHost(hostId);
       if (!adapter) throw new RuntimeError("unclear");

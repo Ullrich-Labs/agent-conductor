@@ -31,7 +31,7 @@ import { rawFixture } from "./support/db.ts";
 const TABLES = [
   "audit", "batch", "batch_card", "batch_forecast", "card", "card_dependency", "core_wait", "engine_loop_owner", "event", "gate_attempt", "gate_review", "gate_triage",
   "host", "host_slot", "merge_intent", "merge_observation", "needs_owner",
-  "outbox", "owner_action", "project", "queue_public_correlation", "review_finding", "run", "run_observation",
+  "outbox", "owner_action", "project", "queue_public_correlation", "review_finding", "routing_defect_followup", "routing_run_context", "routing_run_settings", "run", "run_observation",
   "run_transition", "schema_migration", "secret",
   "session", "setting", "slot_lease", "stage_interval", "user", "wait_deadline",
 ];
@@ -90,6 +90,7 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 22, name: "queue-public-correlation", applied_at: 1000 },
     { version: 23, name: "batch-forecast", applied_at: 1000 },
     { version: 24, name: "gate-triage", applied_at: 1000 },
+    { version: 25, name: "routing-evidence", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
@@ -111,6 +112,24 @@ test("the Settings test migration preserves queued actions and existing key meta
   assert.equal(getOutbox(upgraded, 3)?.dedupe_key, "legacy-action");
   assert.equal(getSecretRevision(upgraded, "existing"), 1);
   assert.throws(() => upgraded.exec("DELETE FROM outbox WHERE id = 3"), /never deleted/);
+  healthy(upgraded);
+});
+
+test("the routing migration leaves existing card and run evidence unknown", (t) => {
+  const file = join(tempDir(t), "app.db");
+  const previous = rawFixture(openDatabase(file, { migrations: MIGRATIONS.slice(0, 24) }));
+  const before = rows(previous, "SELECT * FROM run ORDER BY id");
+  previous.close();
+
+  const upgraded = openDatabase(file);
+  t.after(() => upgraded.close());
+  assert.deepEqual(rows(upgraded, "SELECT * FROM run ORDER BY id"), before);
+  assert.deepEqual(rows(upgraded, "SELECT DISTINCT task_type FROM card"), [{ task_type: null }]);
+  assert.deepEqual(rows(upgraded, "SELECT DISTINCT source_merged_at FROM card"), [{ source_merged_at: null }]);
+  assert.throws(() => openDatabase(file, { migrations: MIGRATIONS.slice(0, 24) }), /database has migration 25/);
+  for (const table of ["routing_run_context", "routing_run_settings", "routing_defect_followup"]) {
+    assert.deepEqual(rows(upgraded, `SELECT * FROM ${table}`), []);
+  }
   healthy(upgraded);
 });
 
@@ -188,6 +207,7 @@ test("agent reports upgrade a database with the main branch's blocked dependency
     { version: 22, name: "queue-public-correlation", applied_at: 2 },
     { version: 23, name: "batch-forecast", applied_at: 2 },
     { version: 24, name: "gate-triage", applied_at: 2 },
+    { version: 25, name: "routing-evidence", applied_at: 2 },
   ]);
   assert.equal(getRun(upgraded, 1)?.result, JSON.stringify({ summary: "Existing result" }));
   assert.equal(getRun(upgraded, 1)?.report_applied_at, null);
@@ -267,6 +287,7 @@ test("gate and merge upgrades review publication without changing queued artifac
     { version: 22, name: "queue-public-correlation", applied_at: 2 },
     { version: 23, name: "batch-forecast", applied_at: 2 },
     { version: 24, name: "gate-triage", applied_at: 2 },
+    { version: 25, name: "routing-evidence", applied_at: 2 },
   ]);
   assert.deepEqual(rows(upgraded, "SELECT * FROM outbox ORDER BY id"), publications);
   healthy(upgraded);

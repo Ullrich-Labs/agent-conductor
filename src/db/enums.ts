@@ -17,6 +17,9 @@ export type CardSize = (typeof CARD_SIZES)[number];
 export const CARD_RISKS = ["low", "medium", "high"] as const;
 export type CardRisk = (typeof CARD_RISKS)[number];
 
+export const CARD_TASK_TYPES = ["bug", "feature", "refactor", "docs", "test", "chore"] as const;
+export type CardTaskType = (typeof CARD_TASK_TYPES)[number];
+
 export const BATCH_STATES = ["draft", "running", "paused", "done", "stopped"] as const;
 export type BatchState = (typeof BATCH_STATES)[number];
 export const FINISHED_BATCH_STATES: readonly BatchState[] = ["done", "stopped"];

@@ -31,11 +31,13 @@ export interface RoutingRoute {
   capabilities?: readonly string[];
   context?: string;
   evidenceAt?: number | null;
+  load?: string;
 }
 
 export interface RoutingMatch {
   taskType: string | null;
   risk: RoutingRisk | null;
+  size?: string | null;
   role: RoutingRole;
   // Identifies the acceptance checks, including any required independent review profiles.
   acceptance: string | null;
@@ -60,6 +62,8 @@ export interface RoutingOutcome {
   accepted: boolean;
   rework: number | null;
   escapedDefects: number | null;
+  reviewerProfile?: string | null;
+  settingsIssue?: "unknown" | "conflicting";
   exclusion?: string;
 }
 
@@ -80,6 +84,8 @@ export interface RoutingInput {
   defaultRoute: RoutingRoute | null;
   candidates: readonly RoutingRoute[];
   history: readonly RoutingOutcome[] | null;
+  /** The live preview compares placement at the same settings, with billing and usage unknown. */
+  compareElapsedOnly?: true;
   allowance: "usable" | "exhausted" | "unknown";
   batchFull?: boolean;
   blocker?: string;
@@ -145,13 +151,13 @@ function eligibility(input: RoutingInput, route: RoutingRoute): string | null {
   return null;
 }
 
-function known(value: string | null): value is string {
-  return value !== null && value !== "default" && value !== "unknown" && value.length > 0;
+function known(value: string | null | undefined): value is string {
+  return value != null && value !== "default" && value !== "unknown" && value.length > 0;
 }
 
-function comparableRoute(route: RoutingRoute): boolean {
+function comparableRoute(route: RoutingRoute, elapsedOnly: boolean): boolean {
   const { runtime, model, effort, speed, billing } = route.profile;
-  return [runtime, model, effort, speed, billing].every(known);
+  return [runtime, model, effort, speed].every(known) && (elapsedOnly || known(billing));
 }
 
 function sameCapabilities(a: readonly string[] = [], b: readonly string[] = []): boolean {
@@ -166,15 +172,56 @@ function sameMatch(a: RoutingMatch, b: RoutingMatch): boolean {
     known(a.load) && a.load === b.load && sameCapabilities(a.requiredCapabilities, b.requiredCapabilities);
 }
 
+function blocksComparison(reason: string): boolean {
+  return reason !== "different_card_facts" && reason !== "current_card";
+}
+
+function liveExclusion(card: RoutingCard, route: RoutingRoute, entry: RoutingOutcome): string | null {
+  const { match } = entry;
+  if (!known(match.taskType) || !known(match.risk)) return "unknown_card_facts";
+  const facts = [
+    [card.taskType, match.taskType], [card.risk, match.risk], [card.size, match.size],
+    [card.acceptance, match.acceptance], [route.load ?? card.load, match.load],
+  ];
+  const capabilitiesAbsent = (card.requiredCapabilities?.length ?? 0) > 0 && match.requiredCapabilities === undefined;
+  const routeKnown = comparableRoute(route, true);
+  if (card.role !== match.role || facts.some(([requested, recorded]) => known(requested) && known(recorded) && requested !== recorded) ||
+    (!capabilitiesAbsent && !sameCapabilities(card.requiredCapabilities, match.requiredCapabilities)) ||
+    (routeKnown && entry.settingsIssue === undefined && !sameSettings(route.profile, entry.route))) return "different_card_facts";
+  if (entry.exclusion === "repeated_attempt") return entry.exclusion;
+  if (capabilitiesAbsent || facts.some((pair) => !pair.every(known))) return "unknown_card_facts";
+  if (!routeKnown) return "settings_unknown";
+  return null;
+}
+
+type ClassifiedOutcome = { entry: RoutingOutcome; reason: string | null };
+
+/** Each card has one result per server. A missing or repeated attempt takes precedence over a clean sample. */
+function distinctCards(classified: readonly ClassifiedOutcome[]): ClassifiedOutcome[] {
+  const cards = new Map<string, ClassifiedOutcome>();
+  for (const row of classified) {
+    const prior = cards.get(row.entry.cardId);
+    if (prior === undefined || (prior.reason !== null && !blocksComparison(prior.reason))) {
+      cards.set(row.entry.cardId, row);
+    } else if (prior.reason === null && (row.reason === null || blocksComparison(row.reason))) {
+      cards.set(row.entry.cardId, { ...row, reason: row.reason ?? "duplicate_card" });
+    }
+  }
+  return [...cards.values()];
+}
+
 function collectSamples(input: RoutingInput) {
+  const live = input.compareElapsedOnly === true;
   const counts = new Map<string, number>();
   const matched = new Map<string, RoutingOutcome[]>();
+  const cardAtRoute = (route: RoutingRoute) => ({ ...input.card, load: route.load ?? input.card.load });
   for (const outcome of input.history ?? []) {
-    if (outcome.cardId !== input.card.id && sameMatch(input.card, outcome.match)) {
+    if (!live && outcome.cardId !== input.card.id && input.candidates.some((route) => sameMatch(cardAtRoute(route), outcome.match))) {
       counts.set(outcome.cardId, (counts.get(outcome.cardId) ?? 0) + 1);
     }
     for (const route of input.candidates) {
-      if (!comparableRoute(route) || route.server !== outcome.route.server || !sameSettings(route.profile, outcome.route)) continue;
+      if (route.server !== outcome.route.server) continue;
+      if (!live && (!comparableRoute(route, false) || !sameSettings(route.profile, outcome.route))) continue;
       const entries = matched.get(route.id) ?? [];
       entries.push(outcome);
       matched.set(route.id, entries);
@@ -182,22 +229,38 @@ function collectSamples(input: RoutingInput) {
   }
   const samples = [];
   const medians = new Map<string, number>();
+  const reviewers = new Map<string, string>();
   for (const route of input.candidates) {
     const entries = matched.get(route.id) ?? [];
     const excluded = new Map<string, number>();
-    function exclude(reason: string) {
-      excluded.set(reason, (excluded.get(reason) ?? 0) + 1);
-      return false;
+    function classify(entry: RoutingOutcome): string | null {
+      if (entry.cardId === input.card.id) return "current_card";
+      if (live) {
+        const reason = liveExclusion(input.card, route, entry);
+        if (reason !== null) return reason;
+      } else {
+        if (!sameMatch(cardAtRoute(route), entry.match)) return "different_card_facts";
+        if (counts.get(entry.cardId) !== 1) return "duplicate_card";
+      }
+      if (entry.settingsIssue !== undefined) return `settings_${entry.settingsIssue}`;
+      if (entry.exclusion !== undefined) return entry.exclusion;
+      if (live && !entry.reviewerProfile) return "reviewer_settings_unknown";
+      if (live && entry.escapedDefects === null) return "followup_unknown";
+      if (!entry.accepted || entry.rework !== 0 || entry.escapedDefects !== 0) return "quality_or_followup";
+      if (entry.elapsedMs === null || !Number.isFinite(entry.elapsedMs) || entry.elapsedMs < 0) return "elapsed_unknown";
+      return null;
     }
-    const clean = entries.filter((entry) => {
-      if (entry.cardId === input.card.id) return exclude("current_card");
-      if (!sameMatch(input.card, entry.match)) return exclude("different_card_facts");
-      if (counts.get(entry.cardId) !== 1) return exclude("duplicate_card");
-      if (entry.exclusion !== undefined) return exclude(entry.exclusion);
-      if (!entry.accepted || entry.rework !== 0 || entry.escapedDefects !== 0) return exclude("quality_or_followup");
-      if (entry.elapsedMs === null || !Number.isFinite(entry.elapsedMs) || entry.elapsedMs < 0) return exclude("elapsed_unknown");
-      return true;
-    });
+    const classified = entries.map((entry) => ({ entry, reason: classify(entry) }));
+    const clean: RoutingOutcome[] = [];
+    for (const { entry, reason } of live ? distinctCards(classified) : classified) {
+      if (reason === null) clean.push(entry);
+      else excluded.set(reason, (excluded.get(reason) ?? 0) + 1);
+    }
+    const profiles = new Set(clean.map((entry) => entry.reviewerProfile));
+    if (live && profiles.size > 1) {
+      excluded.set("reviewer_profiles_mixed", clean.length);
+      clean.length = 0;
+    }
     const elapsed = clean.map((entry) => entry.elapsedMs!).sort((a, b) => a - b);
     const n = elapsed.length;
     samples.push({
@@ -205,8 +268,9 @@ function collectSamples(input: RoutingInput) {
       ids: clean.map(({ cardId }) => cardId).sort(), excluded: Object.fromEntries(excluded),
     });
     // A known quality difference or incomplete matched outcome prevents using a faster clean subset.
-    if (n >= ROUTING_MINIMUM_SAMPLES && [...excluded.keys()].every((key) => key === "different_card_facts" || key === "current_card")) {
+    if (n >= ROUTING_MINIMUM_SAMPLES && ![...excluded.keys()].some(blocksComparison)) {
       medians.set(route.id, (elapsed[Math.floor((n - 1) / 2)]! + elapsed[Math.floor(n / 2)]!) / 2);
+      if (live) reviewers.set(route.id, clean[0]!.reviewerProfile!);
     }
   }
   return {
@@ -214,7 +278,7 @@ function collectSamples(input: RoutingInput) {
     comparableIds: Object.fromEntries(samples.map(({ id, ids }) => [id, ids])),
     medianElapsedMs: Object.fromEntries(samples.map(({ id }) => [id, medians.get(id) ?? null])),
     exclusions: Object.fromEntries(samples.map(({ id, excluded }) => [id, excluded])),
-    medians,
+    medians, reviewers,
   };
 }
 
@@ -239,7 +303,7 @@ function disposition(observation: RoutingObservation | undefined): Attribution |
 export function recommendRouting(input: RoutingInput, arm: "defaults" | "rules" = "rules"): RoutingRecommendation {
   const { card, defaultRoute, candidates, observation } = input;
   const checks = Object.fromEntries(candidates.map((route) => [route.id, eligibility(input, route)]));
-  const { medians, ...sample } = collectSamples(input);
+  const { medians, reviewers, ...sample } = collectSamples(input);
   const baseline = candidates.find((route) => route.id === defaultRoute?.id);
   const baselineDenial = baseline === undefined ? "no_configured_route" : checks[baseline.id] ?? null;
   const selection = baselineDenial === null ? baseline!.id : null;
@@ -275,7 +339,9 @@ export function recommendRouting(input: RoutingInput, arm: "defaults" | "rules" 
   if (card.risk === null) return keep("risk_unknown");
   if (card.risk !== "low") return keep("outside_low_risk");
   if (input.history === null) return keep("history_unreadable");
-  if (baseline === undefined || ![card.taskType, card.acceptance, card.load].every(known) || !comparableRoute(baseline)) {
+  if (baseline === undefined || ![card.taskType, card.acceptance, baseline.load ?? card.load].every(known) ||
+      (input.compareElapsedOnly && !known(card.size)) ||
+      !comparableRoute(baseline, input.compareElapsedOnly === true)) {
     return keep("comparison_facts_unknown");
   }
   // A temporarily blocked default may be a valid historical benchmark. An unapproved route is never a benchmark.
@@ -283,10 +349,13 @@ export function recommendRouting(input: RoutingInput, arm: "defaults" | "rules" 
     return result("wait", baselineDenial);
   }
 
-  const alternatives = candidates.filter((route) => route.id !== baseline.id && checks[route.id] === null);
+  const alternatives = candidates.filter((route) => route.id !== baseline.id && checks[route.id] === null &&
+    (!input.compareElapsedOnly || (route.load === baseline.load && sameSettings(route.profile, baseline.profile))));
   if (alternatives.length === 0) return keep("no_eligible_alternative");
+  if (input.compareElapsedOnly && Object.values(sample.exclusions).some((excluded) =>
+    Object.keys(excluded).some(blocksComparison))) return keep("evidence_incomplete");
   const baselineMedian = medians.get(baseline.id);
-  const measured = alternatives.filter((route) => medians.has(route.id))
+  const measured = alternatives.filter((route) => medians.has(route.id) && reviewers.get(route.id) === reviewers.get(baseline.id))
     .sort((a, b) => medians.get(a.id)! - medians.get(b.id)! || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   if (baselineMedian === undefined || measured.length === 0) return keep("insufficient_evidence");
   const best = measured[0]!;

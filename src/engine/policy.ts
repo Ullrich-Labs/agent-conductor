@@ -3,6 +3,7 @@
 import type { DispatchKind, NeedKind, Policy } from "./types.ts";
 
 const MINUTE = 60_000;
+export const DEFECT_FOLLOWUP_MS = 7 * 24 * 60 * MINUTE;
 
 /** The default policy. The installation id comes from the setting `installation_id`. */
 export function defaultPolicy(installationId: string): Policy {

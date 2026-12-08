@@ -5,17 +5,19 @@ import {
   waiveDependency, type Db,
 } from "../db/index.ts";
 import { updateCardTaskPullRequest } from "../db/task-source.ts";
-import type { Change } from "../engine/index.ts";
+import { recordDefectFollowup, recordEffectiveSettings, recordRoutingContext } from "../db/routing-evidence.ts";
+import type { Change, Policy } from "../engine/index.ts";
 import { recordBatchForecast } from "../insights/batch-data.ts";
 import { openAlertedNeed } from "./owner-alerts.ts";
 
 /** Apply the core's changes within the caller's transaction. Shared by the loop and HTTP commands. */
-export function writeEngineChanges(db: Db, changes: readonly Change[], at: number, actor: string): void {
+export function writeEngineChanges(db: Db, changes: readonly Change[], at: number, actor: string, policy: Policy, eventId?: number): void {
   for (const change of changes) {
     switch (change.type) {
       case "run_reserve": {
         const run = reserveRun(db, change, change.at);
         if (run.launch_key !== change.launch_key || run.attempt !== change.attempt) throw new Error("Run changed before reservation.");
+        recordRoutingContext(db, run, policy);
         acquireLease(db, change.slot_id, run.id, change.at);
         if (change.gate_attempt_id !== undefined && !execute(db, `UPDATE gate_triage SET run_id = :runId
           WHERE gate_attempt_id = :attemptId AND run_id IS NULL`, { runId: run.id, attemptId: change.gate_attempt_id })) {
@@ -33,6 +35,10 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
         break;
       }
       case "run_set": updateRun(db, change.run_id, change.patch, at); break;
+      case "run_effective_settings":
+        if (eventId === undefined) throw new Error("Effective settings require an audited engine fact.");
+        recordEffectiveSettings(db, change, at, eventId);
+        break;
       case "run_nudge": recordNudge(db, change.run_id, change.observation_id, at); break;
       case "cancel_retry": rearmCancel(db, change.run_id, at); break;
       case "card_stage":
@@ -67,6 +73,7 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
       case "dependency_waive": waiveDependency(db, change.card_id, change.depends_on_card_id, change.at); break;
       case "finding_add": addFinding(db, change, change.at); break;
       case "finding_fixed": markFindingFixed(db, change.finding_id, change.fix_run_id); break;
+      case "defect_followup": recordDefectFollowup(db, change); break;
       case "need_open": {
         const cause = recordEvent(db, {
           at: change.at, kind: "need.opened", card_id: change.card_id, actor,

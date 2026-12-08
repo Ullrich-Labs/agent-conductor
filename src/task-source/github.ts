@@ -710,7 +710,12 @@ export function recordPullHead(snapshot: { raw: unknown; number?: number } | { c
     let state: TaskPullHead["state"] = null;
     if (raw.state === "open" && raw.merged !== true) state = "open";
     if (raw.state === "closed" && typeof raw.merged === "boolean") state = raw.merged ? "merged" : "closed";
-    pull = { number: raw.number, state, headSha };
+    const value = raw.merged_at;
+    const parsed = state === "merged" && typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value)
+      ? Date.parse(value) : NaN;
+    const mergedAt = parsed >= 0 && new Date(parsed).toISOString().replace(".000Z", "Z") === String(value).replace(".000Z", "Z")
+      ? parsed : undefined;
+    pull = { number: raw.number, state, headSha, ...(mergedAt !== undefined && { mergedAt }) };
   }
   record?.(pull);
   return pull.state === null ? null : pull;

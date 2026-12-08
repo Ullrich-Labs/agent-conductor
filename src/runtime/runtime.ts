@@ -9,6 +9,28 @@ export interface RuntimeHandle {
   readonly launchKey: string;
 }
 
+export interface RuntimeRoutingSettings {
+  readonly runtime: string;
+  readonly model: string;
+  readonly effort: string;
+  readonly speed: string;
+}
+
+export interface ReportedRoutingSettings {
+  readonly runtime: string;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly speed: string | null;
+  /** A provider reported without a model name. */
+  readonly provider?: string | null;
+}
+
+export interface RuntimeStartResult {
+  readonly handle: RuntimeHandle;
+  /** Observed settings for this dispatch, when execution and the exact profile are verified. */
+  readonly effective?: RuntimeRoutingSettings;
+}
+
 export interface RuntimeStart {
   readonly launchKey: string;
   readonly project: string;
@@ -36,6 +58,14 @@ export interface RuntimeObservation {
   readonly status: RuntimeStatus;
   /** Termination evidence required before the loop can release the run's slot. */
   readonly goneConfirmed?: boolean;
+  readonly effective?: RuntimeRoutingSettings;
+  /** Unverified settings for the addressed dispatch, potentially contradicting prior evidence. */
+  readonly conflictingSettings?: ReportedRoutingSettings;
+}
+
+export interface RuntimeSettingsConflict {
+  readonly handle: RuntimeHandle;
+  readonly effective: ReportedRoutingSettings;
 }
 
 export interface RuntimeRun {
@@ -61,6 +91,8 @@ export type ReportReader = (launchKey: string) => AgentReport | undefined;
 export interface AgentRuntime {
   /** The same launch key always identifies the same run, including after lost replies and cancellation. */
   start(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle>;
+  /** Same keyed start, with any execution evidence returned alongside the handle. */
+  startObserved?(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeStartResult>;
   /** Resume a stored start that demonstrably has not been sent. Otherwise leave reconciliation to lookup. */
   recoverPendingStart?(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle | undefined>;
   /** Retrying an outbox dedupe key delivers at most one message to this run. */
@@ -89,12 +121,14 @@ export class RuntimeError extends Error {
   readonly kind: RuntimeFailure;
   readonly reason?: "resume-unavailable";
   readonly retainedStartRefusal?: boolean;
+  readonly settingsConflict?: RuntimeSettingsConflict;
 
-  constructor(kind: RuntimeFailure, options?: { reason?: "resume-unavailable"; retainedStartRefusal?: boolean }) {
+  constructor(kind: RuntimeFailure, options?: { reason?: "resume-unavailable"; retainedStartRefusal?: boolean; settingsConflict?: RuntimeSettingsConflict }) {
     super(FAILURE_MESSAGES[kind]);
     this.name = "RuntimeError";
     this.kind = kind;
     if (options?.reason) this.reason = options.reason;
     if (options?.retainedStartRefusal) this.retainedStartRefusal = true;
+    if (options?.settingsConflict) this.settingsConflict = options.settingsConflict;
   }
 }

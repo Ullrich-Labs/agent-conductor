@@ -131,7 +131,7 @@ export async function fixtureRunner(root: string, origin: string) {
     if (request.operation === "health") return { identity, kind: "unclear" };
     const { handle, operation } = request;
     const { reference, launchKey } = handle;
-    if (!reconcile && operation === "lookup") return { identity, kind: "unclear" };
+    if (!reconcile && (operation === "lookup" || operation === "recover")) return { identity, kind: "unclear" };
     const expected = createHash("sha256").update(JSON.stringify([identity, launchKey])).digest("hex");
     if (reference !== expected) return { identity, kind: "unclear" };
     const entry = get.get(reference);

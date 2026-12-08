@@ -374,7 +374,7 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.equal(workCard.decision, "keep_default");
     assert.equal(workCard.selectedRoute, String(implementation));
     assert.equal(workCard.defaultRoute.comparableCards, 0);
-    assert.equal(workCard.screenedCards, 3);
+    assert.equal(workCard.screenedCards, 4);
     assert.equal(workCard.evidence, "unknown");
     assert.equal(workCard.alternative, null);
     assert.equal(workCard.offer, null);
@@ -394,7 +394,7 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.match(page.root.html, /The engine decides the route at launch/);
     assert.match(page.root.html, /0 comparable cards/);
     assert.match(page.root.html, /Comparison unknown · usage unknown/);
-    assert.match(page.root.html, /3 recorded cards screened/);
+    assert.match(page.root.html, /4 recorded cards screened/);
     assert.doesNotMatch(page.root.html, /Select alternative in preview/);
 
     app.write(() => setHostRuntimeHealth(db, reviewer, "offline", now));

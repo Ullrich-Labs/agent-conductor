@@ -7,7 +7,8 @@
 // (E16), and the stage move with its `waiting_on`. A fact that changes nothing returns no change and a reason.
 
 import { hasReportedMerge } from "./gate.ts";
-import { LINK_OPTIONS, NEED_OPTIONS } from "./policy.ts";
+import type { ReportedRoutingSettings } from "../runtime/runtime.ts";
+import { DEFECT_FOLLOWUP_MS, LINK_OPTIONS, NEED_OPTIONS } from "./policy.ts";
 import {
   canReleaseHold,
   canonical,
@@ -111,6 +112,7 @@ class Draft {
   readonly gateTriage: View["gate_triage"];
   readonly originalStage: CardStage | null;
   stage: CardStage | null;
+  sourceMergedAt?: Ms;
   /** Another card of the project that already has the pull request number of the fact. */
   readonly prOwner: number | null;
   ownerHeld: boolean;
@@ -422,8 +424,11 @@ class Draft {
   }
 
   /** The card ends (done or dropped): open runs get a cancel request, entries about its progress close. */
-  end(stage: "done" | "dropped", resolution: string): void {
+  end(stage: "done" | "dropped", resolution: string, sourceMergedAt?: Ms): void {
     this.stage = stage;
+    if (stage === "done" && sourceMergedAt !== undefined && Number.isSafeInteger(sourceMergedAt) && sourceMergedAt >= 0 && sourceMergedAt <= this.now) {
+      this.sourceMergedAt = sourceMergedAt;
+    }
     this.setPublication(null, null);
     const open = openRunOf(this.runs);
     if (open !== undefined) this.cancelRun(open);
@@ -564,7 +569,8 @@ class Draft {
     // The stage move, or a new `waiting_on` within the stage.
     const on = wantOf(this.view(), this.policy).on;
     if (stage !== this.originalStage) {
-      this.changes.push({ type: "card_stage", card_id: card.id, from: this.originalStage!, to: stage, waiting_on: on, at: this.now, cause: this.fact.type });
+      this.changes.push({ type: "card_stage", card_id: card.id, from: this.originalStage!, to: stage, waiting_on: on, at: this.now,
+        cause: this.fact.type, ...(this.sourceMergedAt !== undefined && { source_merged_at: this.sourceMergedAt }) });
       card.stage = stage;
       card.waiting_on = on;
     } else if (on !== card.waiting_on) {
@@ -585,7 +591,57 @@ function runScope(run: DraftRun): NeedScope {
   return run.id > 0 ? { run_id: run.id } : {};
 }
 
+function contradictsRecordedSettings(reported: ReportedRoutingSettings, prior: ReportedRoutingSettings): boolean {
+  const [provider, model] = prior.model?.split("/", 2) ?? [];
+  const comparedModel = reported.model?.includes("/") ? prior.model : model ?? prior.model;
+  return [[reported.runtime, prior.runtime], [reported.provider, model ? provider : null], [reported.model, comparedModel],
+    [reported.effort, prior.effort], [reported.speed, prior.speed]]
+    .some(([actual, recorded]) => actual != null && recorded != null && actual !== recorded);
+}
+
 export function apply(view: View, fact: Fact, now: Ms, policy: Policy): ApplyResult {
+  if (fact?.type === "RunSettingsObserved" || fact?.type === "RunSettingsConflicted") {
+    const run = view.runs.find(({ id }) => id === fact.run_id);
+    if (!run) return { changes: [], reason: "unknown_run" };
+    if (!fact.external_ref || run.external_ref !== fact.external_ref || !run.effective_settings || run.state === "reserved") {
+      return { changes: [], reason: "wrong_state" };
+    }
+    const effective: ReportedRoutingSettings = fact.effective;
+    const validSetting = (value: unknown) => typeof value === "string" && /^[\w./-]{1,120}$/.test(value) &&
+      value !== "default" && value !== "unknown";
+    if (!effective || !validSetting(effective.runtime) || ![effective.model, effective.effort, effective.speed, effective.provider]
+      .every((value) => value == null || validSetting(value))) {
+      return { changes: [], reason: "invalid" };
+    }
+    const conflicting = fact.type === "RunSettingsConflicted" ? 1 : 0;
+    const complete = effective.model != null && effective.effort != null && effective.speed != null &&
+      (effective.runtime !== "cli-ssh" || effective.model.includes("/"));
+    if (!complete) {
+      if (!conflicting) return { changes: [], reason: "invalid" };
+      if (!run.effective_settings.some((prior) => prior.conflicting === 0 && contradictsRecordedSettings(effective, prior))) {
+        return { changes: [], reason: "unchanged" };
+      }
+    }
+    if (run.effective_settings.some((prior) => prior.conflicting === conflicting && prior.runtime === effective.runtime && prior.model === effective.model &&
+        prior.effort === effective.effort && prior.speed === effective.speed && (prior.provider ?? null) === (effective.provider ?? null))) {
+      return { changes: [], reason: "duplicate" };
+    }
+    return { changes: [{ ...fact, type: "run_effective_settings", conflicting }], reason: "applied" };
+  }
+  if (fact?.type === "DefectFollowup") {
+    const card = view.card;
+    if (card === null || card.id !== fact.card_id) return { changes: [], reason: "no_card" };
+    const closed = card.source_merged_at;
+    if (card.stage !== "done" || closed == null || fact.confirmed_at < closed + DEFECT_FOLLOWUP_MS) {
+      return { changes: [], reason: "wrong_state" };
+    }
+    const end = closed + DEFECT_FOLLOWUP_MS;
+    if (!Number.isSafeInteger(fact.confirmed_at) || !Array.isArray(fact.defects) ||
+      fact.defects.some((defect) => !Number.isSafeInteger(defect?.foundAt) || defect.foundAt < closed || defect.foundAt >= end)) {
+      return { changes: [], reason: "invalid" };
+    }
+    return { changes: [{ ...fact, type: "defect_followup", window_start: closed, window_end: end }], reason: "applied" };
+  }
   const d = new Draft(canonical(view), fact, now, policy);
   const outcome = handle(d, fact);
   if (outcome !== null) return { changes: [], reason: outcome };
@@ -1056,7 +1112,7 @@ function pipeline(d: Draft, fact: PipelineFact): Outcome {
   if (fact.state === "external" || fact.state === "external_notice") {
     if (fact.state === "external" && canRecordMerge) {
       resolve("merge_conflict");
-      d.end("done", "merged");
+      d.end("done", "merged", fact.merged_at);
     }
     d.openNeed("merge_conflict", fact.reason, {}, d.now, ["acknowledge"]);
     return null;
@@ -1088,7 +1144,7 @@ function pipeline(d: Draft, fact: PipelineFact): Outcome {
     return null;
   }
   if (fact.state === "merged" && canRecordMerge) {
-    d.end("done", "merged");
+    d.end("done", "merged", fact.merged_at);
     return null;
   }
   if (final) return "card_final";
@@ -1167,7 +1223,7 @@ function pullRequest(d: Draft, fact: Extract<Fact, { type: "PullRequestObserved"
     }
   }
   if (fact.state === "merged") {
-    d.end("done", "merged");
+    d.end("done", "merged", fact.merged_at);
     return null;
   }
   if (headChanged && (d.stage === "merge" || d.stage === "gate")) {

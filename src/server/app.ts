@@ -12,6 +12,7 @@ import { readPolicy } from "./board-rows.ts";
 import { CommandRefusal } from "./command-error.ts";
 import { BEAT_MS } from "./feed.ts";
 import { readInsights, readWeeklyReport } from "./insights-data.ts";
+import type { RoutingProfileForHost } from "./routing-preview.ts";
 import { createLiveData } from "./live-data.ts";
 import { batchCommand, cardCommand, decide } from "./now-commands.ts";
 import type { AgentLink } from "./now-view.ts";
@@ -37,6 +38,7 @@ export interface AppOptions extends HttpOptions {
   taskSourceFetch?: typeof fetch;
   githubReviewPublication?: boolean;
   githubCorePipeline?: (bearer: WithBearer, db: Db) => CorePipelinePorts;
+  routingProfile?: RoutingProfileForHost;
   ntfy?: NtfyChannel;
 }
 
@@ -114,7 +116,8 @@ export function createApp(db: Db, options: AppOptions) {
         const report = readWeeklyReport(db, now(), timezone, query.get("week"));
         return report === null ? sendJson(res, 400, { error: "Choose a valid date for the week." }) : sendJson(res, 200, report);
       }
-      return sendJson(res, 200, readInsights(db, now(), timezone, policyFor, query.get("routingChoice"), alertAvailability.enabled()));
+      return sendJson(res, 200, readInsights(db, now(), timezone, policyFor, query.get("routingChoice"),
+        alertAvailability.enabled(), options.routingProfile));
     }
 
     if (path === "/api/now/stream" || path === "/api/settings/stream") {

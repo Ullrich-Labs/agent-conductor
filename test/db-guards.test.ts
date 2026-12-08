@@ -55,7 +55,18 @@ function withGateRows(db: Db): Db {
   const base = "2".repeat(40);
   const candidate = "3".repeat(40);
   for (const card of [1, 2]) {
+    const workRun = card === 1 ? 1 : 8;
+    if (card === 2) db.exec(`INSERT INTO run (id, card_id, kind, attempt, launch_key, state, deadline_at, created_at)
+      VALUES (${workRun}, ${card}, 'work', 2, 'routing-work-2', 'reserved', 10, 0);`);
     db.exec(`
+      INSERT INTO routing_run_context (id, run_id, acceptance, host_load) VALUES (${card}, ${workRun}, '{}', '[]');
+      UPDATE run SET state = 'starting', started_at = 0, external_ref = 'routing-run-${workRun}' WHERE id = ${workRun};
+      INSERT INTO event (id, at, kind, card_id, run_id, actor, data)
+        VALUES (${card + 2}, 0, 'RunSettingsObserved', ${card}, ${workRun}, 'test',
+          '{"outcome":"applied","fact":{"external_ref":"routing-run-${workRun}","effective":{"runtime":"cli-ssh","model":"codex/model","effort":"high","speed":"standard"}}}');
+      INSERT INTO routing_run_settings (id, run_id, runtime, model, effort, speed, observed_at, event_id)
+        VALUES (${card}, ${workRun}, 'cli-ssh', 'codex/model', 'high', 'standard', 0, ${card + 2});
+      UPDATE run SET state = 'failed', ended_at = 1, deadline_at = NULL WHERE id = ${workRun};
       UPDATE card SET stage = 'review', pr_number = ${card}, head_sha = '${head}' WHERE id = ${card};
       INSERT INTO run (id, card_id, kind, attempt, launch_key, state, base_sha, head_sha, review_pr_number, ended_at, created_at, result)
         VALUES (${card + 2}, ${card}, 'review', 1, 'review-${card}', 'succeeded', '${head}', '${head}', ${card}, 0, 0, '{"verdict":"approve"}');
@@ -81,7 +92,9 @@ function withGateRows(db: Db): Db {
         VALUES (${card}, ${card}, ${card}, '${head}', 'main', '${base}', '${candidate}', 0, 2);
       UPDATE outbox SET state = 'cancelled' WHERE id = ${card + 2};
       UPDATE merge_intent SET resolved_at = 2, resolution = 'cancelled' WHERE id = ${card};
-      UPDATE card SET stage = 'done', stage_since = 2, closed_at = 2 WHERE id = ${card};
+      UPDATE card SET stage = 'done', stage_since = 2, closed_at = 2, source_merged_at = 2 WHERE id = ${card};
+      INSERT INTO routing_defect_followup (id, card_id, window_start, window_end, confirmed_at, confirmed_by, defects)
+        VALUES (${card}, ${card}, 2, 604800002, 604800002, 1, '[]');
       UPDATE batch_card SET state = 'finished' WHERE card_id = ${card};
       INSERT INTO core_wait (id, card_id, cause, deadline_at, timeout_ms) VALUES (${card}, ${card}, 'candidate', NULL, 50);
     `);
@@ -257,7 +270,7 @@ test("ids are positive, so an explicit id of -1 or 0 can never block an automati
   // SQLite shows the reused-id guard NEW.id = -1 for an insert without an id; such inserts keep working.
   db.exec("INSERT INTO event (at, kind, actor) VALUES (1, 'auto', 'test')");
   db.exec("INSERT INTO host (name, created_at) VALUES ('host-c', 0)");
-  assert.equal((db.prepare("SELECT max(id) AS id FROM event").get() as { id: number }).id, 3);
+  assert.equal((db.prepare("SELECT max(id) AS id FROM event").get() as { id: number }).id, 5);
 });
 
 /** Smaller constraints: each forbidden write must be refused by the named check, index or trigger. */

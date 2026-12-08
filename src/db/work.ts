@@ -12,6 +12,7 @@ import {
   type CardHold,
   type CardRisk,
   type CardSize,
+  type CardTaskType,
   type CardSource,
   type CardStage,
   type WaitingOn,
@@ -46,6 +47,7 @@ export interface CardRow {
   owner_held: 0 | 1;
   size: CardSize | null;
   risk: CardRisk | null;
+  task_type: CardTaskType | null;
   order_key: number;
   stage: CardStage;
   stage_since: number;
@@ -54,6 +56,7 @@ export interface CardRow {
   pr_number: number | null;
   head_sha: string | null;
   closed_at: number | null;
+  source_merged_at: number | null;
   created_at: number;
 }
 
@@ -157,6 +160,7 @@ export interface NewCard {
   external_url?: string | null;
   size?: CardSize | null;
   risk?: CardRisk | null;
+  task_type?: CardTaskType | null;
   order_key?: number;
   /** What the new card waits for in `up_next`. */
   waiting_on?: WaitingOn;
@@ -166,12 +170,13 @@ export interface NewCard {
 export function insertCard(db: Db, card: NewCard, at: number, actor: string): number {
   // Destructured so the parameter object uses shorthand names (the privacy scan reads `x_key: value` as a secret).
   const { source_key, order_key = 0 } = card;
+  const typed = card.task_type !== undefined;
   return transaction(db, () => {
     const id = insert(
       db,
-      `INSERT INTO card (project_id, source, source_key, title, url, external_url, size, risk, order_key,
+      `INSERT INTO card (project_id, source, source_key, title, url, external_url, size, risk${typed ? ", task_type" : ""}, order_key,
                          stage, stage_since, created_at)
-       VALUES (:project_id, :source, :source_key, :title, :url, :external_url, :size, :risk, :order_key,
+       VALUES (:project_id, :source, :source_key, :title, :url, :external_url, :size, :risk${typed ? ", :task_type" : ""}, :order_key,
                'up_next', :at, :at)`,
       {
         project_id: card.project_id,
@@ -182,6 +187,7 @@ export function insertCard(db: Db, card: NewCard, at: number, actor: string): nu
         external_url: validateCardLink(card.external_url ?? null),
         size: card.size ?? null,
         risk: card.risk ?? null,
+        ...(typed && { task_type: card.task_type ?? null }),
         order_key,
         at,
       },
@@ -240,18 +246,20 @@ export function listProjectCards(db: Db, projectId: number, stage?: CardStage): 
 export function setCardStage(
   db: Db,
   cardId: number,
-  change: { stage: CardStage; waiting_on: WaitingOn; at: number; actor: string; cause?: string },
+  change: { stage: CardStage; waiting_on: WaitingOn; at: number; actor: string; cause?: string; source_merged_at?: number },
 ): void {
   transaction(db, () => {
     const card = requireCard(db, cardId);
     if (card.stage === change.stage) throw new Error(`card ${cardId} is already in stage ${change.stage}`);
     const at = closeOpenInterval(db, cardId, change.at);
     openInterval(db, cardId, change.stage, change.waiting_on, at, change.at);
-    run(db, "UPDATE card SET stage = :stage, stage_since = :at, closed_at = :closed_at WHERE id = :id", {
+    run(db, `UPDATE card SET stage = :stage, stage_since = :at, closed_at = :closed_at, source_merged_at = :source_merged_at
+      WHERE id = :id`, {
       id: cardId,
       stage: change.stage,
       at,
       closed_at: CLOSED_CARD_STAGES.includes(change.stage) ? at : null,
+      source_merged_at: change.stage === "done" ? change.source_merged_at ?? null : null,
     });
     recordEvent(db, {
       at: change.at,
@@ -339,12 +347,13 @@ export function setPublication(
 export function updateCardDetails(
   db: Db,
   cardId: number,
-  fields: Pick<CardRow, "title" | "url" | "size" | "risk">,
+  fields: Pick<CardRow, "title" | "url" | "size" | "risk"> & Partial<Pick<CardRow, "task_type">>,
 ): void {
   run(
     db,
-    `UPDATE card SET title = :title, url = :url, size = :size, risk = :risk WHERE id = :id`,
-    { id: cardId, title: fields.title, url: fields.url, size: fields.size, risk: fields.risk },
+    `UPDATE card SET title = :title, url = :url, size = :size, risk = :risk${fields.task_type === undefined ? "" : ", task_type = :task_type"} WHERE id = :id`,
+    { id: cardId, title: fields.title, url: fields.url, size: fields.size, risk: fields.risk,
+      ...(fields.task_type !== undefined && { task_type: fields.task_type }) },
   );
 }
 

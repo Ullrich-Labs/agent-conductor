@@ -39,12 +39,12 @@ function invalid(): never {
   throw new Error("Invalid CLI runtime inventory.");
 }
 
-function parseProfile(value: unknown): CliProfile {
+export function cliProfile(value: unknown): CliProfile | undefined {
   const profile = cliRecord(value);
-  if (profile === undefined || !hasOnly(profile, ["provider", "model", "effort"])) invalid();
+  if (profile === undefined) return;
   const { provider, model, effort } = profile;
   if ((provider !== "claude" && provider !== "codex") || typeof model !== "string" || !MODEL.test(model) ||
-      typeof effort !== "string" || !EFFORT[provider].includes(effort)) invalid();
+      typeof effort !== "string" || !EFFORT[provider].includes(effort)) return;
   return { provider, model, effort };
 }
 
@@ -69,7 +69,10 @@ function parseHost(value: unknown): CliHost {
       typeof host !== "string" || (isIP(host) === 0 && !HOST.test(host)) || typeof user !== "string" || !USER.test(user) ||
       typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535 ||
       !privatePath(knownHosts) || typeof identity !== "string" || !CLI_ID.test(identity)) invalid();
-  return Object.freeze({ name, host, user, port, knownHosts, identity, profile: Object.freeze(parseProfile(entry.profile)),
+  const profile = cliRecord(entry.profile);
+  const settings = cliProfile(profile);
+  if (!profile || !settings || !hasOnly(profile, ["provider", "model", "effort"])) invalid();
+  return Object.freeze({ name, host, user, port, knownHosts, identity, profile: Object.freeze(settings),
     projects: parseProjects(entry.projects) });
 }
 

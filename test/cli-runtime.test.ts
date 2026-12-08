@@ -5,13 +5,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { createConfiguredApp, loadRuntimeConfiguration } from "../src/index.ts";
-import { addCardToBatch, addSlot, getHost, getOpenRun, getOutboxByKey, getRun, insertBatch, insertCard, insertHost, insertProject,
-  listCardRuns, listOpenNeedsOwner, listOutboxInState, openDatabase } from "../src/db/index.ts";
+import { addCardToBatch, addSlot, all, findCardBySource, getCard, getHost, getOpenRun, getOutboxByKey, getRun, insertBatch, insertCard, insertHost, insertProject,
+  listCardRuns, listOpenNeedsOwner, listOutboxInState, openDatabase, setHostRuntimeHealth } from "../src/db/index.ts";
+import { DEFECT_FOLLOWUP_MS } from "../src/engine/policy.ts";
+import type { InsightsSnapshot } from "../src/insights/contract.ts";
+import type { Clock } from "../src/loop/index.ts";
 import {
   CliSshRuntime, createAgentReports, FakeT3CodeTransport, parseCliInventory, REPORT_PATH, RuntimeError,
   type CliHost, type CliSshReply, type CliSshRequest, type CliSshRun, type CliSshTransport, type RuntimeHandle, type RuntimeStart,
 } from "../src/runtime/index.ts";
 import type { SettingsSnapshot } from "../src/settings/contract.ts";
+import type { TaskIssue, TaskPullRequest, TaskSource } from "../src/task-source/source.ts";
 import { dispatch, ORIGIN, session } from "./support/server-http.ts";
 
 const projectName = "example/work";
@@ -32,13 +36,15 @@ const refusal = (kind: RuntimeError["kind"]) => ({ name: "RuntimeError", kind })
 type WithCommand = Extract<CliSshRequest, { command: unknown }>;
 type RunReply = Extract<CliSshReply, { kind: "run" }>;
 type Evidence = NonNullable<RunReply["dispatch"]>;
+type DispatchReport = Omit<Evidence, "effective"> & { effective: Partial<Evidence["effective"]> };
+type TransportReply = Exclude<CliSshReply, RunReply> | (Omit<RunReply, "dispatch"> & { dispatch?: DispatchReport });
 
 interface JournalEntry {
   run: CliSshRun;
   project: string;
   session: string;
   original: Evidence;
-  latest: Evidence;
+  latest: DispatchReport;
   sends: Map<string, Evidence>;
 }
 
@@ -58,6 +64,7 @@ class FakeSsh implements CliSshTransport {
   healthTimeout = false;
   proveStop = true;
   verifiedProfile = true;
+  startPhase: "queued" | "running" = "queued";
   dispatchOverride?: Partial<Evidence["effective"]>;
   lookupDispatchKey?: string;
   refuseFollowUp?: "enable-relay" | "cancel";
@@ -102,7 +109,7 @@ class FakeSsh implements CliSshTransport {
     return reply;
   }
 
-  #perform(host: CliHost, request: CliSshRequest, reporting: RuntimeStart["reporting"]): CliSshReply {
+  #perform(host: CliHost, request: CliSshRequest, reporting: RuntimeStart["reporting"]): TransportReply {
     const { identity } = host;
     if (request.operation === "health") {
       return this.verifiedProfile
@@ -139,7 +146,7 @@ class FakeSsh implements CliSshTransport {
         if (this.#sessionBusy(session)) return refused;
       }
       const dispatch = { dedupeKey: handle.launchKey, effective: { ...request.command.expected, ...this.dispatchOverride } };
-      const added: JournalEntry = { run: { ...handle, status: "queued", revision: "0".repeat(64) }, session,
+      const added: JournalEntry = { run: { ...handle, status: this.startPhase, revision: "0".repeat(64) }, session,
         project: request.project, original: dispatch, latest: dispatch, sends: new Map() };
       this.pending.delete(reference);
       this.journal.set(reference, added);
@@ -657,3 +664,234 @@ test("a kept CLI refusal resolves the engine's unknown launch without reusing th
     await app.close();
   }
 });
+
+async function checkRoutingInsights(t: TestContext, conflictingPoll: false | "speed" | "partial-model") {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  let at = 1_800_000_000_000;
+  const timers = new Map<() => void, number>();
+  const clock: Clock = {
+    now: () => at,
+    at(time, wake) {
+      timers.set(wake, time);
+      return () => { timers.delete(wake); };
+    },
+  };
+  async function advance(ms = 1_000) {
+    at += ms;
+    for (const [wake, time] of [...timers]) {
+      if (time <= at && timers.delete(wake)) wake();
+    }
+    await settle();
+  }
+  const admin = session(db, "routing-owner", "admin", at);
+  const viewer = session(db, "routing-viewer", "viewer", at);
+  const project = insertProject(db, { name: "Routing history", repo: projectName }, at);
+  const fastWorker = { ...worker, name: "worker-fast", host: "second.example.invalid", identity: "c".repeat(64) };
+  const workers = [worker, fastWorker].map(({ name }) => {
+    const id = insertHost(db, { name }, at, null);
+    addSlot(db, id, "worker", at, null);
+    return id;
+  });
+  const reviewerId = insertHost(db, { name: reviewer.name }, at, null);
+  addSlot(db, reviewerId, "reviewer", at, null);
+  const pulls = new Map<number, TaskPullRequest>();
+  const issues = Array.from({ length: 13 }, (_, index): TaskIssue => {
+    const number = index + 1;
+    return { id: number, number, updatedAt: at, state: "open", title: `Routing card ${number}`,
+      url: `https://github.com/${projectName}/issues/${number}`, labels: ["risk:low", "size:s",
+        number < 9 || (conflictingPoll && number === 9) ? " type:feature "
+          : number < 11 ? "type:bug" : ["bug", "enhancement", "documentation"][number - 11],
+        ...(number === 8 ? ["type:bug"] : []), ...(number === 7 ? ["TYPE:FEATURE"] : [])] };
+  });
+  const taskSource: TaskSource = {
+    async readChanges(_repo, _cursor, targets) {
+      return { cursor: { since: null, validators: {} }, issues, unavailable: [],
+        pullRequests: targets.pullRequests.flatMap((number) => pulls.get(number) ?? []),
+        reportedPullRequests: (targets.reportedPullRequests ?? []).map((target) => {
+          const pull = pulls.get(target.number) ?? null;
+          return { ...target, pull, containsCommit: pull?.headSha === target.commit };
+        }) };
+    },
+    async findComment() { return null; },
+    async postComment() { assert.fail("Unexpected comment"); },
+    async setLabel() { assert.fail("Unexpected label"); },
+    async setState() { assert.fail("Unexpected task state change"); },
+  };
+  const ssh = new FakeSsh();
+  const options = { origins: [ORIGIN], now: clock.now,
+    cliSsh: { inventory: { hosts: [worker, fastWorker, reviewer] }, transport: ssh },
+    engine: { runtime: ssh.runtime(), clock, taskSource, safetyIntervalMs: 1_000, ownerLeaseMs: 600_000 } };
+  const encoded = randomBytes(32).toString("base64");
+  const env = { APP_REPORT_SIGNING_KEY: encoded };
+  const app = createConfiguredApp(db, options, env);
+  const card = (number: number) => findCardBySource(db, project, String(number))!;
+  const post = (path: string, body: unknown) => dispatch(app.handler, path, { ...admin, method: "POST", body });
+  const followupPath = (id: number) => `/api/cards/${id}/command`;
+  const followup = (defects: unknown[] = []) => ({ command: "confirm_defect_followup", defects });
+  const history: number[] = [];
+  try {
+    await app.start();
+    await settle();
+    assert.equal(card(7).task_type, "feature", "structured types are case-insensitive");
+    assert.equal(card(8).task_type, null);
+    assert.equal(card(9).task_type, conflictingPoll ? "feature" : "bug");
+    assert.deepEqual([11, 12, 13].map((number) => card(number).task_type), [null, null, null]);
+
+    const evidence = (runId: number) => all<Record<string, unknown>>(db,
+      "SELECT runtime, model, effort, speed FROM routing_run_settings WHERE run_id = :runId", { runId });
+    async function report(run: NonNullable<ReturnType<typeof getOpenRun>>, result: unknown) {
+      const reporting = ssh.relays.get(run.external_ref!)!;
+      assert.ok(reporting);
+      const { launch_key } = run;
+      assert.equal((await dispatch(app.handler, REPORT_PATH, { method: "POST", sendOrigin: false,
+        headers: { authorization: "Bearer " + reporting.token }, body: {
+          version: 1, report_id: randomUUID(), run_id: run.id, card_id: run.card_id, launch_key,
+          role: run.kind, status: "done", result,
+        } })).statusCode, 204);
+      ssh.observe({ launchKey: run.launch_key, reference: run.external_ref! }, "idle", true);
+      await settle();
+    }
+    async function accept(number: number, work: NonNullable<ReturnType<typeof getOpenRun>>, observeAfterReport = false) {
+      const head = number.toString(16).repeat(40);
+      pulls.set(number, { number, headSha: head, state: "open" });
+      await report(work, { pr_number: number, head_sha: head, summary: "Published work" });
+      if (conflictingPoll && number === 9) {
+        const entry = ssh.journal.get(work.external_ref!)!;
+        const effective = conflictingPoll === "speed" ? { ...entry.latest.effective, speed: "fast" } as const
+          : { ...entry.latest.effective, model: "wrong-model", speed: undefined };
+        entry.latest = { ...entry.latest, effective };
+      }
+      if (observeAfterReport) {
+        assert.equal(getRun(db, work.id)?.state, "succeeded");
+        assert.deepEqual(evidence(work.id), []);
+      }
+      await advance();
+      if (observeAfterReport) {
+        assert.equal(evidence(work.id).length, 1);
+        assert.equal(all(db, "SELECT id FROM event WHERE kind = 'RunSettingsObserved' AND run_id = :id AND actor = 'safety'",
+          { id: work.id }).length, 1);
+      }
+      const review = getOpenRun(db, work.card_id)!;
+      assert.equal(review.kind, "review");
+      assert.equal(review.host_id, reviewerId);
+      await report(review, { verdict: "approve", reviewed_sha: head, findings: [] });
+      pulls.set(number, { number, headSha: head, state: "merged", mergedAt: at });
+      await advance();
+      assert.equal(getCard(db, work.card_id)?.stage, "done");
+      assert.equal((await post(followupPath(work.card_id), followup())).statusCode, 409);
+      history.push(work.card_id);
+    }
+
+    for (const first of [1, 3, 5, 9]) {
+      ssh.startPhase = first === 1 ? "queued" : "running";
+      if (first === 3) ssh.drop = "start";
+      const batch = insertBatch(db, { project_id: project, name: `History ${first}`, parallel_limit: 2 }, at);
+      for (const number of [first, first + 1]) {
+        assert.equal((await post(`/api/batches/${batch}/command`, { command: "add", cardId: card(number).id })).statusCode, 202);
+      }
+      assert.equal((await post(`/api/batches/${batch}/command`, { command: "start" })).statusCode, 202);
+      await settle();
+      const work = [first, first + 1].map((number) => getOpenRun(db, card(number).id)!);
+      assert.deepEqual(work.map(({ host_id }) => host_id), workers);
+      if (first === 3) {
+        const recovered = work.find((run) => ssh.requests.some((request) => request.operation === "lookup" && request.handle.launchKey === run.launch_key));
+        assert.ok(recovered, "a lost start was recovered through the keyed outbox lookup");
+        assert.equal(all(db, "SELECT id FROM event WHERE kind = 'RunSettingsObserved' AND run_id = :id AND actor = 'outbox'",
+          { id: recovered.id }).length, 1);
+      }
+      if (first === 1) {
+        assert.deepEqual(evidence(work[0].id), []);
+        const run = work[0];
+        ssh.observe({ launchKey: run.launch_key, reference: run.external_ref! }, "running");
+        await advance();
+        ssh.startPhase = "running";
+      }
+      for (const run of first === 1 ? work.slice(0, 1) : work) {
+        assert.equal(run.model, "default");
+        assert.deepEqual(evidence(run.id).map((row) => ({ ...row })), [
+          { runtime: "cli-ssh", model: "codex/test-sol", effort: "high", speed: "standard" },
+        ]);
+      }
+      await accept(first + 1, work[1], first === 1);
+      await advance(150_000);
+      await accept(first, work[0]);
+    }
+
+    issues[0] = { ...issues[0], labels: ["size:s", "type:feature"], updatedAt: at + 1 };
+    await advance();
+    assert.equal(card(1).risk, null, "a new GitHub snapshot cleared the current label");
+
+    const draft = insertBatch(db, { project_id: project, name: "Next tasks", parallel_limit: 1 }, at);
+    for (const number of [7, 8]) {
+      assert.equal((await post(`/api/batches/${draft}/command`, { command: "add", cardId: card(number).id })).statusCode, 202);
+    }
+  } finally {
+    await app.close();
+  }
+
+  at += DEFECT_FOLLOWUP_MS;
+  const previewApp = createConfiguredApp(db, options, env);
+  try {
+    const snapshot = async (query = "") => {
+      const response = await dispatch(previewApp.handler, `/api/insights${query}`, admin);
+      assert.equal(response.statusCode, 200);
+      return response.json<InsightsSnapshot>().routing;
+    };
+    const attest = (id: number, defects: unknown[] = [], user = admin) =>
+      dispatch(previewApp.handler, followupPath(id), { ...user, method: "POST", body: followup(defects) });
+    const [first, second, third, fourth, fifth, sixth, bugCard, fourthWorkerCard] = history;
+    assert.equal((await attest(first, [], viewer)).statusCode, 403);
+    assert.equal((await attest(first, [{ id: "outside-window", foundAt: at, severity: "major" }])).statusCode, 422);
+    const defect = { id: "issue-42", foundAt: getCard(db, bugCard)!.closed_at! + 1, severity: "major" };
+    assert.equal((await attest(bugCard, [defect])).statusCode, 202);
+    const [stored] = all<{ defects: string }>(db, "SELECT defects FROM routing_defect_followup WHERE card_id = :card", { card: bugCard });
+    assert.deepEqual(JSON.parse(stored.defects), [defect]);
+    assert.equal((await attest(bugCard)).statusCode, 409);
+    assert.equal((await snapshot()).batches[0].cards[0].evidence, "unknown");
+    for (const id of [first, second, third, fourth, fifth]) assert.equal((await attest(id)).statusCode, 202);
+    assert.equal((await snapshot()).batches[0].cards[0].alternative, null);
+    assert.equal((await attest(sixth)).statusCode, 202);
+    assert.equal((await attest(first)).statusCode, 202, "an identical retry is idempotent");
+    if (conflictingPoll) {
+      assert.equal((await attest(fourthWorkerCard)).statusCode, 202);
+      const withheld = (await snapshot()).batches[0].cards[0];
+      assert.equal(withheld.decision, "keep_default");
+      assert.equal(withheld.reason, "evidence_incomplete");
+      assert.equal(withheld.defaultRoute?.comparableCards, 3);
+      assert.equal(withheld.exclusions[String(workers[0])]?.settings_conflicting, 1);
+      const work = listCardRuns(db, fourthWorkerCard).find((run) => run.kind === "work")!;
+      assert.equal(work.state, "succeeded");
+      assert.deepEqual(all<{ model: string; speed: string | null; conflicting: number }>(db,
+        "SELECT model, speed, conflicting FROM routing_run_settings WHERE run_id = :id ORDER BY id", { id: work.id })
+        .map(({ model, speed, conflicting }) => [model, speed, conflicting]), [
+        ["codex/test-sol", "standard", 0],
+        conflictingPoll === "speed" ? ["codex/test-sol", "fast", 1] : ["codex/wrong-model", null, 1],
+      ]);
+      assert.equal(all(db, "SELECT id FROM event WHERE kind = 'RunSettingsConflicted' AND run_id = :id AND actor = 'safety'",
+        { id: work.id }).length, 1);
+      return;
+    }
+    const suggested = (await snapshot()).batches[0].cards[0];
+    assert.equal(suggested.decision, "suggest");
+    assert.equal(suggested.defaultRoute?.comparableCards, 3);
+    assert.equal(suggested.alternative?.comparableCards, 3);
+    assert.equal(suggested.selectedRoute, String(workers[0]));
+    assert.equal(suggested.alternative?.id, String(workers[1]));
+    assert.equal((await snapshot(`?routingChoice=${suggested.offer}`)).choiceAccepted, true);
+    previewApp.write(() => setHostRuntimeHealth(db, workers[1], "offline", at));
+    assert.equal((await snapshot(`?routingChoice=${suggested.offer}`)).choiceAccepted, false);
+    assert.equal(listCardRuns(db, card(7).id).length, 0, "preview never launches the selected route");
+  } finally {
+    await previewApp.close();
+  }
+}
+
+test("Insights offers a faster server after six routed cards have verified execution and complete follow-up",
+  (t) => checkRoutingInsights(t, false));
+
+test("Insights withholds a pair of routes after a completed CLI dispatch reports a conflicting speed",
+  (t) => checkRoutingInsights(t, "speed"));
+
+test("Insights withholds a pair of routes after a completed CLI dispatch reports a conflicting model without speed",
+  (t) => checkRoutingInsights(t, "partial-model"));

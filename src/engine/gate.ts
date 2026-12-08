@@ -25,7 +25,7 @@ export interface PullHeadObservation {
 
 export type PullRequestState =
   | { state: "open"; target: MergeTarget; candidate_sha: string | null }
-  | { state: "merged"; candidate: MergeCandidate }
+  | { state: "merged"; candidate: MergeCandidate; merged_at?: number }
   | { state: "closed"; pr_number: number; head_sha: string }
   | { state: "unavailable"; observed_head?: PullHeadObservation };
 
@@ -36,7 +36,7 @@ export type GateResult =
 
 export type MergeResult = (
   // The REST key identifies the intent whose tested content matched the landing.
-  | { state: "merged"; candidate: MergeCandidate; external?: true; rest_intent_key?: string }
+  | { state: "merged"; candidate: MergeCandidate; merged_at?: number; external?: true; rest_intent_key?: string }
   | { state: "changed"; observed_target?: MergeTarget }
   | { state: "pending" | "unknown" }
   | { state: "absent" }
