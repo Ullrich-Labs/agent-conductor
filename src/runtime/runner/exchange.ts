@@ -15,6 +15,7 @@ import {
 import { control, controlPath } from "./wire.ts";
 import type { WorkerJob } from "./worker.ts";
 import { processStart } from "./platform.ts";
+import { REHEARSAL_PROMPT } from "./rehearsal-transport.ts";
 
 function pinnedHandle(value: unknown, identity: string): RuntimeHandle | undefined {
   const handle = cliRecord(value);
@@ -103,6 +104,7 @@ async function dispatchRequest(config: RunnerConfig, journal: DatabaseSync, iden
   const address = { identity, reference, ...(scoped && { dedupeKey: key }) };
   const refused = { ...address, kind: "refused" } as const;
   const retained = { ...refused, retained: true } as const;
+  if (config.offlineCodexRehearsal && (isReminder || operation === "enable-relay")) return refused;
   const notPending = { ...address, kind: "not-pending" } as const;
   if (isReminder && key === launchKey) return refused;
 
@@ -145,7 +147,8 @@ async function dispatchRequest(config: RunnerConfig, journal: DatabaseSync, iden
       typeof target?.base === "string" && (target.branch === undefined || typeof target.branch === "string");
     let resolved: string | undefined;
     // Existing reservations already pin a commit. Git runs outside the write transaction.
-    if (operation === "start" && config.profile.provider !== "codex" && validTarget && !findRun(journal, reference)) {
+    if (operation === "start" && (config.profile.provider !== "codex" || config.offlineCodexRehearsal) &&
+        validTarget && !findRun(journal, reference)) {
       try {
         resolved = resolveBase(repository, target.base as string, target.branch as string | undefined);
       } catch {
@@ -167,6 +170,8 @@ async function dispatchRequest(config: RunnerConfig, journal: DatabaseSync, iden
       const parsed = invocation(config, request.command, resume);
       if (!parsed || (resume && request.worktree !== undefined)) return { reply: refused };
       const { command, readOnly } = parsed;
+      if (config.offlineCodexRehearsal && (resume || readOnly || command.stdin !== REHEARSAL_PROMPT ||
+          (!existing && journal.prepare("SELECT 1 FROM turns LIMIT 1").get()))) return { reply: refused };
       let session: string | undefined;
       let base: WorkerJob["base"];
       let parent: RunRow | undefined;
@@ -185,7 +190,7 @@ async function dispatchRequest(config: RunnerConfig, journal: DatabaseSync, iden
         session = turn.session;
       } else {
         if (!validTarget) return { reply: refused };
-        if (command.expected.provider === "codex") {
+        if (command.expected.provider === "codex" && !config.offlineCodexRehearsal) {
           return { reply: { ...address, kind: "permanent", reason: "codex-session-provisioner-required" } as const };
         }
         project = projectName;

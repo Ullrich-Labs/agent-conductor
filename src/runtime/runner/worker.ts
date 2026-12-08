@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync,
+  writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { readJson, RequestError } from "../../auth/http.ts";
 import { cliRecord } from "../cli-config.ts";
 import { verifiedCliProfile, type CliCommand } from "../cli-ssh.ts";
@@ -12,11 +14,13 @@ import { fakeProviderRelay, type FakeProviderAccess } from "./fake-provider-rela
 import { makeWorktree } from "./git.ts";
 import { digest, findRun, findTurn, locked, openJournal, retryBusy, revision, type RunnerConfig } from "./journal.ts";
 import { controlPath, readMessage } from "./wire.ts";
-import { processStart, SYSTEM_MOUNTS } from "./platform.ts";
-import { bindProvisionedCodex, launchSeal, prepareLaunch, type LaunchVerifier, type TrustedLaunch } from "./launch.ts";
-import { nativeLaunchVerifier } from "./native.ts";
-import { readNativeStore } from "./native-store.ts";
+import { processGone, processStart, SYSTEM_MOUNTS } from "./platform.ts";
+import { bindProvisionedCodex, launchSeal, prepareCodexProvisioning, prepareLaunch, type LaunchVerifier, type TrustedLaunch } from "./launch.ts";
+import { nativeLaunchVerifier, provisionCodexSession } from "./native.ts";
+import { copyNativeHistory, readNativeStore } from "./native-store.ts";
 import { clearRelayProxyEnvironment, postDirect } from "./relay-http.ts";
+import { approvedCodexRehearsalProvider, readRehearsalReply } from "./approved-codex-rehearsal.ts";
+import { REHEARSAL_BRIDGE, REHEARSAL_PROMPT } from "./rehearsal-transport.ts";
 
 export interface WorkerJob {
   readonly reference: string;
@@ -65,20 +69,23 @@ function listen(server: Server, path: string): Promise<void> {
   });
 }
 
-function workerArgs(launch: TrustedLaunch, readOnly: boolean, tree: string, relayDir: string): string[] {
+function workerArgs(launch: TrustedLaunch, readOnly: boolean, tree: string, relayDir: string, rehearsalHome?: string): string[] {
   return [
     "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv", "--info-fd", "3",
     ...SYSTEM_MOUNTS.flatMap((path) => [path === "/usr" ? "--ro-bind" : "--ro-bind-try", path, path]),
     "--symlink", "usr/bin", "/bin", "--dev", "/dev", "--tmpfs", "/tmp",
+    ...(rehearsalHome ? ["--proc", "/proc", "--ro-bind", join(relayDir, "provider.sock"), "/offline-provider.sock"] : []),
     "--ro-bind", realpathSync(process.execPath), "/runtime/node", "--ro-bind-fd", String(PROVIDER_FD), "/runtime/provider",
     readOnly ? "--ro-bind" : "--bind", join(tree, "checkout"), "/work",
-    "--bind", join(tree, "scratch"), "/scratch", "--ro-bind", relayDir, "/relay",
+    ...(rehearsalHome ? [] : ["--bind", join(tree, "scratch"), "/scratch", "--ro-bind", relayDir, "/relay"]),
     ...(launch.nativeStore
-      ? ["--ro-bind", launch.nativeStore.path, "/cli-home", "--ro-bind", join(launch.home, "config.toml"), "/cli-home/config.toml"]
+      ? [rehearsalHome ? "--bind" : "--ro-bind", rehearsalHome ?? launch.nativeStore.path, "/cli-home",
+        "--ro-bind", join(launch.home, "config.toml"), "/cli-home/config.toml"]
       : ["--ro-bind", launch.home, "/cli-home"]),
     "--remount-ro", "/",
     ...Object.entries(launch.environment).flatMap(([key, value]) => ["--setenv", key, value]),
-    "--chdir", launch.nativeStore ? "/work" : "/cli-home", "--", "/runtime/provider", ...launch.args,
+    "--chdir", launch.nativeStore ? "/work" : "/cli-home", "--",
+    ...(rehearsalHome ? ["/usr/bin/python3", "-I", "-c", REHEARSAL_BRIDGE] : []), "/runtime/provider", ...launch.args,
   ];
 }
 
@@ -86,6 +93,11 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
   options: { sandbox?: string; verifyLaunch?: LaunchVerifier; fakeProvider?: FakeProviderAccess; offlineCodexFixture?: true } = {}): Promise<void> {
   clearRelayProxyEnvironment();
   const { sandbox = "/usr/bin/bwrap", verifyLaunch } = options;
+  const rehearsal = config.offlineCodexRehearsal;
+  if (rehearsal && (config.reportOrigin || job.session || !job.base || job.command.expected.provider !== "codex" ||
+      job.command.stdin !== REHEARSAL_PROMPT || sandbox !== "/usr/bin/bwrap" || options.fakeProvider || verifyLaunch)) {
+    throw new Error("Invalid offline rehearsal turn.");
+  }
   const { journal, boot, namespace } = openJournal(config);
   journal.exec("PRAGMA busy_timeout = 0");
   const started = processStart(process.pid);
@@ -119,6 +131,11 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
   let stopRecorded = false;
   let reporting: Reporting | undefined;
   let startup: NodeJS.Timeout | undefined;
+  let rehearsalDeadline: NodeJS.Timeout | undefined;
+  let rehearsalHome: string | undefined;
+  let sandboxProcess: { pid: number; started: string } | undefined;
+  let approvedProvider: ReturnType<typeof approvedCodexRehearsalProvider> | undefined;
+  let rehearsalReport: string | undefined;
   const active = new AbortController();
   let confirmStop!: () => void;
   const stopped = new Promise<void>((resolve) => { confirmStop = resolve; });
@@ -190,17 +207,28 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
       active.abort();
       worker?.kill("SIGTERM");
     }, config.startupTimeoutMs);
-    let launch = prepareLaunch(config.executable, job, launchHome);
-    let verify = verifyLaunch;
-    if (launch.provider === "codex") {
-      if (!options.offlineCodexFixture) return;
-      launch = bindProvisionedCodex(launch, readNativeStore(config.state, launch, launch.session));
-      verify = nativeLaunchVerifier(config.state);
+    let launch: TrustedLaunch;
+    let attestation: Awaited<ReturnType<LaunchVerifier>>;
+    if (rehearsal) {
+      const draft = prepareCodexProvisioning(config.executable, job, launchHome, true);
+      const provisioned = await provisionCodexSession(draft, config.state, active.signal);
+      if (!provisioned?.launch.nativeStore) return;
+      ({ launch, attestation } = provisioned);
+      rehearsalHome = mkdtempSync(join(config.state, "turn-"));
+      copyNativeHistory(provisioned.launch.nativeStore, rehearsalHome);
+    } else {
+      launch = prepareLaunch(config.executable, job, launchHome);
+      let verify = verifyLaunch;
+      if (launch.provider === "codex") {
+        if (!options.offlineCodexFixture) return;
+        launch = bindProvisionedCodex(launch, readNativeStore(config.state, launch, launch.session));
+        verify = nativeLaunchVerifier(config.state);
+      }
+      attestation = verify && await Promise.race([
+        verify(launch, active.signal),
+        new Promise<undefined>((resolve) => active.signal.addEventListener("abort", () => resolve(undefined), { once: true })),
+      ]);
     }
-    const attestation = verify && await Promise.race([
-      verify(launch, active.signal),
-      new Promise<undefined>((resolve) => active.signal.addEventListener("abort", () => resolve(undefined), { once: true })),
-    ]);
     if (!attestation || attestation.session !== launch.session || attestation.seal !== launch.seal ||
         !verifiedCliProfile(attestation.effective, job.command.expected) || launchSeal(launch) !== launch.seal) return;
     active.signal.throwIfAborted();
@@ -208,8 +236,13 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
     mkdirSync(join(config.state, "trees"), { recursive: true, mode: 0o700 });
     if (job.base) await makeWorktree(tree, config.projects[job.base.project], job.base.commit, job.base.branch, active.signal);
     mkdirSync(relayDir, { mode: 0o700 });
-    writeFileSync(join(relayDir, "agent-report"), REPORT_CLIENT, { mode: 0o500 });
-    await listen(relay, join(relayDir, "report.sock"));
+    if (rehearsal) {
+      approvedProvider = approvedCodexRehearsalProvider();
+      await listen(approvedProvider.server, join(relayDir, "provider.sock"));
+    } else {
+      writeFileSync(join(relayDir, "agent-report"), REPORT_CLIENT, { mode: 0o500 });
+      await listen(relay, join(relayDir, "report.sock"));
+    }
     if (options.fakeProvider) {
       provider = fakeProviderRelay(options.fakeProvider, active.signal, canReport);
       await listen(provider, join(relayDir, "provider.sock"));
@@ -223,7 +256,7 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
     if (!allowed || active.signal.aborted) return;
 
     const mode = job.command.expected.permissionMode;
-    const args = workerArgs(launch, mode === "plan" || mode === "read-only", tree, relayDir);
+    const args = workerArgs(launch, rehearsal || mode === "plan" || mode === "read-only", tree, relayDir, rehearsalHome);
     const limit = "/usr/bin/prlimit";
     const limitArgs = ["--core=0:0", "--nofile=256:256", "--fsize=134217728:134217728", "--cpu=120:125", "--"];
     const limited = existsSync(limit);
@@ -232,7 +265,7 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
     try {
       if (launchSeal(launch, executableFd) !== launch.seal) return;
       child = spawn(limited ? limit : sandbox, limited ? [...limitArgs, sandbox, ...args] : args, {
-        stdio: ["pipe", "ignore", "ignore", "pipe", executableFd], env: { PATH: "/usr/bin:/bin", LANG: "C" },
+        stdio: ["pipe", rehearsal ? "pipe" : "ignore", "ignore", "pipe", executableFd], env: { PATH: "/usr/bin:/bin", LANG: "C" },
       });
     } finally {
       closeSync(executableFd);
@@ -256,8 +289,11 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
       });
     });
     child.stdin!.on("error", () => child.kill("SIGTERM"));
+    const reply = rehearsal && readRehearsalReply(child.stdout!, launch.session, () => child.kill("SIGKILL"));
+    if (rehearsal) rehearsalDeadline = setTimeout(() => child.kill("SIGKILL"), 15_000);
     const ready = (async () => {
       const jail = await sandboxIdentity(info, child.pid);
+      sandboxProcess = jail;
       verified = await retryBusy(() => {
         if (active.signal.aborted || performance.now() >= startupBy) return false;
         return locked(journal, () => {
@@ -277,23 +313,58 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
       active.abort();
       child.kill("SIGTERM");
     });
-    child.stdin!.end(job.command.stdin);
+    if (rehearsal) await ready;
+    child.stdin!.end(!rehearsal || verified ? job.command.stdin : undefined);
     await Promise.all([closed, ready]);
+    if (rehearsal) {
+      if (!sandboxProcess) {
+        confirmedStopped = false;
+        return;
+      }
+      const exitDeadline = performance.now() + 1000;
+      while (!processGone(sandboxProcess.pid, sandboxProcess.started)) {
+        if (performance.now() >= exitDeadline) {
+          confirmedStopped = false;
+          return;
+        }
+        await delay(25);
+      }
+      if (exitCode !== 0 || !verified || cancel) return;
+      exitCode = null;
+      const request = approvedProvider?.request();
+      const completed = await reply;
+      if (!request || !completed) return;
+      rehearsalReport = JSON.stringify({
+        reference, session: launch.session, rollout: launch.nativeStore?.history, digest: launch.nativeStore?.contents,
+        reply: completed.text, codeModeUnavailable: completed.codeModeUnavailable,
+        request, requests: 1, forwardedAccountHeaders: 0, sandbox: sandboxProcess, exited: true,
+      });
+      exitCode = 0;
+    }
   } finally {
     clearTimeout(startup);
+    clearTimeout(rehearsalDeadline);
     active.abort();
     reporting = undefined;
     try {
       provider?.close();
       provider?.closeAllConnections();
+      approvedProvider?.server.close();
+      approvedProvider?.server.closeAllConnections();
       relay.close();
       relay.closeAllConnections();
       if (confirmedStopped) {
         const state = cancel ? "gone" : verified && exitCode === 0 ? "idle" : "errored";
-        const result = await retryBusy(() => journal.prepare(`UPDATE turns SET
-          state=CASE WHEN (SELECT cancelled FROM runs WHERE runs.reference=turns.reference)=1 THEN 'gone' ELSE ? END,
-          revision=? WHERE reference=? AND key=? AND owner=?`).run(state, revision(), reference, key, owner));
-        stopRecorded = result.changes === 1;
+        stopRecorded = await retryBusy(() => locked(journal, () => {
+          const result = journal.prepare(`UPDATE turns SET
+            state=CASE WHEN (SELECT cancelled FROM runs WHERE runs.reference=turns.reference)=1 THEN 'gone' ELSE ? END,
+            revision=? WHERE reference=? AND key=? AND owner=? RETURNING state`).get(state, revision(), reference, key, owner);
+          // Report publication and terminal state must win the same transaction against cancel.
+          if (result?.state === "idle" && rehearsalReport) {
+            journal.prepare("INSERT INTO rehearsal_report VALUES (?, ?)").run(reference, rehearsalReport);
+          }
+          return result !== undefined;
+        }));
       }
     } finally {
       try {
@@ -306,6 +377,7 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
             if (confirmedStopped) {
               rmSync(relayDir, { force: true, recursive: true });
               rmSync(launchHome, { force: true, recursive: true });
+              if (rehearsalHome) rmSync(rehearsalHome, { force: true, recursive: true });
             }
           } finally {
             journal.close();

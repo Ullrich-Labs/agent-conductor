@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 import { cliRecord } from "../cli-config.ts";
 import { launchSeal, type SealedLaunch } from "./launch.ts";
 import { SYSTEM_MOUNTS } from "./platform.ts";
+import { REHEARSAL_BRIDGE } from "./rehearsal-transport.ts";
 
 export interface OfflineProtocol {
   send(message: object): void;
@@ -36,8 +37,8 @@ function nativeRecord(line: string): Record<string, unknown> {
 
 /** The supervisor sees the protocol pipes. The worker never shares this process, procfs or home. */
 export async function offlineProbe<T>(launch: SealedLaunch, args: readonly string[], state: string | undefined,
-  signal: AbortSignal, interact: (protocol: OfflineProtocol) => Promise<T>): Promise<T | undefined> {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  signal: AbortSignal, interact: (protocol: OfflineProtocol) => Promise<T>, rehearsalSocket?: string): Promise<T | undefined> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(rehearsalSocket ? 12_000 : 5000)]);
   try {
     deadline.throwIfAborted();
     const file = openSync(launch.executable, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -54,7 +55,9 @@ export async function offlineProbe<T>(launch: SealedLaunch, args: readonly strin
           ...config.flatMap((name) => ["--ro-bind", join(launch.home, name), "/cli-home/" + name]),
           ...Object.entries(launch.environment).flatMap(([key, value]) => ["--setenv", key, value]),
           ...(launch.provider === "codex" ? ["--dir", "/work"] : []),
-          "--remount-ro", "/", "--chdir", launch.provider === "codex" ? "/work" : "/cli-home", "--", "/runtime/provider", ...args,
+          ...(rehearsalSocket ? ["--ro-bind", rehearsalSocket, "/offline-provider.sock"] : []),
+          "--remount-ro", "/", "--chdir", launch.provider === "codex" ? "/work" : "/cli-home", "--",
+          ...(rehearsalSocket ? ["/usr/bin/python3", "-I", "-c", REHEARSAL_BRIDGE] : []), "/runtime/provider", ...args,
         ], { stdio: ["pipe", "pipe", "pipe", file], env: { PATH: "/usr/bin:/bin", LANG: "C" } });
       } finally {
         closeSync(file);

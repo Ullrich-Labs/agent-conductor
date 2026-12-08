@@ -6,6 +6,7 @@ import { bindProvisionedCodex, launchSeal, type LaunchVerifier, type SealedLaunc
 import { offlineProbe, type OfflineProtocol } from "./native-process.ts";
 import { copyNativeHistory, nativeHistory, NATIVE_UUID, readNativeStore, recordNativeStore, reserveNativeStore,
   sameNativeStore } from "./native-store.ts";
+import { REHEARSAL_PROMPT, REHEARSAL_PROVIDER } from "./rehearsal-transport.ts";
 
 type Fields = Record<string, unknown>;
 type OfflineEvidence = Pick<CliEffectiveProfile, "provider"> & Partial<Omit<CliEffectiveProfile, "provider">> & { readonly session?: string };
@@ -36,13 +37,16 @@ function notification(message: Fields): boolean {
     !Object.hasOwn(message, "result") && !Object.hasOwn(message, "error");
 }
 
-function codexRpc(protocol: OfflineProtocol) {
+function codexRpc(protocol: OfflineProtocol, notify?: (message: Fields) => void) {
   let nextId = 0;
   return async (method: string, params: object): Promise<Fields> => {
     const id = ++nextId;
     protocol.send({ jsonrpc: "2.0", id, method, params });
     for (let reply = await protocol.receive(); reply; reply = await protocol.receive()) {
-      if (notification(reply)) continue;
+      if (notification(reply)) {
+        notify?.(reply);
+        continue;
+      }
       const result = cliRecord(reply.result);
       if (reply.id === id && (reply.jsonrpc === undefined || reply.jsonrpc === "2.0") &&
           reply.method === undefined && reply.error === undefined && result) return result;
@@ -69,11 +73,20 @@ function nativeThread(value: unknown, expected?: string) {
   if (nativeHistory(history, id)) return { id, history };
 }
 
-async function codexProbe(launch: SealedLaunch, state: string, signal: AbortSignal) {
+type Rehearsal = { socket: string; requested: Promise<unknown>; disconnected: Promise<void>; signal: AbortSignal };
+
+async function codexProbe(launch: SealedLaunch, state: string, signal: AbortSignal, rehearsal?: Rehearsal) {
   const invocation = codexInvocation(launch);
   if (!invocation || (launch.session && !NATIVE_UUID.test(launch.session))) return;
   return offlineProbe(launch, invocation.args, state, signal, async (protocol) => {
-    const call = codexRpc(protocol);
+    let interrupted: string | undefined;
+    function observe(message: Fields) {
+      const params = cliRecord(message.params);
+      const turn = cliRecord(params?.turn);
+      if (message.method === "turn/completed" && params?.threadId === launch.session &&
+          turn?.status === "interrupted" && typeof turn.id === "string") interrupted = turn.id;
+    }
+    const call = codexRpc(protocol, rehearsal && observe);
     const init = await call("initialize", {
       clientInfo: { name: "offline-verifier", version: "1" }, capabilities: { experimentalApi: true },
     });
@@ -83,7 +96,10 @@ async function codexProbe(launch: SealedLaunch, state: string, signal: AbortSign
     protocol.send({ jsonrpc: "2.0", method: "initialized" });
     const { effective } = invocation;
     const read = await call("config/read", { cwd: CWD, includeLayers: false });
-    if (!codexResolved(cliRecord(read.config), effective)) throw new Error("Unverified Codex configuration.");
+    const config = cliRecord(read.config);
+    if (!codexResolved(config, effective) || (rehearsal && config?.model_provider !== REHEARSAL_PROVIDER)) {
+      throw new Error("Unverified Codex configuration.");
+    }
     let storedPath: string | undefined;
     if (launch.session) {
       const existing = await call("thread/read", { threadId: launch.session, includeTurns: false });
@@ -91,7 +107,7 @@ async function codexProbe(launch: SealedLaunch, state: string, signal: AbortSign
       if (!storedPath || storedPath !== launch.nativeStore?.history) throw new Error("Unverified Codex session.");
     }
     const resolved = launch.session
-      ? await call("thread/resume", { threadId: launch.session, cwd: CWD,
+      ? await call("thread/resume", { threadId: launch.session, cwd: CWD, ...(rehearsal && { modelProvider: REHEARSAL_PROVIDER }),
         config: { model_reasoning_effort: effective.effort } })
       : await call("thread/start", { cwd: CWD, ephemeral: false });
     const selected = nativeThread(resolved.thread, launch.session);
@@ -107,13 +123,47 @@ async function codexProbe(launch: SealedLaunch, state: string, signal: AbortSign
       // Codex 0.174 lazily creates the rollout. Naming the empty thread persists it without a model turn.
       await call("thread/name/set", { threadId: selected.id, name: "Runner session" });
     }
+    if (rehearsal) {
+      if (!launch.session || resolved.modelProvider !== REHEARSAL_PROVIDER) throw new Error("Unverified rehearsal provider.");
+      const started = await call("turn/start", { threadId: selected.id,
+        input: [{ type: "text", text: REHEARSAL_PROMPT, text_elements: [] }] });
+      const turn = cliRecord(started.turn);
+      if (typeof turn?.id !== "string" || turn.status !== "inProgress") throw new Error("Unverified rehearsal turn.");
+      await untilRehearsal(rehearsal.requested, rehearsal.signal);
+      await call("turn/interrupt", { threadId: selected.id, turnId: turn.id });
+      while (interrupted !== turn.id) {
+        const message = await protocol.receive();
+        if (!message || !notification(message)) throw new Error("Unconfirmed Codex interruption.");
+        observe(message);
+      }
+      await untilRehearsal(rehearsal.disconnected, rehearsal.signal);
+    }
     // The local app-server can retain background tasks after EOF. Drain trailing frames and reap it.
     protocol.endInput(150);
     for (let extra = await protocol.receive(); extra; extra = await protocol.receive()) {
       if (!notification(extra)) throw new Error("Conflicting Codex replies.");
     }
     return { session: selected.id, history: selected.history, effective };
-  });
+  }, rehearsal?.socket);
+}
+
+async function untilRehearsal<T>(result: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  let abort!: () => void;
+  try {
+    return await Promise.race([result, new Promise<never>((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+    })]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+export async function rehearseNativeCodex(launch: TrustedLaunch, copy: string, rehearsal: Rehearsal, signal: AbortSignal) {
+  if (!launch.nativeStore || launchSeal(launch) !== launch.seal) return;
+  copyNativeHistory(launch.nativeStore, copy);
+  return codexProbe(launch, copy, signal, rehearsal);
 }
 
 async function claudeProbe(launch: TrustedLaunch, signal: AbortSignal): Promise<OfflineEvidence | undefined> {
