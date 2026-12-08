@@ -12,7 +12,7 @@ import {
   buildView, EngineLoop, systemClock, type AgentRuntime, type RuntimeRun, type RuntimeStart,
   type Clock, type Delivery, type LoopOptions, type Notifier, type TaskSource,
 } from "../src/loop/index.ts";
-import { FakeT3CodeTransport, RuntimeError, T3CodeBridge, T3CodeRuntime, T3CodeTransportError } from "../src/runtime/index.ts";
+import { FakeT3CodeTransport, RuntimeError, T3CodeBridge, T3CodeRuntime, T3CodeTransportError, type RuntimeHandle } from "../src/runtime/index.ts";
 import type { Checkpoint } from "../src/loop/outbox.ts";
 import { GitHubCredentialUnavailable, GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskSourceBatch } from "../src/task-source/index.ts";
 import { createApp } from "../src/server/app.ts";
@@ -67,6 +67,7 @@ class FakeRuntime implements AgentRuntime {
   onLookup?: (key: string) => readonly RuntimeRun[] | Promise<readonly RuntimeRun[]>;
   onCancel?: () => Promise<Delivery>;
   recoverPendingStart?: AgentRuntime["recoverPendingStart"];
+  recoverPendingReminder?: AgentRuntime["recoverPendingReminder"];
 
   start: AgentRuntime["start"] = async (request) => {
     const { launchKey: key } = request;
@@ -2765,6 +2766,35 @@ test("a reminder with a lost reply is reconciled by its original dedupe key", as
   assert.equal(db.getOutboxByKey(conn, marker)?.state, "sent");
   await loop.stop();
   conn.close();
+});
+
+test("the outbox recovers a reserved reminder with the original message and dedupe key", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:");
+  const { batchId, first } = fixture(conn, clock);
+  const runtime = new FakeRuntime();
+  let pending: { handle: RuntimeHandle; message: string; key: string } | undefined;
+  runtime.send = async (handle, message, key) => {
+    assert.equal(pending, undefined);
+    pending = { handle, message, key };
+    throw new RuntimeError("unclear");
+  };
+  runtime.wasSent = async () => { throw new RuntimeError("unclear"); };
+  runtime.recoverPendingReminder = async (handle, message, key) => {
+    assert.deepEqual({ handle, message, key }, pending);
+    runtime.sentKeys.add(key);
+    return true;
+  };
+  const { loop } = setup(conn, clock, runtime);
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const run = running(conn, first);
+  loop.accept({ type: "RunObserved", run_id: run.id, observation_id: "idle", status: "idle" });
+  await drain();
+  const marker = `nudge:${run.launch_key}:1`;
+  assert.equal(runtime.sentKeys.has(marker), true);
+  assert.equal(db.getOutboxByKey(conn, marker)?.state, "sent");
 });
 
 test("a permanent reminder refusal offers cancellation choices and keeps the worker slot", async (t) => {
