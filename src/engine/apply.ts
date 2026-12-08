@@ -26,7 +26,9 @@ import {
   openRunOf,
   unwaivedDropped,
   wantOf,
+  triageTarget,
 } from "./want.ts";
+import { normalizeTriageResult } from "./triage.ts";
 import type {
   ApplyResult,
   BatchCardState,
@@ -106,6 +108,7 @@ class Draft {
     open_runs: DraftRun[];
     needs: NeedInfo[];
   }) | null;
+  readonly gateTriage: View["gate_triage"];
   readonly originalStage: CardStage | null;
   stage: CardStage | null;
   /** Another card of the project that already has the pull request number of the fact. */
@@ -128,6 +131,7 @@ class Draft {
     this.dependencies = view.dependencies as DependencyInfo[];
     this.membership = view.membership;
     this.batch = view.batch as Draft["batch"];
+    this.gateTriage = view.gate_triage;
     this.originalStage = view.card?.stage ?? null;
     this.stage = this.originalStage;
     this.prOwner = view.pr_owner_card_id ?? null;
@@ -144,6 +148,7 @@ class Draft {
       membership: this.membership,
       batch: this.batch,
       pr_owner_card_id: this.prOwner,
+      gate_triage: this.gateTriage,
       core_merge: this.coreMerge,
       merge_intent_open: this.mergeIntentOpen,
       merge_intent_card_id: this.mergeIntentCardId,
@@ -162,6 +167,7 @@ class Draft {
   // Runs ---------------------------------------------------------------------------------------------------------
 
   runningTimeout(kind: RunKind): Ms {
+    if (kind === "triage") return 5 * 60_000;
     const running = this.policy.deadlines.running;
     return kind === "review" ? running.review : kind === "fix" ? running.fix : running.work;
   }
@@ -261,11 +267,15 @@ class Draft {
   failRun(run: DraftRun, errorClass: string, entry: boolean, extra: RunFields = {}): void {
     const cancelling = run.cancel_requested_at !== null;
     this.runState(run, "failed", { ...extra, error_class: errorClass });
-    if (entry && !cancelling) this.openNeed("run_failed", `run ${run.kind} failed: ${errorClass}`, runScope(run));
+    if (entry && !cancelling && run.kind !== "triage") this.openNeed("run_failed", `run ${run.kind} failed: ${errorClass}`, runScope(run));
   }
 
   cancelUnclear(run: DraftRun): void {
     this.resolveStartUnclear(run);
+    if (run.kind === "triage") {
+      this.runSet(run, { error_class: "cancel_unconfirmed" });
+      return;
+    }
     const host = run.host_name ?? (run.host_id === null ? null : `host ${run.host_id}`);
     const target = host === null ? `${run.kind} run ${run.id}` : `${run.kind} run ${run.id} on ${host}`;
     this.openNeed("cancel_unclear", `Cancellation unconfirmed for ${target}. Its worker may still be running.`, runScope(run));
@@ -298,7 +308,8 @@ class Draft {
       this.runSet(run, { cancel_requested_at: this.now, deadline_at: this.now + this.policy.deadlines.cancel });
       this.cancelRequest(run);
     } else {
-      this.runSet(run, { cancel_requested_at: this.now });
+      this.runSet(run, { cancel_requested_at: this.now,
+        ...(run.kind === "triage" && { error_class: "start_unconfirmed" }) });
       if (run.start_report_received) this.cancelReportedStart(run, run.external_ref ?? null);
     }
   }
@@ -486,6 +497,8 @@ class Draft {
     const stage = this.stage!;
 
     this.checkDroppedDependencies();
+    const triage = openRunOf(this.runs);
+    if (triage?.kind === "triage" && (!this.policy.gate_triage || !triageTarget(this.view()))) this.cancelRun(triage);
 
     // However the card entered `merge` (an approval, a replacement at the approved head, "continue with a new pull
     // request"), without a pull request number it waits for one: never a ready_to_merge it cannot act on.
@@ -772,6 +785,10 @@ function runFact(d: Draft, fact: RunFact): Outcome {
         d.runState(run, "cancelled", { error_class: "stale_commit" });
         return null;
       }
+      if (run.kind === "triage" && (!policy.gate_triage || triageTarget(d.view())?.run_id !== run.id || d.batch?.state !== "running")) {
+        d.runState(run, "cancelled", { error_class: "superseded" });
+        return null;
+      }
       d.runState(run, "starting", { deadline_at: d.now + policy.deadlines.starting });
       return null;
     case "StartConfirmed":
@@ -828,7 +845,7 @@ function runFact(d: Draft, fact: RunFact): Outcome {
         else d.confirmRunning(run, external_ref, obs);
       } else if (fact.status === "errored") d.failRun(run, "errored", true, obs);
       else if (fact.status === "gone") d.failRun(run, "gone", false, obs);
-      else if (run.nudges < policy.max_nudges) {
+      else if (run.kind !== "triage" && run.nudges < policy.max_nudges) {
         // An idle agent of a run still starting or unclear is running too, and gets the same reminder.
         if (run.state !== "running") d.confirmRunning(run, external_ref, obs);
         else d.runSet(run, { external_ref });
@@ -858,17 +875,22 @@ function runFact(d: Draft, fact: RunFact): Outcome {
         case "starting":
           // Strictly after the passed deadline, so the same fact again is superseded (E9).
           d.runState(run, "unknown", { deadline_at: d.laterDeadline(run, policy.deadlines.unknown) });
-          d.openNeed("start_unclear", `${run.kind}: start unclear`);
+          if (run.kind === "triage") d.cancelRun(run);
+          else d.openNeed("start_unclear", `${run.kind}: start unclear`);
           break;
         case "unknown":
-          // Never a second start: ask the owner and look again later.
-          d.openNeed("start_unclear", `${run.kind}: start unclear`);
+          // Reconcile the original launch key. An advisory run can wait for cleanup without a card hold.
+          if (run.kind === "triage") d.cancelRun(run);
+          else d.openNeed("start_unclear", `${run.kind}: start unclear`);
           d.renewDeadline(run, policy.deadlines.unknown);
           break;
         default:
           if (run.cancel_requested_at !== null) {
             d.cancelUnclear(run);
+            if (run.kind === "triage") d.changes.push({ type: "cancel_retry", run_id: run.id });
             d.renewDeadline(run, policy.deadlines.cancel);
+          } else if (run.kind === "triage") {
+            d.cancelRun(run);
           } else {
             d.openNeed("run_overdue", `${run.kind}: over time`, runScope(run));
             d.renewDeadline(run, d.runningTimeout(run.kind));
@@ -925,6 +947,10 @@ function report(d: Draft, fact: Extract<Fact, { type: "RunReported" }>): Outcome
   if (run.cancel_requested_at !== null) return "wrong_state";
   const result = fact.result;
   const handle = run.external_ref == null && isText(fact.external_ref) ? { external_ref: fact.external_ref } : {};
+  if (run.kind === "triage") {
+    d.runState(run, "succeeded", { ...handle, result: normalizeTriageResult(result), head_sha: run.base_sha });
+    return null;
+  }
   if (typeof result === "object" && result !== null && "status" in result && result.status === "blocked" &&
     "reason" in result && isText(result.reason) && (run.kind === "work" || run.kind === "review" || run.kind === "fix")) {
     d.failRun(run, "agent_blocked", true, { ...handle, result });
@@ -1416,7 +1442,8 @@ function granted(d: Draft, fact: Granted): Outcome {
   const w = wantOf(d.view(), d.policy);
   const plan = w.run;
   if (w.need !== fact.kind || w.blocked !== null || plan === null || w.batch_id !== fact.batch_id) return "not_wanted";
-  if (plan.attempt !== fact.attempt || plan.launch_key !== fact.launch_key || plan.parent_run_id !== fact.parent_run_id) {
+  if (plan.attempt !== fact.attempt || plan.launch_key !== fact.launch_key || plan.parent_run_id !== fact.parent_run_id ||
+      plan.gate_attempt_id !== fact.gate_attempt_id) {
     return "not_wanted";
   }
   if (fact.kind === "review" && plan.exclude_host_id === fact.host_id) return "not_wanted";
@@ -1439,6 +1466,7 @@ function granted(d: Draft, fact: Granted): Outcome {
     effort: fact.effort,
     base_sha: plan.base_sha,
     review_pr_number: reviewPr,
+    ...(plan.gate_attempt_id !== undefined && { gate_attempt_id: plan.gate_attempt_id }),
     deadline_at: deadline,
     at: d.now,
   });

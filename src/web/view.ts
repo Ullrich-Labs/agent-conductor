@@ -9,7 +9,7 @@ import type {
 } from "../now/contract.ts";
 import type { Connection, View } from "./client.ts";
 import { renderBrand, renderNav } from "./chrome.ts";
-import { clock, escapeHtml as h, plural, safeHref, span } from "./format.ts";
+import { clock, escapeHtml as h, plural, renderTriageAdvice, safeHref, span } from "./format.ts";
 
 export interface Pending { state: "pending" | "failed"; text: string | null }
 
@@ -180,6 +180,7 @@ export function renderNeed(m: ViewModel, s: NowSnapshot, n: Need, place: Place):
     ${h(n.summary)}${n.pullRequest?.number == null ? "" : n.pullRequest.headSha === null
       ? ` The head of PR #${n.pullRequest.number} is unavailable.`
       : ` PR #${n.pullRequest.number} was observed at ${h(n.pullRequest.headSha)}.`}${stuck}
+    ${n.triage ? `<div><strong>Gate triage</strong>${renderTriageAdvice(n.triage)}</div>` : ""}
     ${failed ? `<p class="err" role="alert">${h(failed.text ?? "The request failed.")}</p>` : ""}
   </div>
   <div class="acts">${opts}</div>
@@ -363,7 +364,7 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
   const openRun = run && OPEN_RUN.has(run.state) ? run : null;
   const happeningExtra: string[] = [];
   if (openRun?.startedAt != null) happeningExtra.push(`Running for <span data-since="${openRun.startedAt}">${span(m.now - openRun.startedAt)}</span>.`);
-  const deadlineAt = openRun?.deadlineAt ?? c.waiting.deadlineAt;
+  const deadlineAt = (openRun?.kind === "triage" ? null : openRun?.deadlineAt) ?? c.waiting.deadlineAt;
   if (deadlineAt != null) happeningExtra.push(`You get an alert at ${clock(deadlineAt, tz)} if it is still open.`);
   if (openRun?.cancelRequestedAt != null) happeningExtra.push(`Cancel asked for at ${clock(openRun.cancelRequestedAt, tz)}.`);
   if (openRun && openRun.nudges > 0) happeningExtra.push(`Reminded ${openRun.nudges === 1 ? "once" : `${openRun.nudges} times`}.`);
@@ -394,6 +395,7 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
     if (r.startedAt !== null) parts.push(`${clock(r.startedAt, tz)}${r.endedAt !== null ? `–${clock(r.endedAt, tz)} (${span(r.endedAt - r.startedAt)})` : ""}`);
     if (r.verdict) parts.push(r.verdict === "approve" ? "approved" : "asked for changes");
     if (r.reviewedSha) parts.push(`reviewed ${r.reviewedSha}`);
+    if (r.triage) parts.push(`head ${r.triage.headSha.slice(0, 12)}`);
     if (r.errorClass) parts.push(`error: ${r.errorClass}`);
     if (r.tokensIn !== null && r.tokensOut !== null) parts.push(`${Math.round(r.tokensIn / 1000)}k in / ${Math.round(r.tokensOut / 1000)}k out`);
     if (r.cost !== null) parts.push(`$${r.cost.toFixed(2)}`);
@@ -401,7 +403,7 @@ export function renderDrawer(m: ViewModel, s: NowSnapshot): string {
       `<li class="${f.fixedByRunId !== null ? "fixed" : ""}"><span class="sev ${f.severity}">${f.severity}</span> ${h(f.title)}${f.location ? ` <span class="mono dim">${h(f.location)}</span>` : ""}${f.fixedByRunId !== null ? ` <span class="dim">fixed by run ${f.fixedByRunId}</span>` : ""}</li>`).join("")}</ul>`;
     const publications = r.reviewPublications?.map(({ kind, text }) =>
       `<li><strong>${kind === "summary" ? "GitHub summary" : "GitHub approval"}</strong> · ${h(text)}</li>`).join("");
-    return `<li class="run"><span class="dot ${RUN_DOT[r.state]}" aria-hidden="true"></span><span>${h(parts.filter(Boolean).join(" · "))}</span>${safeHref(r.agentUrl) ? ` <a class="link" href="${attr(safeHref(r.agentUrl)!)}" target="_blank" rel="noopener">agent thread</a>` : ""}${found}${publications ? `<ul class="findings">${publications}</ul>` : ""}</li>`;
+    return `<li class="run"><span class="dot ${RUN_DOT[r.state]}" aria-hidden="true"></span><span>${h(parts.filter(Boolean).join(" · "))}</span>${safeHref(r.agentUrl) ? ` <a class="link" href="${attr(safeHref(r.agentUrl)!)}" target="_blank" rel="noopener">agent thread</a>` : ""}${r.triage ? renderTriageAdvice(r.triage) : ""}${found}${publications ? `<ul class="findings">${publications}</ul>` : ""}</li>`;
   }).join("");
 
   const deps = c.detail.dependencies.map((d) =>

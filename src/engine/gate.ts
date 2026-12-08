@@ -31,7 +31,7 @@ export type PullRequestState =
 
 export type GateResult =
   | { state: "passed"; attempt_id: number; checked_out_sha: string; full_gate: true }
-  | { state: "failed"; attempt_id: number; checked_out_sha?: string; reason?: string }
+  | { state: "failed"; attempt_id: number; checked_out_sha?: string; reason?: string; failing_tests?: readonly string[]; log_excerpt?: string }
   | { state: "cancelled"; attempt_id: number; checked_out_sha?: string };
 
 export type MergeResult = (

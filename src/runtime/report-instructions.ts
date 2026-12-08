@@ -1,4 +1,5 @@
 import { JSON_BODY_LIMIT } from "../auth/index.ts";
+import { TRIAGE_CATEGORIES } from "../engine/triage.ts";
 import { REPORT_ITEM_LIMIT, REPORT_VERSION, type AgentReportRole } from "./report-schema.ts";
 
 const DONE_RESULT = {
@@ -7,6 +8,9 @@ const DONE_RESULT = {
 (an array of up to ${REPORT_ITEM_LIMIT} items with severity blocker, major, minor, or nit, a title, and optional location).
 Each title or location is at most 512 UTF-8 bytes.`,
   fix: `After pushing the commit to the head branch of the card’s pull request, set result to head_sha (full pushed commit hash) and addressed (up to ${REPORT_ITEM_LIMIT} distinct finding IDs supplied in the task). Report blocked if you cannot publish.`,
+  triage: `Set result to category (one of ${TRIAGE_CATEGORIES.join(", ")}), confidence (high, medium or low),
+reason and next_step (each one line, at most 400 UTF-8 bytes). Only high confidence can support a classification. Use unknown when the evidence is inconclusive.
+Describe the next step for the owner without performing it.`,
 } satisfies Record<AgentReportRole, string>;
 
 export const REPORT_COMMAND = `import {readFileSync} from "node:fs";
@@ -41,7 +45,8 @@ Replace the report_id placeholder with a lowercase UUID v4, for example from cry
 For done, ${DONE_RESULT[run.role]}
 If blocked, set status to "blocked" and result to {"reason":"short explanation"} of at most 2048 UTF-8 bytes.
 Use only these fields. The body can be at most ${JSON_BODY_LIMIT} UTF-8 bytes. Use a single line for the summary, reason, and titles.
-Save the JSON outside the checkout and set REPORT_FILE to its path. Use the appended report command.
+${run.role === "triage" ? "Supply the JSON on stdin to the appended report command."
+    : "Save the JSON outside the checkout and set REPORT_FILE to its path. Use the appended report command."}
 HTTP 204 confirms receipt. On HTTP 400, fix the report and submit it again.
 On HTTP 401, 403, 409, or 410, stop sending. On HTTP 5xx or an unclear reply, retry with the same report and report_id.`;
 }

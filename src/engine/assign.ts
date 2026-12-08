@@ -2,7 +2,7 @@
 // wants that can never be placed and the running batches that are stuck (section 7).
 
 import type {
-  AgentKind,
+  DispatchKind,
   AssignResult,
   BatchLoad,
   BatchStuck,
@@ -16,17 +16,17 @@ import type {
   Want,
 } from "./types.ts";
 
-const PRIORITY: Record<AgentKind, number> = { fix: 0, review: 1, work: 2 };
-const ROLE: Record<AgentKind, SlotRole> = { work: "worker", fix: "worker", review: "reviewer" };
+const PRIORITY: Record<DispatchKind, number> = { fix: 0, review: 1, work: 2, triage: 3 };
+const ROLE: Record<DispatchKind, SlotRole> = { work: "worker", fix: "worker", review: "reviewer", triage: "reviewer" };
 
-function isRunKind(need: Want["need"]): need is AgentKind {
-  return need === "work" || need === "review" || need === "fix";
+function isRunKind(need: Want["need"]): need is DispatchKind {
+  return need === "work" || need === "review" || need === "fix" || need === "triage";
 }
 
-/** Order when wants compete: fix, review, work; then batch position, order key, card id. */
+/** Order when wants compete: fix, review, work, triage; then batch position, order key, card id. */
 export function compareWants(a: Want, b: Want): number {
-  const pa = isRunKind(a.need) ? PRIORITY[a.need] : 3;
-  const pb = isRunKind(b.need) ? PRIORITY[b.need] : 3;
+  const pa = isRunKind(a.need) ? PRIORITY[a.need] : 4;
+  const pb = isRunKind(b.need) ? PRIORITY[b.need] : 4;
   return (
     pa - pb ||
     (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) ||
@@ -37,7 +37,7 @@ export function compareWants(a: Want, b: Want): number {
   );
 }
 
-function availableRoleSlots(slots: readonly SlotInfo[], kind: AgentKind): SlotInfo[] {
+function availableRoleSlots(slots: readonly SlotInfo[], kind: DispatchKind): SlotInfo[] {
   return slots.filter((slot) => slot.role === ROLE[kind] && slot.host_enabled);
 }
 
@@ -112,7 +112,7 @@ export function assign(
     const roleSlots = availableRoleSlots(slotList, kind);
     const exclude = kind === "review" ? plan.exclude_host_id : null;
     const issue = placementIssue(roleSlots, exclude);
-    if (issue !== null) {
+    if (kind !== "triage" && issue !== null) {
       impossible.push({ type: "CannotPlace", card_id: cardId, kind, reason: issue });
       impossibleBatches.add(batch.id);
       continue;
@@ -129,6 +129,10 @@ export function assign(
     const free = roleSlots.filter(
       (s) => !busy.has(s.id) && s.host_id !== exclude && (agentHost === null || s.host_id === agentHost),
     );
+    if (kind === "triage" && (free.length < 2 || used.get(batch.id)! + 1 >= batch.parallel_limit)) {
+      waits.push({ card_id: cardId, reason: "owner_decision", on: "owner" });
+      continue;
+    }
     if (free.length === 0) {
       const excludedFree = exclude !== null && roleSlots.some((s) => !busy.has(s.id) && s.host_id === exclude);
       const reason: WaitReason =
@@ -140,13 +144,14 @@ export function assign(
     busy.add(slot.id);
     used.set(batch.id, used.get(batch.id)! + 1);
     grantedBatches.add(batch.id);
-    const route = policyFor(cardId).routing[kind];
+    const route = policyFor(cardId).routing[kind === "triage" ? "review" : kind];
     const { launch_key } = plan;
     grants.push({
       type: "Granted",
       card_id: cardId,
       batch_id: batch.id,
       kind,
+      ...(plan.gate_attempt_id !== undefined && { gate_attempt_id: plan.gate_attempt_id }),
       attempt: plan.attempt,
       launch_key,
       parent_run_id: plan.parent_run_id,

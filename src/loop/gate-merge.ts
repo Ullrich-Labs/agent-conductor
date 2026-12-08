@@ -6,6 +6,7 @@ import {
   gateOutcome, hasReportedMerge, sameCandidate, sameTarget, validGitHubSha, validTarget,
   type GateAttempt, type GateResult, type MergeCandidate, type MergeResult, type MergeTarget, type PullHeadObservation, type PullRequestState,
 } from "../engine/gate.ts";
+import { gateFailureEvidence, safeGateReason } from "../triage-evidence.ts";
 import { NEED_OPTIONS } from "../engine/policy.ts";
 import type { AssignResult, CardInfo, Fact, PipelineEvent, ProcessingFailed, View, Want } from "../engine/types.ts";
 import { callPort, type PortCall } from "./call.ts";
@@ -519,7 +520,23 @@ export class GateMergeLoop {
     const attempt = db.one<GateAttempt>(this.#db, "SELECT * FROM gate_attempt WHERE id = :id", { id });
     if (!attempt) return;
     const outcome = gateOutcome(attempt, result, at);
-    if (outcome) this.#recordGateOutcome(attempt, outcome, at, result.state === "failed" ? result.reason : undefined);
+    if (!outcome) return;
+    const failure = result.state === "failed" ? result : undefined;
+    const reason = safeGateReason(failure?.reason);
+    this.#recordGateOutcome(attempt, outcome, at, reason);
+    if (outcome !== "failed" || !failure) return;
+
+    const { log_excerpt = "", failing_tests } = failure.checked_out_sha === attempt.candidate_sha ? failure : {};
+    const excerpt = log_excerpt.length <= 16_384 ? log_excerpt : "";
+    const evidence = gateFailureEvidence(excerpt, failing_tests);
+    const priorAttempts = db.all<{ candidate_sha: string; outcome: string }>(this.#db, `SELECT candidate_sha, coalesce(failure, state) AS outcome
+      FROM gate_attempt WHERE card_id = :cardId AND pr_number = :pr AND head_sha = :head AND id < :id AND state <> 'running'
+      ORDER BY id DESC LIMIT 3`, { cardId: attempt.card_id, pr: attempt.pr_number, head: attempt.head_sha, id });
+    db.run(this.#db, `INSERT INTO gate_triage (gate_attempt_id, evidence) VALUES (:id, :evidence)`, {
+      id, evidence: JSON.stringify({ head_sha: attempt.head_sha, base_sha: attempt.base_sha,
+        candidate_sha: attempt.candidate_sha, reason: reason ?? "The runner ended without a confirmed full gate pass.",
+        ...evidence, prior_attempts: priorAttempts }),
+    });
   }
 
   #recordGateOutcome(attempt: GateAttempt, outcome: "passed" | "failed" | "timed_out" | "interrupted",

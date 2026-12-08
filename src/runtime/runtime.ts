@@ -18,6 +18,8 @@ export interface RuntimeStart {
     readonly name: string;
     readonly options?: Readonly<Record<string, string | boolean>>;
   };
+  /** Use a private, empty working directory and the scoped report relay. */
+  readonly reportOnly?: true;
   readonly worktree?: { readonly base: string; readonly branch?: string };
   /** Start a new logical run in an existing thread, for example for a fix round. */
   readonly resume?: RuntimeHandle;

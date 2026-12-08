@@ -1,5 +1,6 @@
 import { cardLinkHref } from "../card-link.ts";
 import { all, isOpenRunState, listActivity, type CardSize, type Db, type EventRow, type OutboxRow, type RunRow } from "../db/index.ts";
+import { triageAdvice } from "../db/gate.ts";
 import { assign, NEED_OPTIONS, want, type NeedInfo, type Policy, type WaitReason } from "../engine/index.ts";
 import { allowedFixRounds, canReleaseHold, decisionHeadAvailable, decisionPullRequest, mergeTrainBlocker, publicationReviewHead } from "../engine/want.ts";
 import { ACTIVITY_LIMIT } from "../now/apply.ts";
@@ -79,7 +80,7 @@ function runFact(run: RunRow, slot: number | null, findings: WRun["findings"],
     verdict: result?.verdict === "approve" || result?.verdict === "changes" ? result.verdict : null,
     reviewedSha: typeof result?.reviewed_sha === "string" && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(result.reviewed_sha)
       ? result.reviewed_sha : null,
-    reviewPublications,
+    reviewPublications, triage: triageAdvice(run),
     agentUrl: link && run.runtime !== null && run.external_ref !== null ? cardLinkHref(link(run.runtime, run.external_ref)) : null,
     tokensIn: run.tokens_in, tokensOut: run.tokens_out, cost: run.cost, findings,
   };
@@ -157,6 +158,9 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
     (cardId) => perProject.get(cardsById.get(cardId)!.project_id)!);
   const schedulerWaits = new Map(schedule.waits.map((w) => [w.card_id, w.reason]));
   const wantsByCard = new Map(wants.map((request) => [request.card_id, request]));
+  const currentTriage = new Map(all<{ card_id: number; run_id: number }>(db, `
+    SELECT g.card_id, t.run_id FROM gate_triage t JOIN gate_attempt g ON g.id = t.gate_attempt_id
+    WHERE g.invalidated_at IS NULL AND t.run_id IS NOT NULL`).map(({ card_id, run_id }) => [card_id, run_id]));
   const needIsOpen = (n: NeedInfo) => n.resolved_at === null && n.acknowledged_at == null && Object.hasOwn(NEED_OPTIONS, n.kind);
 
   return assembleNeutral({
@@ -182,8 +186,8 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
       const runs = rows.runsByCard.get(card.id) ?? [];
       const blockerId = reason === "merge_train" ? mergeTrainBlocker(view) : undefined;
       const blocker = blockerId === undefined ? undefined : cardsById.get(blockerId);
-      const blockerRun = blocker && rows.runsByCard.get(blocker.id)?.find((run) => isOpenRunState(run.state));
-      const waitDeadlineAt = runs.find((run) => isOpenRunState(run.state))?.deadline_at ??
+      const blockerRun = blocker && rows.runsByCard.get(blocker.id)?.find((run) => run.kind !== "triage" && isOpenRunState(run.state));
+      const waitDeadlineAt = runs.find((run) => run.kind !== "triage" && isOpenRunState(run.state))?.deadline_at ??
         card.publication_deadline_at ?? rows.deadlines.get(card.id) ?? (blocker &&
         (rows.deadlines.get(blocker.id) ?? blockerRun?.deadline_at ?? blocker.publication_deadline_at ?? undefined));
       return {
@@ -229,12 +233,15 @@ export function readNow(db: Db, rows: ReturnType<typeof readBoardRows>, state: P
       if (n.kind === "ready_to_merge" && options.length === 0 && view?.card?.pr_number != null) {
         options.push("view_pull_request");
       }
+      const triageRunId = n.kind === "gate_failed" ? currentTriage.get(n.card_id!) : undefined;
+      const triageRun = triageRunId === undefined ? undefined : rows.runsByCard.get(n.card_id!)?.find((r) => r.id === triageRunId);
       const pullRequest = view && n.options.map((option) => decisionPullRequest(view, n.kind, option)).find((target) => target !== undefined);
       return {
         id: n.id, kind: n.kind, cardId: n.card_id, batchId: n.batch_id, openedAt: n.opened_at,
         summary: startReported ? "A report confirms this run started. Its worker may still be running."
           : n.reason,
         pullRequest,
+        triage: triageRun && triageAdvice(triageRun),
         options,
         optionLabels: n.kind === "run_overdue" ? { wait_longer: "Wait longer" } : undefined,
       };

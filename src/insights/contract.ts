@@ -2,6 +2,7 @@ import type { BatchState } from "../db/enums.ts";
 import type { summarizeActivity } from "./activity.ts";
 import type { BatchForecast, scoreBatchForecast } from "./forecast.ts";
 import type { ReportWeek } from "./report-week.ts";
+import type { TriageAdvice } from "../now/contract.ts";
 import type { RoutingDecision, RoutingRole } from "./routing.ts";
 
 interface RoutingPreviewRoute {
@@ -55,6 +56,8 @@ export interface InsightsSnapshot {
   activity: ReturnType<typeof summarizeActivity>;
   minimumSamples: number;
   batches: BatchInsight[];
+  triageCounts: { completed: number; unknown: number };
+  triage: (TriageAdvice & { cardTitle: string; project: string; finishedAt: number })[];
   routing: {
     batches: RoutingBatchPreview[];
     choiceAccepted: boolean;

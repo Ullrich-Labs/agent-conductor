@@ -73,6 +73,7 @@ export function readRoutingPreview(
     const card = getCard(db, request.card_id!)!;
     const plan = request.run;
     const role = plan.kind;
+    if (role === "triage") continue;
     const roleSlots = slots.filter((slot) => slot.role === (role === "review" ? "reviewer" : "worker"));
     const healthySlots = roleSlots.map((slot) => health.get(slot.host_id) === "online"
       ? slot : { ...slot, run_id: slot.run_id ?? -1 });

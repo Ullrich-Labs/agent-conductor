@@ -9,16 +9,18 @@ import test, { after, type TestContext } from "node:test";
 import * as db from "../src/db/index.ts";
 import { reserveQueuePublicId } from "../src/db/queue-public-correlation.ts";
 import { updateCardTaskPullRequest, updateProjectTaskCursor } from "../src/db/task-source.ts";
+import { defaultPolicy } from "../src/engine/policy.ts";
 import { gateOutcome, type GateAttempt, type GateResult, type MergeCandidate } from "../src/engine/gate.ts";
 import { EngineLoop, type Alert, type Clock, type GateRunner, type GitHubAdmission, type LoopOptions, type Notifier } from "../src/loop/index.ts";
 import { buildSchedule, trainPrerequisiteProgress } from "../src/loop/view.ts";
 import type { NowSnapshot } from "../src/now/contract.ts";
 import { personalizeSnapshot } from "../src/now/projection.ts";
-import { FakeAgentRuntime } from "../src/runtime/fake.ts";
+import type { InsightsSnapshot } from "../src/insights/contract.ts";
+import { createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, RuntimeError, T3CodeRuntime, type RuntimeStart } from "../src/runtime/index.ts";
 import { createQueueAdmission, createQueueAdmissionForFixture as createFixtureQueue, createRestAdmission,
   createRestAdmissionForFixture, type MergeQueueChecks } from "../src/pipeline/github-admission.ts";
 import { createApp } from "../src/server/app.ts";
-import { readBoardRows } from "../src/server/board-rows.ts";
+import { readBoardRows, readPolicy } from "../src/server/board-rows.ts";
 import { decide } from "../src/server/now-commands.ts";
 import { readNow } from "../src/server/now-view.ts";
 import { CONNECTIONS } from "../src/server/settings-data.ts";
@@ -154,6 +156,8 @@ function setup(t: TestContext, opts: {
   checkpoint?: LoopOptions["checkpoint"];
   notifier?: LoopOptions["notifier"];
   runtime?: LoopOptions["runtime"];
+  reporting?: LoopOptions["reporting"];
+  policy?: LoopOptions["policy"];
   reviewPublication?: LoopOptions["reviewPublication"];
   taskSource?: LoopOptions["taskSource"] | ((conn: db.Db) => LoopOptions["taskSource"]);
 } = {}) {
@@ -180,7 +184,7 @@ function setup(t: TestContext, opts: {
     const taskSource = typeof opts.taskSource === "function" ? opts.taskSource(conn) : opts.taskSource;
     return { clock, runtime: opts.runtime ?? new FakeAgentRuntime(), retryBaseMs: 10, safetyIntervalMs: opts.safetyIntervalMs ?? 1_000,
       portTimeoutMs: 100, corePipeline: withPipeline ? { github: opts.admission ?? github, runner, gateTimeoutMs: 90, waitTimeoutMs: opts.waitTimeoutMs ?? 50 } : undefined,
-      checkpoint: opts.checkpoint, notifier: opts.notifier, taskSource, reviewPublication: opts.reviewPublication,
+      checkpoint: opts.checkpoint, notifier: opts.notifier, taskSource, reviewPublication: opts.reviewPublication, reporting: opts.reporting, policy: opts.policy,
       onError: (error) => { errors.push(error); },
     };
   }
@@ -234,6 +238,244 @@ function setup(t: TestContext, opts: {
       assert.equal(loop.accept({ type: "OwnerDecision", need_id: need.id, option, user_id: user, pull_request }).reason, "applied");
     },
   };
+}
+
+test("failed gate dispatches fresh bounded triage through the report and read APIs", async (t) => {
+  const requests: RuntimeStart[] = [];
+  const transport = new FakeT3CodeTransport();
+  const ensureRun = transport.ensureRun.bind(transport);
+  transport.ensureRun = (request) => {
+    requests.push(request);
+    return ensureRun(request);
+  };
+  const f = setup(t, { runtime: new T3CodeRuntime(transport, () => undefined), parallelLimit: 2 });
+  const host = db.insertHost(f.conn, { name: "Agent host" }, f.clock.now(), null);
+  const worker = db.addSlot(f.conn, host, "worker", f.clock.now(), null);
+  const operator = session(f.conn, "triage-operator", "operator", f.clock.now());
+  const reports = createAgentReports(f.conn, Buffer.alloc(32, 91), f.clock.now);
+  const app = createApp(f.conn, {
+    origins: [ORIGIN], now: f.clock.now, bearerPost: reports.route,
+    engine: { ...f.engineOptions(), reporting: { url: ORIGIN + REPORT_PATH, credential: reports.bridgeCredential } },
+  });
+  t.after(() => app.close());
+  f.approve(1);
+  await app.start();
+  await drain();
+  const attempt = f.runner.jobs[0]!.attempt;
+  const syntheticToken = "ghp_" + "a".repeat(36);
+  const privatePath = ["", "home", "sample", "checkout"].join("/");
+  const excerpt = [
+    "not ok 1 - loads the stored card", "AssertionError: expected a card", syntheticToken, privatePath,
+    "APP_SECRET=" + "short-value", "x".repeat(900),
+  ].join("\n");
+  f.runner.jobs[0]!.finish({
+    state: "failed", attempt_id: attempt.id, checked_out_sha: attempt.candidate_sha, log_excerpt: excerpt,
+    failing_tests: ["loads the stored card", syntheticToken, privatePath],
+  });
+  await drain();
+  assert.equal(requests.length, 0, "a free worker slot cannot grant triage");
+  assert.equal(db.listOpenLeases(f.conn).some((lease) => lease.host_slot_id === worker), false);
+  const initial = (await dispatch(app.handler, "/api/now", operator)).json<NowSnapshot>();
+  const need = initial.needs.find((entry) => entry.kind === "gate_failed")!;
+  assert.ok(need.options.some((option) => option.id === "retry_gate" && option.enabled));
+
+  const reviewer = db.addSlot(f.conn, host, "reviewer", f.clock.now(), null);
+  await f.tick(1_000);
+  assert.equal(requests.length, 0, "leave the last reviewer slot free");
+  db.addSlot(f.conn, host, "reviewer", f.clock.now(), null);
+  await f.tick(1_000);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]?.resume, undefined);
+  assert.equal(requests[0]?.worktree, undefined);
+  assert.equal(requests[0]?.reportOnly, true);
+  assert.match(requests[0]!.prompt, new RegExp(H1));
+  assert.match(requests[0]!.prompt, /loads the stored card/);
+  assert.match(requests[0]!.prompt, /AssertionError: expected a card/);
+  for (const value of [syntheticToken, privatePath, "short-value", "x".repeat(801), requests[0]!.reporting!.token]) {
+    assert.ok(!requests[0]!.prompt.includes(value));
+  }
+  assert.equal(db.listOpenLeases(f.conn)[0]?.host_slot_id, reviewer);
+
+  async function report(request: RuntimeStart, result: unknown) {
+    const run = db.getRunByLaunchKey(f.conn, request.launchKey)!;
+    const { launch_key } = run;
+    const body = { version: 1, report_id: randomUUID(), run_id: run.id, card_id: 1,
+      launch_key, role: "triage", status: "done", result };
+    const send = () => dispatch(app.handler, REPORT_PATH, {
+      method: "POST", body, headers: { authorization: "Bearer " + request.reporting!.token }, sendOrigin: false,
+    });
+    assert.equal((await send()).statusCode, 204);
+    await drain();
+    return run.id;
+  }
+
+  const advice = { category: "change_defect", confidence: "high", reason: "The card assertion failed.", next_step: "Inspect the card lookup." };
+  const firstRun = await report(requests[0]!, advice);
+  assert.equal(db.getRun(f.conn, firstRun)?.state, "succeeded");
+  assert.equal(db.getOpenLease(f.conn, firstRun), undefined);
+  assert.deepEqual(JSON.parse(db.getRun(f.conn, firstRun)!.result!), advice);
+  const now = (await dispatch(app.handler, "/api/now", operator)).json<NowSnapshot>();
+  assert.equal(now.needs.find((entry) => entry.id === need.id)?.triage?.category, "change_defect");
+  assert.equal(now.cards[0]?.detail.runs.find((run) => run.id === firstRun)?.triage?.headSha, H1);
+  assert.equal(f.stage(), "gate");
+  assert.equal(f.runner.jobs.length, 1);
+  assert.equal(f.github.calls.length, 0);
+
+  const retry = await dispatch(app.handler, `/api/needs/${need.id}/decide`, {
+    ...operator, method: "POST", body: { optionId: "retry_gate" },
+  });
+  assert.equal(retry.statusCode, 202);
+  await f.tick();
+  f.runner.fail(1);
+  await drain();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1]?.resume, undefined);
+  assert.notEqual(requests[1]?.launchKey, requests[0]?.launchKey);
+  assert.match(requests[1]!.prompt, /"prior_attempts":\[\{"candidate_sha":/);
+  const secondRun = await report(requests[1]!, { category: "unlisted", raw: syntheticToken });
+  assert.notEqual(db.getRun(f.conn, secondRun)?.external_ref, db.getRun(f.conn, firstRun)?.external_ref);
+  assert.equal(JSON.parse(db.getRun(f.conn, secondRun)!.result!).category, "unknown");
+  assert.ok(!db.getRun(f.conn, secondRun)!.result!.includes(syntheticToken));
+  const insights = (await dispatch(app.handler, "/api/insights", operator)).json<InsightsSnapshot>();
+  assert.deepEqual(insights.triage.map(({ category }) => category), ["unknown", "change_defect"]);
+  assert.deepEqual(insights.triageCounts, { completed: 2, unknown: 1 });
+  await f.tick(1_000);
+  assert.equal(requests.length, 2, "one run per failure survives subsequent scheduling ticks");
+  assert.equal(f.github.calls.length, 0);
+  assert.deepEqual(f.errors, []);
+  await app.close();
+});
+
+test("retrying a gate cancels its outstanding advice without waiting for a report", async (t) => {
+  const runtime = new FakeAgentRuntime();
+  const f = setup(t, { runtime, cards: 2, parallelLimit: 2,
+    reporting: { url: ORIGIN + REPORT_PATH, credential: () => "fixture" } });
+  const host = db.insertHost(f.conn, { name: "Agent host" }, f.clock.now(), null);
+  db.addSlot(f.conn, host, "reviewer", f.clock.now(), null);
+  db.addSlot(f.conn, host, "reviewer", f.clock.now(), null);
+  db.addSlot(f.conn, host, "reviewer", f.clock.now(), null);
+  f.approve(1);
+  await f.start();
+  f.runner.fail(0);
+  await drain();
+  const [review] = db.listOpenRuns(f.conn);
+  assert.equal(review?.card_id, 2, "triage leaves the last batch seat free even with two free reviewer slots");
+  const reviewKey = review!.launch_key;
+  assert.equal(f.loop.accept({ type: "RunReported", card_id: 2, launch_key: reviewKey,
+    result: { verdict: "changes", reviewed_sha: H2, findings: [] } }).reason, "applied");
+  await drain();
+  const triage = db.listOpenRuns(f.conn).find((run) => run.kind === "triage")!;
+  assert.ok(triage);
+  await f.restart();
+  assert.equal(db.listOpenRuns(f.conn).find((run) => run.kind === "triage")?.id, triage.id);
+  assert.equal(runtime.starts, 2);
+  f.decide("gate_failed", "retry_gate");
+  await f.tick();
+  assert.equal(f.runner.jobs.length, 2);
+  assert.equal(db.getRun(f.conn, triage.id)?.state, "cancelled");
+  const triageKey = triage.launch_key;
+  assert.equal(f.loop.accept({ type: "RunReported", card_id: 1, launch_key: triageKey,
+    result: { category: "environment", confidence: "high", reason: "Old result", next_step: "Check environment" } }).reason, "late");
+  assert.equal(f.github.calls.length, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test("Retry gate proceeds through a lost triage start and unconfirmed cancellation", async (t) => {
+  let lookupUnavailable = true;
+  let stopUnconfirmed = true;
+  const runtime = new FakeAgentRuntime();
+  const list = runtime.list.bind(runtime);
+  const cancel = runtime.cancel.bind(runtime);
+  runtime.list = (launch) => lookupUnavailable ? Promise.reject(new RuntimeError("unclear")) : list(launch);
+  runtime.cancel = (handle) => stopUnconfirmed
+    ? Promise.resolve({ workerProcess: "unchecked", backgroundProcesses: "unchecked" }) : cancel(handle);
+  const f = setup(t, { runtime, safetyIntervalMs: 10,
+    reporting: { url: ORIGIN + REPORT_PATH, credential: () => "fixture" },
+    policy(id) {
+      const policy = defaultPolicy(id);
+      return { ...policy, deadlines: { ...policy.deadlines, unknown: 30, cancel: 20 } };
+    },
+  });
+  const host = db.insertHost(f.conn, { name: "Agent host" }, f.clock.now(), null);
+  for (let i = 0; i < 2; i++) db.addSlot(f.conn, host, "reviewer", f.clock.now(), null);
+  f.approve(1);
+  await f.start();
+  runtime.failNextStart("lost-reply");
+  f.runner.fail(0);
+  await drain();
+  const [triage] = db.listOpenRuns(f.conn);
+  assert.equal(triage?.state, "unknown");
+  await f.tick(30);
+  assert.ok(db.getRun(f.conn, triage!.id)?.cancel_requested_at);
+  assert.ok(db.getOpenLease(f.conn, triage!.id));
+  assert.deepEqual(db.listOpenNeedsOwner(f.conn).map((need) => need.kind), ["gate_failed"]);
+
+  f.decide("gate_failed", "retry_gate");
+  await f.tick();
+  assert.equal(f.runner.jobs.length, 2);
+  assert.equal(db.getCard(f.conn, 1)?.hold, "none");
+  assert.ok(db.getOpenLease(f.conn, triage!.id));
+  lookupUnavailable = false;
+  for (let i = 0; i < 4; i++) await f.tick();
+  assert.equal(db.getRun(f.conn, triage!.id)?.error_class, "cancel_unconfirmed");
+  assert.ok(db.getOpenLease(f.conn, triage!.id));
+  assert.deepEqual(db.listOpenNeedsOwner(f.conn), []);
+  assert.equal(db.getCard(f.conn, 1)?.hold, "none");
+  stopUnconfirmed = false;
+  for (let i = 0; i < 3; i++) await f.tick();
+  assert.equal(db.getRun(f.conn, triage!.id)?.state, "cancelled");
+  assert.equal(db.getOpenLease(f.conn, triage!.id), undefined);
+  assert.equal(runtime.starts, 1);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a base move invalidates a failed gate and cancels its triage", async (t) => {
+  const f = setup(t, { reporting: { url: ORIGIN + REPORT_PATH, credential: () => "fixture" } });
+  const host = db.insertHost(f.conn, { name: "Agent host" }, f.clock.now(), null);
+  for (let i = 0; i < 2; i++) db.addSlot(f.conn, host, "reviewer", f.clock.now(), null);
+  f.approve(1);
+  await f.start();
+  f.runner.fail(0);
+  await drain();
+  const [triage] = db.listOpenRuns(f.conn);
+  assert.equal(triage?.kind, "triage");
+  f.github.bases.set("main", B2);
+  await f.tick();
+  assert.ok(f.attempts()[0]?.invalidated_at);
+  assert.equal(f.attempts()[1]?.base_sha, B2);
+  assert.equal(f.runner.jobs.length, 2);
+  assert.equal(db.getRun(f.conn, triage!.id)?.state, "cancelled");
+  assert.equal(db.getOpenLease(f.conn, triage!.id), undefined);
+  assert.equal(db.getCard(f.conn, 1)?.hold, "none");
+  assert.deepEqual(f.errors, []);
+});
+
+for (const point of ["before_claim", "claim_committed"] as const) {
+  test(`disabling triage at ${point} stops dispatch and releases the unused lease`, async (t) => {
+    const runtime = new FakeAgentRuntime();
+    const f = setup(t, { runtime, reporting: { url: ORIGIN + REPORT_PATH, credential: () => "fixture" },
+      policy: () => readPolicy(conn),
+      checkpoint(step, row) {
+        if (step === point && row.kind === "launch" && db.getRun(conn, row.run_id!)?.kind === "triage") {
+          db.setSetting(conn, "policy.gate_triage", false, 1_000, null);
+        }
+      },
+    });
+    const conn: db.Db = f.conn;
+    const host = db.insertHost(conn, { name: "Agent host" }, f.clock.now(), null);
+    for (let i = 0; i < 2; i++) db.addSlot(conn, host, "reviewer", f.clock.now(), null);
+    f.approve(1);
+    await f.start();
+    f.runner.fail(0);
+    await drain();
+    const triage = db.listCardRuns(conn, 1).find((run) => run.kind === "triage");
+    assert.ok(triage, "the scheduler reserved triage before the setting changed");
+    assert.ok(triage.state === "cancelled" || triage.state === "failed");
+    assert.equal(runtime.starts, 0);
+    assert.deepEqual(db.listOpenLeases(conn), []);
+    assert.deepEqual(db.listOpenNeedsOwner(conn).map((need) => need.kind), ["gate_failed"]);
+    assert.deepEqual(f.errors, []);
+  });
 }
 
 test("G1 records full gate evidence and sends only after a pass on the exact candidate", async (t) => {
