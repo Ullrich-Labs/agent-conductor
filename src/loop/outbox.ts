@@ -43,6 +43,8 @@ export interface OutboxOptions {
   checkpoint?: (step: Checkpoint, row: db.OutboxRow) => void;
 }
 
+const REMINDER_MESSAGE = "Send the terminal report for this run to the app.";
+
 type StartAction = { kind: "start"; run: db.RunRow; request: RuntimeStart };
 type ApprovalAction = { kind: "review_approval"; repo: string; pull: number; commit: string; cardId: number };
 type Action = StartAction
@@ -433,7 +435,7 @@ export class Outbox {
           return { state: "sent", value: await runtime.start(action.run, this.#startRequest(action)) };
         }
         case "nudge": {
-          await runtime.send(action.run, "Send the terminal report for this run to the app.", marker, this.#reportingFor(action.run.id));
+          await runtime.send(action.run, REMINDER_MESSAGE, marker, this.#reportingFor(action.run.id));
           break;
         }
         case "cancel":
@@ -740,7 +742,13 @@ export class Outbox {
         });
         return found === undefined ? { state: "not_found" } : { state: "found", value: found };
       }
-      return await runtime.wasSent(action.run, marker) ? { state: "found", value: undefined } : { state: "not_found" };
+      const sent = await runtime.wasSent(action.run, marker).catch(async (error) => {
+        if (!(error instanceof RuntimeError) || error.kind !== "unclear" ||
+            !stillNeeded(db.getRun(this.#options.db, action.run.id), action)) throw error;
+        if (!await runtime.recoverPendingReminder(action.run, REMINDER_MESSAGE, marker, this.#reportingFor(action.run.id))) throw error;
+        return true;
+      });
+      return sent ? { state: "found", value: undefined } : { state: "not_found" };
     } catch (error) {
       if (action.kind === "alert") return { state: "unavailable" };
       if (isStart(action)) {

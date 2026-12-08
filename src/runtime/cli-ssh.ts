@@ -7,7 +7,7 @@ import {
   type RuntimeRoutingSettings, type RuntimeStart, type RuntimeStartResult, type RuntimeStatus, type RuntimeStatusCheck,
 } from "./runtime.ts";
 
-interface CliCommand {
+export interface CliCommand {
   readonly executable: "claude" | "codex";
   /** The runner substitutes the journaled session ID, checked as an opaque UUID, for null. */
   readonly args: readonly (string | null)[];
@@ -18,8 +18,8 @@ interface CliCommand {
 
 type CliPermissionMode = "plan" | "acceptEdits" | "read-only" | "workspace-write";
 type VerifiedProfile = CliProfile & { readonly speed: "standard" };
-type CliEffectiveProfile = VerifiedProfile & { readonly permissionMode: CliPermissionMode };
-type DispatchEvidence = { readonly dedupeKey: string;
+export type CliEffectiveProfile = VerifiedProfile & { readonly permissionMode: CliPermissionMode };
+export type DispatchEvidence = { readonly dedupeKey: string;
   readonly effective: Omit<CliEffectiveProfile, "speed"> & { readonly speed: "standard" | "fast" } };
 
 export interface CliRuntimeContext {
@@ -43,7 +43,7 @@ export type CliSshRequest =
     readonly command: CliCommand;
   } & CliStartTarget)
   | { readonly operation: "lookup" | "status" | "cancel"; readonly handle: RuntimeHandle }
-  | { readonly operation: "send"; readonly handle: RuntimeHandle; readonly dedupeKey: string; readonly command: CliCommand }
+  | { readonly operation: "send" | "recover-reminder"; readonly handle: RuntimeHandle; readonly dedupeKey: string; readonly command: CliCommand }
   | { readonly operation: "was-sent"; readonly handle: RuntimeHandle; readonly dedupeKey: string }
   | { readonly operation: "enable-relay"; readonly handle: RuntimeHandle; readonly dedupeKey: string };
 
@@ -55,14 +55,14 @@ export interface CliSshRun extends RuntimeHandle {
 
 export type CliSshReply = { readonly identity: string } & (
   | { readonly kind: "ready"; readonly effective: CliProfile & { readonly speed: "standard" }; readonly cancelConfirmation: boolean }
-  | { readonly kind: "run"; readonly run: CliSshRun; readonly dispatch?: DispatchEvidence }
+  | { readonly kind: "run"; readonly run: CliSshRun; readonly dispatch?: DispatchEvidence; readonly currentDispatch?: DispatchEvidence | null }
   | { readonly kind: "absent"; readonly reference: string; readonly dedupeKey?: string }
   | { readonly kind: "sent"; readonly reference: string; readonly dedupeKey: string; readonly dispatch: DispatchEvidence }
   | { readonly kind: "relay-open" | "relay-closed"; readonly reference: string; readonly dedupeKey: string }
-  | { readonly kind: "not-pending"; readonly reference: string }
+  | { readonly kind: "not-pending"; readonly reference: string; readonly dedupeKey?: string }
   | { readonly kind: "unclear" }
   | { readonly kind: "refused" | "permanent" | "resume-unavailable"; readonly reference: string;
-    readonly dedupeKey?: string; readonly retained?: boolean }
+    readonly dedupeKey?: string; readonly retained?: boolean; readonly reason?: "codex-session-provisioner-required" }
 );
 
 /** The transport verifies the SSH host key and runner identity before dispatch.
@@ -73,14 +73,14 @@ export interface CliSshTransport {
 }
 
 const TERMINAL = new Set(["idle", "errored", "gone"]);
-const KEY = /^[\w:.-]{1,240}$/;
+export const CLI_LAUNCH_KEY = /^[\w:.-]{1,240}$/;
 const REPORT_RELAY = 'agent-report < "$REPORT_FILE"';
 
 function hash(values: readonly string[]): string {
   return createHash("sha256").update(JSON.stringify(values)).digest("hex");
 }
 
-function safeRef(ref: string): boolean {
+export function safeCliRef(ref: string): boolean {
   return Boolean(ref) && Buffer.byteLength(ref) <= 1024 && !ref.startsWith("-") &&
     !ref.endsWith(".") && !ref.includes("..") && !ref.includes("@{") && ref !== "@" &&
     !ref.includes("[") && !/[\s\p{Cc}~^:?*\\]/u.test(ref) &&
@@ -96,7 +96,7 @@ function profileMatches(model: NonNullable<RuntimeStart["model"]>, profile: CliP
       (profile.provider === "codex" && option === "serviceTier" && value === "default"));
 }
 
-function verifiedProfile(evidence: unknown, profile: CliProfile | CliEffectiveProfile): evidence is VerifiedProfile {
+export function verifiedCliProfile(evidence: unknown, profile: CliProfile | CliEffectiveProfile): evidence is VerifiedProfile {
   const actual = cliRecord(evidence);
   return actual?.provider === profile.provider && actual.model === profile.model &&
     actual.effort === profile.effort && actual.speed === "standard" &&
@@ -126,7 +126,15 @@ function permissionMode(provider: CliProfile["provider"], role: AgentReportRole)
   return role === "review" ? "read-only" : "workspace-write";
 }
 
-function command(expected: CliEffectiveProfile, prompt: string, resume: boolean, reporting: RuntimeStart["reporting"]): CliCommand {
+export function cliRunReference(identity: string, launchKey: string): string {
+  return hash([identity, launchKey]);
+}
+
+export function cliPermissionFor(provider: CliProfile["provider"], value: unknown): value is CliPermissionMode {
+  return provider === "claude" ? value === "plan" || value === "acceptEdits" : value === "read-only" || value === "workspace-write";
+}
+
+export function cliCommand(expected: CliEffectiveProfile, prompt: string, resume: boolean, reporting?: RuntimeStart["reporting"]): CliCommand {
   if (!prompt.trim() || prompt.includes("\0") || /\p{Cs}/u.test(prompt)) throw new RuntimeError("refused");
   let stdin = prompt;
   if (reporting) {
@@ -175,8 +183,8 @@ export class CliSshRuntime implements AgentRuntime {
   }
 
   #handle(launchKey: string): RuntimeHandle {
-    if (!KEY.test(launchKey)) throw new RuntimeError("permanent");
-    return { launchKey, reference: hash([this.#host.identity, launchKey]) };
+    if (!CLI_LAUNCH_KEY.test(launchKey)) throw new RuntimeError("permanent");
+    return { launchKey, reference: cliRunReference(this.#host.identity, launchKey) };
   }
 
   #checkHandle(handle: RuntimeHandle): void {
@@ -205,8 +213,12 @@ export class CliSshRuntime implements AgentRuntime {
           ("dedupeKey" in request && reply.dedupeKey !== request.dedupeKey)) throw new RuntimeError("unclear");
       const retainedStartRefusal = reply.retained === true &&
         (request.operation === "lookup" || request.operation === "start" || request.operation === "recover");
+      const provisionerRequired = reply.kind === "permanent" && reply.reason === "codex-session-provisioner-required" &&
+        (request.operation === "start" || request.operation === "recover") && !("resume" in request) &&
+        this.#host.profile.provider === "codex";
       throw new RuntimeError(reply.kind === "refused" ? "refused" : "permanent", {
-        retainedStartRefusal, ...(reply.kind === "resume-unavailable" && { reason: "resume-unavailable" }),
+        retainedStartRefusal, reason: reply.kind === "resume-unavailable" ? "resume-unavailable"
+          : provisionerRequired ? "codex-session-provisioner-required" : undefined,
       });
     }
     return reply;
@@ -220,8 +232,8 @@ export class CliSshRuntime implements AgentRuntime {
 
   #verifiedDispatch(dispatch: Record<string, unknown> | undefined, handle: RuntimeHandle) {
     const { dedupeKey, effective } = dispatch ?? {};
-    if (typeof dedupeKey === "string" && KEY.test(dedupeKey) &&
-        verifiedProfile(effective, this.#expected(handle.launchKey))) return { dedupeKey, effective };
+    if (typeof dedupeKey === "string" && CLI_LAUNCH_KEY.test(dedupeKey) &&
+        verifiedCliProfile(effective, this.#expected(handle.launchKey))) return { dedupeKey, effective };
   }
 
   async #enableRelay(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]) {
@@ -248,7 +260,9 @@ export class CliSshRuntime implements AgentRuntime {
     const observation = this.#observation(reply, handle);
     const dispatch = cliRecord(reply.dispatch);
     if (operation !== "status" && dispatch?.dedupeKey !== handle.launchKey) throw new RuntimeError("unclear");
-    const verified = this.#verifiedDispatch(dispatch, handle);
+    const original = this.#verifiedDispatch(dispatch, handle);
+    const current = operation === "lookup" && Object.hasOwn(reply, "currentDispatch") ? cliRecord(reply.currentDispatch) : dispatch;
+    const verified = current === dispatch ? original : original && this.#verifiedDispatch(current, handle);
     if (verified !== undefined) {
       const { dedupeKey, effective } = verified;
       if (!TERMINAL.has(observation.status)) await this.#enableRelay(handle, dedupeKey, signal, reporting);
@@ -257,9 +271,10 @@ export class CliSshRuntime implements AgentRuntime {
       }
       return observation;
     }
-    const conflictingSettings = dispatch?.dedupeKey === handle.launchKey && observation.status !== "queued" && observation.status !== "gone"
-      ? reportedRoutingSettings(dispatch.effective) : undefined;
-    if (observation.status === "queued" && reply.dispatch === undefined) throw new RuntimeError("unclear");
+    const unverified = original === undefined ? dispatch : current;
+    const conflictingSettings = unverified?.dedupeKey === handle.launchKey && observation.status !== "queued" && observation.status !== "gone"
+      ? reportedRoutingSettings(unverified.effective) : undefined;
+    if (observation.status === "queued" && current === undefined) throw new RuntimeError("unclear");
     if (!TERMINAL.has(observation.status)) return this.#cancelUnverified(handle, signal, conflictingSettings);
     if (operation === "start" || operation === "recover") {
       throw new RuntimeError("unclear", conflictingSettings && { settingsConflict: { handle, effective: conflictingSettings } });
@@ -296,13 +311,13 @@ export class CliSshRuntime implements AgentRuntime {
       if (resume.reference === handle.reference || worktree) throw new RuntimeError("permanent");
       target = { resume };
     } else {
-      if (!worktree || !safeRef(worktree.base) ||
-          (worktree.branch !== undefined && (worktree.branch === "HEAD" || !safeRef(worktree.branch)))) {
+      if (!worktree || !safeCliRef(worktree.base) ||
+          (worktree.branch !== undefined && (worktree.branch === "HEAD" || !safeCliRef(worktree.branch)))) {
         throw new RuntimeError("permanent");
       }
       target = { worktree };
     }
-    const invocation = command(this.#expected(launchKey), request.prompt, resume !== undefined, reporting);
+    const invocation = cliCommand(this.#expected(launchKey), request.prompt, resume !== undefined, reporting);
     const reply = await this.#exchange({ operation, handle, project, repository: projects[project], command: invocation, ...target }, signal);
     if (operation === "recover" && reply.kind === "not-pending" && reply.reference === handle.reference) return;
     const { effective } = await this.#verifiedObservation(reply, handle, operation, signal, reporting);
@@ -344,12 +359,25 @@ export class CliSshRuntime implements AgentRuntime {
   }
 
   async send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]) {
+    await this.#send("send", handle, message, dedupeKey, signal, reporting);
+  }
+
+  async recoverPendingReminder(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal,
+    reporting?: RuntimeStart["reporting"]): Promise<boolean> {
+    return this.#send("recover-reminder", handle, message, dedupeKey, signal, reporting);
+  }
+
+  async #send(operation: "send" | "recover-reminder", handle: RuntimeHandle, message: string, dedupeKey: string,
+    signal?: AbortSignal, reporting?: RuntimeStart["reporting"]): Promise<boolean> {
     this.#checkHandle(handle);
-    if (!KEY.test(dedupeKey)) throw new RuntimeError("permanent");
-    const invocation = command(this.#expected(handle.launchKey), message, true, reporting);
-    const reply = await this.#exchange({ operation: "send", handle, dedupeKey, command: invocation }, signal);
+    if (!CLI_LAUNCH_KEY.test(dedupeKey)) throw new RuntimeError("permanent");
+    const invocation = cliCommand(this.#expected(handle.launchKey), message, true, reporting);
+    const reply = await this.#exchange({ operation, handle, dedupeKey, command: invocation }, signal);
+    if (operation === "recover-reminder" && reply.kind === "not-pending" &&
+        reply.reference === handle.reference && reply.dedupeKey === dedupeKey) return false;
     if (reply.kind !== "sent" || reply.reference !== handle.reference || reply.dedupeKey !== dedupeKey) throw new RuntimeError("unclear");
     await this.#verifySend(reply, handle, dedupeKey, signal, reporting);
+    return true;
   }
 
   async #verifySend(reply: Record<string, unknown>, handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal,
@@ -360,7 +388,7 @@ export class CliSshRuntime implements AgentRuntime {
 
   async wasSent(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal) {
     this.#checkHandle(handle);
-    if (!KEY.test(dedupeKey)) throw new RuntimeError("permanent");
+    if (!CLI_LAUNCH_KEY.test(dedupeKey)) throw new RuntimeError("permanent");
     const reply = await this.#exchange({ operation: "was-sent", handle, dedupeKey }, signal);
     if (reply.reference !== handle.reference || reply.dedupeKey !== dedupeKey ||
         (reply.kind !== "sent" && reply.kind !== "absent")) throw new RuntimeError("unclear");
@@ -398,7 +426,7 @@ export class CliSshRuntime implements AgentRuntime {
         return { available: false, warning: "identity_changed", identityState: "mismatch" } as const;
       }
       const reply = await this.#exchange({ operation: "health" }, signal);
-      return { available: reply.kind === "ready" && verifiedProfile(reply.effective, this.#host.profile),
+      return { available: reply.kind === "ready" && verifiedCliProfile(reply.effective, this.#host.profile),
         cancelConfirmation: reply.cancelConfirmation === true ? "configured" : "unchecked",
         ...(pinned && reply.kind === "ready" && { identityState: "paired" as const }) };
     } catch {

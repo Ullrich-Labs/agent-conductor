@@ -97,6 +97,9 @@ export interface AgentRuntime {
   recoverPendingStart?(request: RuntimeStart, signal?: AbortSignal): Promise<RuntimeHandle | undefined>;
   /** Retrying an outbox dedupe key delivers at most one message to this run. */
   send(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal, reporting?: RuntimeStart["reporting"]): Promise<void>;
+  /** Resume only a reminder that has a durable, unclaimed reservation for this request. */
+  recoverPendingReminder?(handle: RuntimeHandle, message: string, dedupeKey: string, signal?: AbortSignal,
+    reporting?: RuntimeStart["reporting"]): Promise<boolean>;
   /** False means the runtime can rule out acceptance, including a still-pending send. */
   wasSent(handle: RuntimeHandle, dedupeKey: string, signal?: AbortSignal): Promise<boolean>;
   status(handle: RuntimeHandle, signal?: AbortSignal, check?: RuntimeStatusCheck): Promise<RuntimeObservation>;
@@ -116,15 +119,18 @@ const FAILURE_MESSAGES = {
 } as const;
 
 export type RuntimeFailure = keyof typeof FAILURE_MESSAGES;
+type RuntimeFailureReason = "resume-unavailable" | "codex-session-provisioner-required";
 
 export class RuntimeError extends Error {
   readonly kind: RuntimeFailure;
-  readonly reason?: "resume-unavailable";
+  readonly reason?: RuntimeFailureReason;
   readonly retainedStartRefusal?: boolean;
   readonly settingsConflict?: RuntimeSettingsConflict;
 
-  constructor(kind: RuntimeFailure, options?: { reason?: "resume-unavailable"; retainedStartRefusal?: boolean; settingsConflict?: RuntimeSettingsConflict }) {
-    super(FAILURE_MESSAGES[kind]);
+  constructor(kind: RuntimeFailure, options?: { reason?: RuntimeFailureReason; retainedStartRefusal?: boolean; settingsConflict?: RuntimeSettingsConflict }) {
+    super(options?.reason === "codex-session-provisioner-required"
+      ? "new Codex sessions need a native session provisioner; not supported yet"
+      : FAILURE_MESSAGES[kind]);
     this.name = "RuntimeError";
     this.kind = kind;
     if (options?.reason) this.reason = options.reason;

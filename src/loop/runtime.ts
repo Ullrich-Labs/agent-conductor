@@ -98,6 +98,12 @@ export class RunRuntime {
     return this.#invoke(run.host_id, (runtime, signal) => runtime.wasSent(handle, marker, signal));
   }
 
+  async recoverPendingReminder(run: RunRow, message: string, marker: string, reporting?: RuntimeStart["reporting"]): Promise<boolean> {
+    const handle = await this.#target(run);
+    return this.#invoke(run.host_id, (runtime, signal) =>
+      runtime.recoverPendingReminder?.(handle, message, marker, signal, reporting) ?? Promise.resolve(false));
+  }
+
   async cancel(run: RunRow): Promise<void> {
     const handle = await this.#target(run).catch(() => {
       // Failure to find the target gives no evidence that the worker stopped. Retry the keyed lookup.

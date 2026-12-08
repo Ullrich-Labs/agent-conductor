@@ -304,6 +304,31 @@ test("CLI reminders reuse a session once per key and fixes get distinct cancella
   assert.equal((await restarted.status(parent)).status, "idle");
 });
 
+test("CLI lookup distinguishes a conflicting launch profile from a verified reminder", async () => {
+  const ssh = new FakeSsh();
+  ssh.startPhase = "running";
+  const runtime = ssh.runtime();
+  const { handle, effective } = await runtime.startObserved(initial);
+  assert.ok(effective);
+  ssh.observe(handle, "idle", true);
+  const { run, original } = ssh.journal.get(handle.reference)!;
+  const reply = { identity: worker.identity, kind: "run", run, dispatch: original };
+
+  ssh.overrideReply = { ...reply, currentDispatch: { ...original, effective: {
+    ...original.effective, model: "wrong-model", speed: undefined,
+  } } };
+  const [{ observation: conflicting }] = await runtime.list(handle.launchKey);
+  assert.equal(conflicting.status, "errored");
+  assert.equal(conflicting.effective, undefined);
+  assert.deepEqual(conflicting.conflictingSettings, { ...effective, model: "codex/wrong-model", speed: null });
+
+  ssh.overrideReply = { ...reply, currentDispatch: { ...original, dedupeKey: "reminder" } };
+  const [{ observation: reminder }] = await runtime.list(handle.launchKey);
+  assert.equal(reminder.status, "idle");
+  assert.equal(reminder.effective, undefined);
+  assert.equal(reminder.conflictingSettings, undefined);
+});
+
 test("CLI rejects unsupported targets and keeps corrupt or unproved runner evidence unclear", async () => {
   const ssh = new FakeSsh();
   const runtime = ssh.runtime();
