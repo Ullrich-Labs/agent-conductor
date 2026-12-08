@@ -19,6 +19,7 @@ export function createLiveData(db: Db, options: {
   choices: Choices;
   agentLink?: AgentLink;
   githubReviewPublication?: boolean;
+  queueRepository?: string;
   isCliServer?: (name: string) => boolean;
   alertAvailability?: AlertAvailability;
   policyFor: (projectId?: number) => Policy;
@@ -39,7 +40,7 @@ export function createLiveData(db: Db, options: {
   }
 
   function read(state: Publication) {
-    const rows = readBoardRows(db);
+    const rows = readBoardRows(db, options.queueRepository);
     return {
       board: readBoard(rows, state),
       settings: readServerSettings(rows, state),
@@ -92,7 +93,8 @@ export function createLiveData(db: Db, options: {
   return {
     board, settings,
     nowSnapshot(viewer: Identity) {
-      return snapshot(board, viewer, () => personalizeSnapshot(readBoard(readBoardRows(db), published), viewer.role));
+      return snapshot(board, viewer, () =>
+        personalizeSnapshot(readBoard(readBoardRows(db, options.queueRepository), published), viewer.role));
     },
     settingsSnapshot(viewer: Identity) {
       return snapshot(settings, viewer, () =>

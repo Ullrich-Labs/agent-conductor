@@ -53,6 +53,7 @@ export type GateAttempt = MergeCandidate & {
   deadline_at: number;
   invalidated_at: number | null;
   state: "running" | "passed" | "failed";
+  queue_head?: 0 | 1;
 };
 
 export function sameTarget(a: MergeTarget, b: MergeTarget): boolean {

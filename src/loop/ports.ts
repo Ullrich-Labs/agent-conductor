@@ -51,7 +51,12 @@ import type { GateAttempt, GateResult, MergeCandidate, MergeResult, PullHeadObse
 export type ObservePullHead = (head: PullHeadObservation) => void;
 
 export interface GitHubAdmission {
+  /** Repository configured to prepare queue entries only at the train front. */
+  readonly queueRepository?: string;
   inspect(repo: string, prNumber: number, signal: AbortSignal, observeHead?: ObservePullHead): Promise<PullRequestState>;
+  /** Publish the reviewed head's recorded pass and prepare or recover its queue entry. */
+  prepareQueue?(repo: string, head: GateAttempt, signal: AbortSignal, stillEligible: () => boolean,
+    observeHead?: ObservePullHead): Promise<MergeCandidate | null>;
   /**
    * Admit only this exact candidate, atomically checking the PR, expected head SHA, target and base.
    * Acceptance and confirmation must come from GitHub. A head-only REST merge cannot implement this.
