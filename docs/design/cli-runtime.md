@@ -273,7 +273,101 @@ new session through native CLI arguments and resuming it later. The Codex
 fixture tests refusal of a fresh start and resume of pre-seeded, host-attested
 fixture state.
 
-A provider-backed trial needs the restricted network and subscription
-mechanisms above, the missing Claude evidence, and proof that the Codex
-worker reuses the provisioned session. A second-person batch also needs an
-approved publication path and reachability to the isolated app over HTTPS.
+## Codex-first provider trial
+
+Use the [owner trial plan](../operations/codex-trial-plan.md) to approve the
+first Codex turn. Claude follows separately once its effective model and
+effort can be attested.
+
+**Login and request policy.** The proposal keeps the existing Codex
+subscription login under a dedicated supervisor-side broker account.
+Provider support and permission for this path are unverified. Keep access and refresh material out of worker mounts,
+environment, arguments, procfs and replies. The worker has no usable login
+of its own. Rehearse a pinned custom model provider with the Responses wire
+API, WebSocket support off and OpenAI auth disabled in the worker. Its
+loopback listener inside the worker namespace reaches the per-turn Unix socket. The
+listener accepts one fixed operation. The host broker parses the worker's
+request and re-originates it with the host's authorization and the approved
+account scope. A native session that needs account-scoped login state inside
+the worker blocks this design.
+
+The offline fixture broker accepts only `POST /v1/responses` with the pinned
+model, streaming enabled and one nonempty input string. Its fixed upstream
+is IPv4 loopback with the Codex Responses route. It accepts one valid
+admission and one in-flight request per turn, four sockets, an 8 KiB cap on
+both the received body and the final serialized upstream request, 4 KiB of
+input text and 32 KiB of upstream events. The fixture has a two-second body
+deadline and an eight-second upstream deadline. The worker socket idle
+timeout covers the body, refresh and upstream deadlines together. The
+proposed live upstream deadline is 45 seconds. The fixture sets high effort,
+`store: false` and a 512-token output request. The broker drops worker
+headers, rebuilds the body and releases only projected text and completion
+events after validation. It closes tunnels and upgrades and refuses
+redirects. Native `exec resume` sends instructions, tools and history and
+is expected to exceed the fixture cap. It also sends account headers the
+fixture drops. Review the measured native request and event shapes, limits,
+and account routing with the owner before authorizing any live allowance.
+
+Refresh on the host before forwarding when the access lease has under 60
+seconds left. Confirm a permissible host refresh path and use single-flight
+refresh per account and an owner-set deadline. Recheck expiry and account
+scope before sending. An expired or unavailable lease blocks the turn. An
+upstream authorization refusal stops the attempt without replay. Clear
+cached access on cancellation, expiry or shutdown. Use the provider's
+account controls if revocation is needed. Audit turn ID, timestamps, model,
+byte counts and fixed outcome codes. Keep payloads, credentials, account
+identifiers, and raw upstream headers and errors out of logs. The fixture
+emits only counts and codes for the host to stamp with a turn ID and time,
+and exercises fake refresh and explicit expiry. It records the terminal
+audit outcome when a refresh is cancelled or expires, and holds the slot
+until that refresh settles. Its fake tokens are plain
+JavaScript strings. Dropping references leaves no guarantee of erasure
+from memory or protection from swap or crash dumps. A live design needs
+a separate decision on memory handling before accepting real tokens.
+
+Tools in the same turn can use the socket to send their own text up to the
+input cap and consume the single admission. They can include checkout data
+and cause the approved subscription to process it. Use a disposable,
+secret-free repository and record the owner's acceptance of that exposure.
+Response projection blocks known literal credential echoes. The real
+design still trusts the allowlisted upstream and the host broker.
+
+**Exact proposed outbound allowlist.** The pinned executable identifies the
+ChatGPT Codex backend and the OAuth endpoint. Native subscription traffic
+has yet to confirm either route under the proposed policy.
+
+| Name | Permitted operation |
+| --- | --- |
+| `chatgpt.com` | HTTPS on TCP 443, POST to `/backend-api/codex/responses` for the one model turn. |
+| `auth.openai.com` | HTTPS on TCP 443, proposed POST to `/oauth/token` for host refresh with explicit approval. The worker socket cannot address it. |
+
+No other names, ports, routes, redirects, upgrades, proxy settings, API-key
+fallback, cloud or telemetry paths are included. Host-side DNS resolves only
+the listed names through a trusted resolver. Validate returned addresses,
+connect to the vetted public address without resolving it again, and preserve
+the exact hostname in SNI, certificate verification and the HTTP host.
+Use an owner-approved pinned trust bundle with an explicit rotation process.
+The required certificate chain and native endpoint set remain live preflight
+questions. The broker enforces host and route policy. Linux can also restrict
+the broker UID's destinations and isolate the worker in a network namespace
+with no external routes or DNS. IP filtering alone cannot prove a provider
+hostname, and same-turn tool access to the socket remains possible.
+
+### Later milestone for a second operator
+
+The Mac can run the app and OpenSSH transport with an absolute GNU
+`gtimeout` path. The operator uses their own SSH key and pins the target
+host key out of band. Use an independently controlled
+Linux SSH target with Bubblewrap and user and network namespaces for the
+worker. A Linux VM on the operator's Mac is a realistic route once those
+features and private HTTPS report reachability pass. Keep runtime
+configuration and credentials outside Git. macOS has no Bubblewrap or
+Linux network namespaces. A native `sandbox-exec` replacement would need
+its own isolation and egress proof. In T3 mode, the app on the Mac drives a
+local T3 Code service through the existing bridge. That can exercise the
+operator workflow and leaves the native CLI runner exit open.
+
+The operator sets up and completes a separately approved two-card disposable
+batch, with accepted reports, independent acceptance of the exact heads for
+code changes, and confirmed cleanup. A shared Linux target demonstrates Mac
+app operation only.
