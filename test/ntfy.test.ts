@@ -24,6 +24,127 @@ test("ntfy treats invalid destinations as unset", () => {
   }
 });
 
+function settingsProbe(reply: (tag: string, signal: AbortSignal) => Response | Promise<Response>,
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>, publish = () => new Response()) {
+  let publishedTag: string | undefined;
+  let publishSignal: AbortSignal | undefined;
+  const channel = configuredNtfy(topic.href, ORIGIN, async (input, options) => {
+    const signal = options?.signal;
+    assert.ok(signal);
+    if (options?.method === "POST") {
+      assert.equal(publishedTag, undefined);
+      publishedTag = new Headers(options.headers).get("Tags")!;
+      assert.match(publishedTag, /^[0-9a-f]{64}$/);
+      publishSignal = signal;
+      return publish();
+    }
+    const url = new URL(String(input));
+    assert.equal(url.searchParams.get("poll"), "1");
+    assert.equal(url.searchParams.get("tags"), publishedTag);
+    assert.equal(signal, publishSignal);
+    return reply(publishedTag!, signal);
+  }, undefined, undefined, sleep)!;
+  return () => channel.probe(Buffer.from("fixture"));
+}
+
+const receipt = (tag: string) => Response.json({ event: "message", id: "receipt", tags: [tag] });
+
+test("ntfy Settings test passes when a receipt appears after an empty poll", async () => {
+  let at = 0;
+  const polls: number[] = [];
+  const probe = settingsProbe((tag) => {
+    polls.push(at);
+    return at >= 2_000 ? receipt(tag) : new Response("");
+  }, async (ms) => { at += ms; });
+  assert.equal(await probe(), "passed");
+  assert.deepEqual(polls, [0, 1_000, 2_000]);
+});
+
+test("ntfy Settings test returns the first matching receipt immediately", async () => {
+  let waits = 0;
+  const probe = settingsProbe(receipt, async () => { waits++; });
+  assert.equal(await probe(), "passed");
+  assert.equal(waits, 0);
+});
+
+test("ntfy Settings test reports a configuration error after bounded empty polls", async () => {
+  let at = 0;
+  const polls: number[] = [];
+  const probe = settingsProbe(() => {
+    polls.push(at);
+    return new Response("");
+  }, async (ms) => { at += ms; });
+  assert.equal(await probe(), "configuration_error");
+  assert.deepEqual(polls, [0, 1_000, 2_000, 4_000, 8_000]);
+});
+
+test("ntfy Settings test returns poll errors without retrying", async () => {
+  let waits = 0;
+  const sleep = async () => { waits++; };
+  for (const [status, outcome] of [[401, "credentials_error"], [403, "credentials_error"],
+    [429, "failed"], [500, "failed"], [503, "unreachable"]] as const) {
+    let polls = 0;
+    const probe = settingsProbe(() => {
+      polls++;
+      return new Response(null, { status });
+    }, sleep);
+    assert.equal(await probe(), outcome);
+    assert.equal(polls, 1);
+  }
+  const probe = settingsProbe(() => { throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }); },
+    sleep);
+  assert.equal(await probe(), "unreachable");
+  assert.equal(waits, 0);
+});
+
+test("ntfy Settings test does not retry an incomplete poll", async () => {
+  const probe = settingsProbe(() => new Response("", { headers: { "X-Messages-Truncated": "1" } }),
+    async () => { assert.fail("Unexpected wait"); });
+  assert.equal(await probe(), "configuration_error");
+});
+
+test("ntfy Settings test does not retry a poll with a wrong-tag message", async () => {
+  let polls = 0;
+  let waits = 0;
+  const probe = settingsProbe(() => {
+    polls++;
+    return receipt("wrong");
+  }, async () => { waits++; });
+  assert.equal(await probe(), "configuration_error");
+  assert.equal(polls, 1);
+  assert.equal(waits, 0);
+});
+
+test("ntfy Settings test stops waiting when the shared 10-second budget expires", async (t) => {
+  const deadline = new AbortController();
+  const timeout = t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    assert.equal(ms, 10_000);
+    return deadline.signal;
+  });
+  const polls: number[] = [];
+  let at = 0;
+  const probe = settingsProbe((_tag, signal) => {
+    assert.equal(signal, deadline.signal);
+    polls.push(at);
+    return new Response("");
+  }, async (ms, signal) => {
+    assert.equal(signal, deadline.signal);
+    at += ms;
+    if (at >= 10_000) {
+      at = 10_000;
+      deadline.abort(new DOMException("Timed out", "TimeoutError"));
+      throw new DOMException("Aborted", "AbortError");
+    }
+  }, () => {
+    at += 8_500;
+    return new Response();
+  });
+  assert.equal(await probe(), "configuration_error");
+  assert.equal(timeout.mock.callCount(), 1);
+  assert.equal(at, 10_000);
+  assert.deepEqual(polls, [8_500, 9_500]);
+});
+
 test("ntfy distinguishes refusals, rate limits and unconfirmed sends", async (t) => {
   const db = openDatabase(":memory:");
   t.after(() => db.close());

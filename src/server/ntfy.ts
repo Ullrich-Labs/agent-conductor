@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { StoredKeyUnreadable, type createKeyStore, type KeyProbe } from "../auth/index.ts";
 import { checkHttpStatus, checkTransportError, isReachabilityError } from "../connection-check.ts";
 import { getInstallationId, getSetting, type Db } from "../db/index.ts";
@@ -12,6 +13,7 @@ const MAX_RETRY_AFTER_MS = 60 * 60_000;
 const MIN_PUBLISH_INTERVAL_MS = 5_000;
 const CACHE_SETTLE_MS = 60_000;
 const CACHE_LOOKUP_WINDOW_MS = 6 * 60 * 60_000;
+const PROBE_POLL_DELAYS_MS = [0, 1_000, 1_000, 2_000, 4_000];
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
@@ -64,7 +66,8 @@ function receiptEvent(line: string, tag: string): "match" | "message" | "control
 type KeyReader = Pick<ReturnType<typeof createKeyStore>, "useStored">;
 
 export function configuredNtfy(value: string | undefined, appOrigin: string, fetcher: typeof fetch,
-  now = Date.now, authoritativeCache = false) {
+  now = Date.now, authoritativeCache = false,
+  sleep: (ms: number, signal: AbortSignal) => Promise<void> = (ms, signal) => delay(ms, undefined, { signal })) {
   const parsed = value && URL.parse(value);
   if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password || /[?#]/.test(parsed.href) ||
       !/\/[A-Za-z0-9_-]{1,64}$/.test(parsed.pathname)) return;
@@ -105,8 +108,19 @@ export function configuredNtfy(value: string | undefined, appOrigin: string, fet
       const response = await publish(token, "Owner alert test", "Test notification", tag, "/settings", signal);
       void response.body?.cancel().catch(() => {});
       if (!response.ok) return checkHttpStatus(response.status);
-      const result = await find(token, tag, signal);
-      return result.found ? "passed" : result.status === "passed" ? "configuration_error" : result.status;
+      signal.throwIfAborted();
+      for (const ms of PROBE_POLL_DELAYS_MS) {
+        if (ms > 0) {
+          await sleep(ms, signal).catch((error: unknown) => {
+            if (!signal.aborted) throw error;
+          });
+          if (signal.aborted) break;
+        }
+        const result = await find(token, tag, signal);
+        if (result.status !== "passed" || result.found) return result.status;
+        if (!result.absent) break;
+      }
+      return "configuration_error";
     } catch (error) {
       return checkTransportError(error);
     }
