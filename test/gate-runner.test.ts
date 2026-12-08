@@ -55,30 +55,49 @@ test("runner gates the exact detached commit with a scrubbed environment and iso
 });
 
 function gateProcesses(marker: string): string[] {
-  return execFileSync("ps", ["-eo", "stat=,comm=,args="], { encoding: "utf8" }).split("\n")
-    .filter((line) => /^\s*[^Z\s]\S*\s+node\s/.test(line) && line.includes(marker));
+  return execFileSync("ps", ["-ww", "-eo", "stat=,args="], { encoding: "utf8" }).split("\n")
+    .filter((line) => {
+      const [state, title] = line.trim().split(/\s+/, 2);
+      return state && !state.startsWith("Z") && title === marker;
+    });
 }
 
 for (const stop of ["timeout", "abort"] as const) {
-  test(`runner ${stop} stops the whole process group and removes scratch before settling`, { skip }, async (t) => {
+  test(`runner ${stop} stops the whole process group and removes scratch before settling`, { skip, timeout: 25_000 }, async (t) => {
     const f = await fixture(t, `
       const { spawn } = require("node:child_process");
+      const marker = process.argv[2];
+      process.title = marker;
       for (const detached of [false, true]) {
         const child = spawn(process.execPath,
-          ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)", process.argv[2]],
+          ["-e", "process.on('SIGTERM', () => {}); process.title = process.argv[1]; setInterval(() => {}, 1000)", marker],
           { detached, stdio: "ignore" });
         child.unref();
       }
       setInterval(() => {}, 1000);
     `);
     const control = new AbortController();
+    const deadline = new AbortController();
+    const timeoutMs = 25_000;
+    // Trigger the deadline after the descendants are ready, independent of checkout and sandbox startup time.
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      assert.equal(ms, timeoutMs);
+      return deadline.signal;
+    }, { times: 1 });
     const marker = `gate-process-${process.pid}-${stop}`;
-    const work = f.runner(stop === "timeout" ? 2_000 : 5_000, [marker]).run(repo, f.attempt, control.signal);
+    let finished = false;
+    const work = f.runner(timeoutMs, [marker]).run(repo, f.attempt, AbortSignal.any([control.signal, t.signal]))
+      .finally(() => { finished = true; });
     try {
-      const limit = Date.now() + 1_500;
-      while (gateProcesses(marker).length < 3 && Date.now() < limit) await delay(15);
-      assert.equal(gateProcesses(marker).length, 3, "gate and both descendants reached the sandbox");
+      const limit = performance.now() + 20_000;
+      let ready = gateProcesses(marker).length;
+      while (ready < 3 && !finished && performance.now() < limit) {
+        await delay(25);
+        ready = gateProcesses(marker).length;
+      }
+      assert.equal(ready, 3, "gate and both descendants reached the sandbox");
       if (stop === "abort") control.abort();
+      else deadline.abort(new DOMException("The gate deadline elapsed.", "TimeoutError"));
       const result = await work;
       assert.deepEqual(result, { state: stop === "abort" ? "cancelled" : "failed", attempt_id: 1,
         checked_out_sha: f.attempt.candidate_sha,

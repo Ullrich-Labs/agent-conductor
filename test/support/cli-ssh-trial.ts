@@ -172,7 +172,8 @@ export async function fixtureRunner(root: string, origin: string) {
     const chunks: Buffer[] = [];
     let length = 0;
     try {
-      for await (const chunk of socket) {
+      // Keep the writable half open for the reply when the request reaches EOF.
+      for await (const chunk of socket.iterator({ destroyOnReturn: false })) {
         length += chunk.length;
         if (length > CLI_SSH_REQUEST_LIMIT) throw new Error("oversized fixture request");
         chunks.push(chunk);
