@@ -13,6 +13,7 @@ export interface RunnerConfig {
   readonly projects: Readonly<Record<string, string>>;
   readonly profile: CliProfile;
   readonly executable: string;
+  readonly offlineCodexRehearsal?: true;
   readonly reportOrigin?: string;
   readonly startupTimeoutMs: number;
 }
@@ -57,10 +58,16 @@ export function readRunnerConfig(file: string): RunnerConfig {
       (origin.protocol !== "https:" && !(origin.protocol === "http:" && origin.hostname === "127.0.0.1")))) {
     throw new Error("Invalid report origin.");
   }
+  const rehearsal = raw.offlineCodexRehearsal;
+  if (rehearsal !== undefined && (rehearsal !== true || raw.reportOrigin !== undefined ||
+      parsed.profile.provider !== "codex" || parsed.profile.model !== "gpt-6.2-sol" || parsed.profile.effort !== "high")) {
+    throw new Error("Invalid offline Codex rehearsal configuration.");
+  }
   const startupTimeoutMs = raw.startupTimeoutMs ?? 30_000;
   if (typeof startupTimeoutMs !== "number" || !Number.isSafeInteger(startupTimeoutMs) ||
       startupTimeoutMs < 1_000 || startupTimeoutMs > 120_000) throw new Error("Invalid runner startup deadline.");
-  return { state, projects, profile: parsed.profile, executable, reportOrigin: origin?.origin, startupTimeoutMs };
+  return { state, projects, profile: parsed.profile, executable, reportOrigin: origin?.origin, startupTimeoutMs,
+    ...(rehearsal && { offlineCodexRehearsal: rehearsal }) };
 }
 
 export function digest(value: unknown): string {
@@ -101,6 +108,9 @@ export function initJournal(config: RunnerConfig): string {
       owner_started TEXT NOT NULL, sandbox_pid INTEGER, sandbox_started TEXT, proof TEXT NOT NULL,
       before_revision TEXT NOT NULL, cleared_at INTEGER NOT NULL, operator_uid INTEGER NOT NULL
     );
+    `);
+    if (config.offlineCodexRehearsal) journal.exec(`
+      CREATE TABLE rehearsal_report (reference TEXT PRIMARY KEY REFERENCES runs, body TEXT NOT NULL);
     `);
     journal.prepare("INSERT INTO meta VALUES (?, ?)").run(identity, digest(config));
     journal.exec("COMMIT");

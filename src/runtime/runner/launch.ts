@@ -5,6 +5,7 @@ import type { CliEffectiveProfile } from "../cli-ssh.ts";
 import { RuntimeError } from "../runtime.ts";
 import { digest } from "./journal.ts";
 import { nativeStoreStamp, sameNativeStore, type NativeStore, type NativeTurn } from "./native-store.ts";
+import { REHEARSAL_CONFIG } from "./rehearsal-transport.ts";
 import type { WorkerJob } from "./worker.ts";
 
 interface LaunchSpec extends NativeTurn {
@@ -67,9 +68,9 @@ export function prepareLaunch(executable: string, job: WorkerJob, home: string):
   return Object.freeze({ ...prepare(executable, job, home, session), session });
 }
 
-export function prepareCodexProvisioning(executable: string, job: WorkerJob, home: string): SealedLaunch {
+export function prepareCodexProvisioning(executable: string, job: WorkerJob, home: string, rehearsal = false): SealedLaunch {
   if (job.command.expected.provider !== "codex" || job.session) throw new Error("Expected a new Codex session.");
-  return prepare(executable, job, home, undefined);
+  return prepare(executable, job, home, undefined, rehearsal);
 }
 
 export function bindProvisionedCodex(launch: SealedLaunch, store: NativeStore): TrustedLaunch {
@@ -83,7 +84,7 @@ export function bindProvisionedCodex(launch: SealedLaunch, store: NativeStore): 
   return Object.freeze({ ...spec, seal: launchSeal(spec) });
 }
 
-function prepare(executable: string, job: WorkerJob, home: string, session: string | undefined): SealedLaunch {
+function prepare(executable: string, job: WorkerJob, home: string, session: string | undefined, rehearsal = false): SealedLaunch {
   const { provider, model, effort, permissionMode } = job.command.expected;
   mkdirSync(home, { mode: 0o700 });
   const save = (name: string, value: string) => writeFileSync(join(home, name), value, { flag: "wx", mode: 0o400 });
@@ -109,6 +110,7 @@ function prepare(executable: string, job: WorkerJob, home: string, session: stri
     save("config.toml", [
       `model = ${JSON.stringify(model)}`, `model_reasoning_effort = ${JSON.stringify(effort)}`,
       `sandbox_mode = ${JSON.stringify(permissionMode)}`, 'service_tier = "default"', 'approval_policy = "never"',
+      ...(rehearsal ? REHEARSAL_CONFIG : []),
       "[features]", "hooks = false",
       '[projects."/cli-home"]', 'trust_level = "untrusted"',
       '[projects."/work"]', 'trust_level = "untrusted"', "",
