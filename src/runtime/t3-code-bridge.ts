@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, readdirSync, rmdirSync } from "node:fs";
+import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { transaction } from "../db/connection.ts";
@@ -35,6 +37,7 @@ interface Intent {
   terminal_run: string | null;
   terminal_phase: T3CodeRun["phase"] | null;
   nudge: number | null;
+  report_only: number | null;
 }
 
 interface NativeRun {
@@ -137,7 +140,7 @@ export class T3CodeBridge extends T3CodeTransport {
           options.store.exec(`ALTER TABLE t3_bridge_launch ADD COLUMN ${name} TEXT`);
         }
       }
-      for (const name of ["nudge", "cancel_started"]) {
+      for (const name of ["nudge", "cancel_started", "report_only"]) {
         if (!columns.some((column) => column.name === name)) {
           options.store.exec(`ALTER TABLE t3_bridge_launch ADD COLUMN ${name} INTEGER`);
         }
@@ -150,7 +153,7 @@ export class T3CodeBridge extends T3CodeTransport {
 
   #intent(column: "launch_key" | "reference", value: string) {
     return this.#options.store.prepare(`SELECT launch_key, reference, project, terminal_run, terminal_phase,
-      parent_ref, native_run, report_digest, nudge, coalesce(delivery, 'dispatching') AS delivery,
+      parent_ref, native_run, report_digest, nudge, report_only, coalesce(delivery, 'dispatching') AS delivery,
       coalesce(thread_id, 'bridge:' || reference) AS thread_id
       FROM t3_bridge_launch WHERE ${column} = ?`).get(value) as Intent | undefined;
   }
@@ -220,11 +223,15 @@ export class T3CodeBridge extends T3CodeTransport {
   }
 
   async #ensureRun(request: RuntimeStart, signal?: AbortSignal, nudge = false): Promise<string> {
-    const { launchKey, project, resume, reporting } = request;
+    const { launchKey, project, resume, reporting, reportOnly } = request;
+    if (reportOnly && (resume || request.worktree || !reporting)) throw new T3CodeTransportError("unsupported");
     const reference = this.#reference(launchKey);
     let intent = this.#intent("launch_key", launchKey);
-    if (intent) this.#checkIntent(intent, reference, project);
-    if (intent && intent.delivery !== "pending") return (await this.#read(intent)).reference;
+    if (intent) {
+      this.#checkIntent(intent, reference, project);
+      if (Boolean(intent.report_only) !== Boolean(reportOnly)) throw new T3CodeTransportError("unsupported");
+      if (intent.delivery !== "pending") return (await this.#read(intent)).reference;
+    }
 
     const reportDigest = reporting && bridgeReportDigest(reporting.token);
     if (reporting && (!reportDigest || request.prompt.includes(reporting.token))) {
@@ -237,14 +244,15 @@ export class T3CodeBridge extends T3CodeTransport {
       const threadId = parent?.thread_id ?? `bridge:${reference}`;
       // Lookup must see this reservation before any operation that can yield to another connection.
       this.#options.store.prepare(`INSERT INTO t3_bridge_launch
-        (launch_key, reference, project, thread_id, report_digest, delivery, parent_ref, nudge)
-        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+        (launch_key, reference, project, thread_id, report_digest, delivery, parent_ref, nudge, report_only)
+        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
         ON CONFLICT(launch_key) DO NOTHING ON CONFLICT(report_digest) DO NOTHING`)
-        .run(launchKey, reference, project, threadId, storedDigest, resume?.reference ?? null, nudge ? 1 : null);
+        .run(launchKey, reference, project, threadId, storedDigest, resume?.reference ?? null, nudge ? 1 : null, reportOnly ? 1 : null);
       intent = this.#intent("launch_key", launchKey);
       if (!intent) throw new T3CodeTransportError("not-accepted");
       this.#checkIntent(intent, reference, project);
     }
+    if (Boolean(intent.report_only) !== Boolean(reportOnly)) throw new T3CodeTransportError("unsupported");
     if (intent.delivery !== "pending") return (await this.#read(intent)).reference;
     if (intent.parent_ref !== (resume?.reference ?? null) || intent.report_digest !== storedDigest || Boolean(intent.nudge) !== nudge) {
       // The caller supplied different inputs for an existing pre-dispatch reservation.
@@ -280,6 +288,7 @@ export class T3CodeBridge extends T3CodeTransport {
           return (await this.#read(this.#byReference(reference))).reference;
         }
         this.#closeReportRelay(reference);
+        this.#retireReportWorkspace(intent);
         throw new T3CodeTransportError(error.kind, true);
       }
       throw error;
@@ -303,7 +312,7 @@ export class T3CodeBridge extends T3CodeTransport {
 
   #dispatchStart(request: RuntimeStart, intent: Intent, text: string, beforeSend: () => void) {
     const { reference, thread_id: threadId, project } = intent;
-    const { model, resume, worktree } = request;
+    const { model, resume, worktree, reportOnly } = request;
     const message = { messageId: `bridge:message:${reference}`, text, attachments: [] };
     const modelSelection = model && { instanceId: model.provider, model: model.name, options: model.options };
     if (resume) {
@@ -312,15 +321,43 @@ export class T3CodeBridge extends T3CodeTransport {
         createdBy: "user", creationSource: "mcp", modelSelection, dispatchMode: { type: "queue_after_active" },
       }, beforeSend);
     }
+    // T3 binds existing_worktree directly to the supplied cwd. The bridge gives it a new empty directory.
+    const workspaceStrategy = reportOnly ? { type: "existing_worktree", worktreePath: this.#prepareReportWorkspace(intent) }
+      : worktree ? { type: "worktree", baseRef: worktree.base, branch: worktree.branch }
+      : { type: "root" };
     return this.#rpc("orchestration.launchThread", {
       commandId: `bridge:launch:${reference}`, threadId, projectId: project,
       title: "Agent run", generateTitle: false, creationSource: "mcp", modelSelection,
-      runtimeMode: this.#options.runtimeMode ?? "approval-required", interactionMode: "default",
-      workspaceStrategy: worktree
-        ? { type: "worktree", baseRef: worktree.base, branch: worktree.branch }
-        : { type: "root" },
+      runtimeMode: reportOnly ? "approval-required" : this.#options.runtimeMode ?? "approval-required", interactionMode: "default",
+      workspaceStrategy,
       initialMessage: message,
     }, beforeSend);
+  }
+
+  #reportWorkspace(intent: Intent): string {
+    return resolve(this.#options.reportDirectory, `triage-workspace-${intent.reference}`);
+  }
+
+  #prepareReportWorkspace(intent: Intent): string {
+    const workspace = this.#reportWorkspace(intent);
+    try {
+      mkdirSync(workspace, { recursive: true, mode: 0o700 });
+      const info = lstatSync(workspace);
+      if (info.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o077) === 0 &&
+          readdirSync(workspace).length === 0) return workspace;
+    } catch {
+      // Failure to prepare a workspace has no effect at the T3 Code boundary.
+    }
+    throw new T3CodeTransportError("not-accepted");
+  }
+
+  #retireReportWorkspace(intent: Intent): void {
+    if (!intent.report_only) return;
+    try {
+      rmdirSync(this.#reportWorkspace(intent));
+    } catch {
+      // Leave an unavailable directory or any files an operator placed there alone.
+    }
   }
 
   #checkIntent(intent: Intent, reference: string, project: string): void {
@@ -378,7 +415,7 @@ export class T3CodeBridge extends T3CodeTransport {
     const relay = openReportRelay(this.#options.store, this.#options.reportDirectory, reference, reporting, () => {
       const current = this.#intent("reference", reference);
       return current !== undefined && current.terminal_run === null && !isRefusal(current.delivery);
-    }, signal).then(({ instruction, close }) => {
+    }, signal, intent.report_only === 1).then(({ instruction, close }) => {
       if (close) {
         this.#reportRelays.set(reference, close);
         this.#relaySweep ??= setInterval(() => {
@@ -489,6 +526,7 @@ export class T3CodeBridge extends T3CodeTransport {
   #cachedTerminal(intent: Intent): T3CodeRun {
     if (!intent.terminal_run || !intent.terminal_phase) return unknownOutcome();
     this.#closeReportRelay(intent.reference);
+    this.#retireReportWorkspace(intent);
     return { reference: intent.reference, phase: intent.terminal_phase, revision: intent.terminal_run,
       ...(intent.terminal_phase === "absent" && { goneConfirmed: true }) };
   }

@@ -70,13 +70,15 @@ function runReportCommand({ url, token }: NonNullable<RuntimeStart["reporting"]>
 
 /** Stable across restarts so a previously delivered report command still reaches its own relay. */
 export async function openReportRelay(store: Db, root: string, reference: string,
-  reporting: NonNullable<RuntimeStart["reporting"]>, canSubmit: () => boolean, signal?: AbortSignal) {
+  reporting: NonNullable<RuntimeStart["reporting"]>, canSubmit: () => boolean, signal?: AbortSignal, inline = false) {
   signal?.throwIfAborted();
   const directory = join(root, `${RELAY_PREFIX}${reference.slice(0, 24)}`);
   const socket = join(directory, "submit");
   const owner = join(directory, "owner");
+  const command = `node -e '${RELAY_COMMAND}' ${Buffer.from(socket).toString("base64url")}`;
+  const form = inline ? `<<'TRIAGE_REPORT'\n<replace this line with the report JSON>\nTRIAGE_REPORT` : '< "$REPORT_FILE"';
   const instruction = `Submit the same report JSON through this run's private relay. Use this command for report submission:\n\n` +
-    `node -e '${RELAY_COMMAND}' ${Buffer.from(socket).toString("base64url")} < "$REPORT_FILE"`;
+    `${command} ${form}`;
   const claimed = transaction(store, () => {
     const info = lstatSync(directory, { throwIfNoEntry: false });
     if (info) {

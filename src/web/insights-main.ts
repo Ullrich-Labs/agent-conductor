@@ -2,7 +2,7 @@ import type {
   BatchInsight, InsightsSnapshot, RoutingCardPreview, WeeklyBatch, WeeklyReportPeriod, WeeklyReportSnapshot,
 } from "../insights/contract.ts";
 import { renderBrand, renderNav } from "./chrome.ts";
-import { escapeHtml as h, plural, span } from "./format.ts";
+import { escapeHtml as h, plural, renderTriageAdvice, span } from "./format.ts";
 
 const root = document.getElementById("app")!;
 const brand = document.querySelector('meta[name="app-name"]')?.getAttribute("content") ?? "";
@@ -184,6 +184,13 @@ function renderInsights(snapshot: InsightsSnapshot, choice: string | null): stri
       <a class="btn sm" href="/insights">Refresh</a></div>
     ${renderRouting(snapshot, choice)}
     ${renderActivity(snapshot)}
+    ${snapshot.triage?.length ? `<section class="insight-section" aria-labelledby="triage-title">
+      <h2 id="triage-title">Recent gate triage <span>Last 30 days</span></h2>
+      <p class="dim">${snapshot.triageCounts.unknown} of ${snapshot.triageCounts.completed} completed triages classified as unknown</p>
+      <ul class="runs">${snapshot.triage.map((item) => `<li class="panel">
+        <b>${h(item.cardTitle)}</b> <span class="dim">${h(item.project)} · ${h(item.headSha.slice(0, 12))} · ${time(item.finishedAt)}</span>
+        ${renderTriageAdvice(item)}</li>`).join("")}</ul>
+    </section>` : ""}
     <section class="insight-section" aria-labelledby="forecasts-title">
       <h2 id="forecasts-title">Recent batch forecasts</h2>
       ${snapshot.batches.length === 0

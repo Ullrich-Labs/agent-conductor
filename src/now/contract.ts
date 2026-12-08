@@ -1,3 +1,5 @@
+import type { TriageResult } from "../engine/triage.ts";
+
 // The Now-screen contract: docs/design/now-screen-data.md, sections 2, 3.1 and 7.
 // Task 9 (the server snapshot) owns these shapes as well; a change here is a change to the contract.
 
@@ -130,11 +132,14 @@ export interface RunView {
   verdict: "approve" | "changes" | null;
   reviewedSha: string | null;
   reviewPublications?: ReviewPublicationStatus[];
+  triage?: TriageAdvice;
   tokensIn: number | null;
   tokensOut: number | null;
   cost: number | null;
   typicalMs: null;
 }
+
+export type TriageAdvice = TriageResult & { headSha: string };
 
 export interface ReviewPublicationStatus {
   kind: "summary" | "approval";
@@ -195,6 +200,7 @@ export interface Need {
   openedAt: Ms;
   title: string;
   summary: string;
+  triage?: TriageAdvice;
   pullRequest?: { number: number | null; headSha: string | null };
   options: NeedOption[];
   stuck: { cardId: Id; key: string; waiting: Waiting }[] | null;

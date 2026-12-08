@@ -59,6 +59,21 @@ Migration `0020-rest-merge-evidence` adds attribution for the offline REST landi
   offers a next action. A late pass for the closed attempt has no effect. A retry gets its own deadline and
   starts with the current commits.
 
+### G5. A failed gate gets advisory triage when capacity is available
+
+After a recorded runner failure, the scheduler can allocate one fresh triage run on the configured review
+route. Triage uses a reviewer slot and counts toward the batch limit. It leaves one reviewer slot and one batch seat free. Work, reviews and fixes have priority.
+The packet identifies the head, base and tested candidate. It carries bounded, redacted test names and
+log excerpts from the confirmed checkout, plus up to three previous outcomes for that pull request head.
+Expired and interrupted gates use the existing owner decision flow without a triage run.
+
+The gate failure and its owner actions are visible immediately. The card drawer, current Needs you entry and
+Insights show the recorded advice. A retry invalidates the old failure and cancels any outstanding triage
+for it. While start or cancellation is unconfirmed, the reviewer lease stays held and the card stays actionable.
+Only completed reports feed Insights. Medium confidence, low confidence and invalid results are recorded as
+unknown. A triage response supplies no evidence for gate or merge admission. The stored policy key
+`policy.gate_triage` set to `false` disables dispatch, including a reservation that has yet to be sent. See [D-018](../decisions.md).
+
 ## 3. Merge train through GitHub
 
 ### M1. Queue order and one merge at a time

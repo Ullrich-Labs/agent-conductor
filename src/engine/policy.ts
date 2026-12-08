@@ -1,6 +1,6 @@
 // Policy defaults (engine.md section 8), the "needs you" options (section 5) and the launch key.
 
-import type { AgentKind, NeedKind, Policy } from "./types.ts";
+import type { DispatchKind, NeedKind, Policy } from "./types.ts";
 
 const MINUTE = 60_000;
 
@@ -70,7 +70,7 @@ export const ATTEMPT_GRANTS: readonly (readonly [NeedKind, string])[] = [
 ];
 
 /** The launch key of an attempt; the same format as `launchKey` in src/db/runs.ts. */
-export function launchKey(installationId: string, cardId: number, kind: AgentKind, attempt: number): string {
+export function launchKey(installationId: string, cardId: number, kind: DispatchKind, attempt: number): string {
   return `${installationId}:card-${cardId}:${kind}:${attempt}`;
 }
 

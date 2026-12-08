@@ -275,3 +275,17 @@ A factory wrapping the bridge forwards `restoreReportRelays(recover, signal)` an
 both hooks for each registered server before starting the engine. Relay recovery uses the
 local app's scoped credential resolver and an authenticated T3 Code lookup. The wrapper
 returns the blocked launch keys reported by the bridge so the app can publish the health warning.
+
+
+### Gate triage workspace
+
+For a triage start, the T3 Code bridge uses the existing `existing_worktree` launch option to bind a
+fresh thread to an empty, owner-only directory under the host-local report directory. The name is derived
+from the launch key so recovery can find it again. The bridge checks that the directory is empty before
+dispatch and uses T3 Code's approval-required mode. The prompt carries the redacted evidence and the
+scoped report command, which reads JSON from stdin. The workspace contains no checkout or shared Git
+metadata. The bridge removes the directory once it sees the run end, if it is still empty.
+
+This launch option selects the agent's working directory. Enforcement of access to other absolute paths
+depends on the provider's sandbox. The agent is instructed to use only the supplied packet and the report
+relay.

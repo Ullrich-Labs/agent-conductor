@@ -1,10 +1,12 @@
 import { toUSVString } from "node:util";
 import { FINDING_SEVERITIES } from "../db/enums.ts";
+import type { TriageResult } from "../engine/triage.ts";
+import { sanitizeTriageResult } from "../triage-evidence.ts";
 import type { FixResult, ReviewResult, WorkResult } from "../engine/types.ts";
 
 export const REPORT_VERSION = 1;
 export const REPORT_ITEM_LIMIT = 100;
-export const REPORT_ROLES = ["work", "review", "fix"] as const;
+export const REPORT_ROLES = ["work", "review", "fix", "triage"] as const;
 export type AgentReportRole = (typeof REPORT_ROLES)[number];
 
 interface ReportEnvelope {
@@ -20,6 +22,7 @@ export type AgentReport = ReportEnvelope & (
   | { readonly role: "work"; readonly status: "done"; readonly result: WorkResult }
   | { readonly role: "review"; readonly status: "done"; readonly result: ReviewResult }
   | { readonly role: "fix"; readonly status: "done"; readonly result: FixResult }
+  | { readonly role: "triage"; readonly status: "done"; readonly result: TriageResult }
   | { readonly role: AgentReportRole; readonly status: "blocked"; readonly result: { readonly reason: string } }
 );
 
@@ -71,9 +74,13 @@ export function parseAgentReport(value: unknown): AgentReport | undefined {
   const { version, report_id, run_id, card_id, launch_key, role, status, result } = value;
   if (version !== REPORT_VERSION || typeof report_id !== "string" ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(report_id) ||
-    !integerId(run_id) || !integerId(card_id) || !text(launch_key, 256) || !isReportRole(role) || !object(result)) return;
+    !integerId(run_id) || !integerId(card_id) || !text(launch_key, 256) || !isReportRole(role)) return;
 
   const envelope = { version, report_id, run_id, card_id, launch_key } as const;
+  if (role === "triage" && (status === "done" || status === "blocked")) {
+    return { ...envelope, role, status: "done", result: sanitizeTriageResult(status === "done" ? result : null) };
+  }
+  if (!object(result)) return;
   if (status === "blocked" && fields(result, ["reason"]) && reportText(result.reason, 2048)) {
     return { ...envelope, role, status, result: { reason: result.reason } };
   }
@@ -90,7 +97,7 @@ export function parseAgentReport(value: unknown): AgentReport | undefined {
       !commit(reviewed_sha)) return;
     const findings = parseFindings(items);
     if (findings) return { ...envelope, role, status, result: { verdict, reviewed_sha: reviewed_sha.toLowerCase(), findings } };
-  } else {
+  } else if (role === "fix") {
     const { head_sha, addressed } = result;
     if (fields(result, ["head_sha", "addressed"]) && commit(head_sha) && Array.isArray(addressed) &&
       addressed.length <= REPORT_ITEM_LIMIT && addressed.every(integerId) && new Set(addressed).size === addressed.length) {

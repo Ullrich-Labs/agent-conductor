@@ -251,6 +251,71 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.match(page.root.html, /Not enough data · 0 completed batches/);
   });
 
+  await t.test("gate advice is escaped on the board, in the drawer and in Insights", async (ctx) => {
+    const { app, db, request } = application(ctx, "gate-advice");
+    const reason = '<img src=x onerror="alert(1)">';
+    const next = '<svg onload="alert(2)">';
+    const head = "a".repeat(40);
+    const cancelledText = "Cancelled advice fixture";
+    const id = app.write(() => {
+      const at = now - 1000;
+      const project = insertProject(db, { name: "Gate project", repo: "example/gate" }, at);
+      const card = insertCard(db, { project_id: project, source_key: "1", title: "Gate task",
+        url: "https://github.com/example/gate/issues/1" }, at, "fixture");
+      setCardPullRequest(db, card, { pr_number: 1, head_sha: head });
+      updateCardTaskPullRequest(db, card, JSON.stringify([1, "open", head]));
+      setCardStage(db, card, { stage: "review", waiting_on: "agent", at, actor: "fixture" });
+      const review = reserveRun(db, { card_id: card, kind: "review", review_pr_number: 1, base_sha: head,
+        deadline_at: now + 1 }, at);
+      transitionRun(db, review.id, "starting", at, "fixture");
+      transitionRun(db, review.id, "succeeded", at, "fixture", {
+        head_sha: head, result: { verdict: "approve", reviewed_sha: head, findings: [] },
+      });
+      db.prepare("INSERT INTO gate_review (card_id, review_run_id, pr_number, head_sha) VALUES (?, ?, 1, ?)")
+        .run(card, review.id, head);
+      setCardStage(db, card, { stage: "gate", waiting_on: "owner", at, actor: "fixture" });
+      for (const state of ["cancelled", "succeeded"]) {
+        const gate = db.prepare(`INSERT INTO gate_attempt
+          (card_id, review_run_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, started_at, deadline_at)
+          VALUES (?, ?, 1, ?, 'main', ?, ?, ?, ?)`)
+          .run(card, review.id, head, "b".repeat(40), "c".repeat(40), at, now + 1).lastInsertRowid;
+        db.prepare("UPDATE gate_attempt SET state = 'failed', failure = 'failed', finished_at = ? WHERE id = ?").run(at + 1, gate);
+        db.prepare("INSERT INTO gate_triage (gate_attempt_id, evidence) VALUES (?, '{}')").run(gate);
+        const triage = reserveRun(db, { card_id: card, kind: "triage", base_sha: head, deadline_at: now + 1 }, at + 1);
+        db.prepare("UPDATE gate_triage SET run_id = ? WHERE gate_attempt_id = ?").run(triage.id, gate);
+        transitionRun(db, triage.id, "starting", at + 1, "fixture");
+        transitionRun(db, triage.id, state, at + 2, "fixture", { result: state === "succeeded"
+          ? { category: "change_defect", confidence: "high", reason, next_step: next }
+          : { category: "unknown", confidence: "high", reason: cancelledText, next_step: cancelledText },
+        });
+        if (state === "cancelled") db.prepare("UPDATE gate_attempt SET invalidated_at = ? WHERE id = ?").run(at + 2, gate);
+      }
+      const event = recordEvent(db, { kind: "fixture", actor: "fixture", card_id: card, at });
+      openNeedsOwner(db, { card_id: card, kind: "gate_failed", reason: "A gate failed.",
+        options: ["retry_gate", "hold", "drop"], cause_event_id: event }, at);
+      return card;
+    });
+
+    const snapshot = (await request("/api/now")).json();
+    const gateNeed = snapshot.needs.find(({ kind }) => kind === "gate_failed");
+    const { renderDrawer, renderNeed } = await compiled.load("web/view.js");
+    const model = { openCardId: id, now, noteFor: null, pending: new Map(), drafts: new Map() };
+    const insight = (await request("/api/insights")).json();
+    assert.deepEqual(insight.triageCounts, { completed: 1, unknown: 0 });
+    assert.equal(insight.triage.length, 1);
+    const page = mountBrowser(ctx, browserOptions(request));
+    await compiled.load("web/insights-main.js", "?gate-advice");
+    await page.settled();
+    const drawer = renderDrawer(model, snapshot);
+    assert.match(drawer, /triage attempt 2 · succeeded/);
+    assert.match(drawer, /triage · cancelled/);
+    for (const html of [renderNeed(model, snapshot, gateNeed, "board"), drawer, page.root.html]) {
+      assert.match(html, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/);
+      assert.match(html, /&lt;svg onload=&quot;alert\(2\)&quot;&gt;/);
+      assert.ok(!html.includes(reason) && !html.includes(next) && !html.includes(cancelledText));
+    }
+  });
+
   await t.test("the batch routing preview shows the eligible default, recorded evidence gaps and fresh capacity", async (ctx) => {
     const { app, db, request } = application(ctx, "routing-preview");
     const at = now - 1000;

@@ -1,4 +1,5 @@
-import { all, readTransaction, type BatchRow, type Db } from "../db/index.ts";
+import { all, readTransaction, type BatchRow, type Db, type RunRow } from "../db/index.ts";
+import { triageAdvice } from "../db/gate.ts";
 import type { Policy } from "../engine/index.ts";
 import { emptyActivity, summarizeActivity } from "../insights/activity.ts";
 import { MINIMUM_SAMPLES, readBatchForecast } from "../insights/batch-data.ts";
@@ -9,6 +10,7 @@ import { readRoutingPreview } from "./routing-preview.ts";
 
 const ACTIVITY_WINDOW_MS = 30 * 86_400_000;
 const RECENT_BATCH_LIMIT = 20;
+const RECENT_TRIAGE_LIMIT = 20;
 
 type ActivityFacts = Parameters<typeof summarizeActivity>[1];
 type RecentBatch = BatchTiming & Pick<BatchRow, "name" | "project_id"> & { project: string };
@@ -31,6 +33,25 @@ function readActivity(db: Db, window: Parameters<typeof summarizeActivity>[0]) {
   });
 }
 
+function readTriage(db: Db, window: { from: number; until: number }): Pick<InsightsSnapshot, "triage" | "triageCounts"> {
+  const rows = all<Pick<RunRow, "kind" | "state" | "result" | "base_sha"> & {
+    cardTitle: string; project: string; finishedAt: number; completed: number; unknown: number;
+  }>(db, `SELECT r.kind, r.state, r.result, r.base_sha, c.title AS cardTitle, p.name AS project, r.ended_at AS finishedAt,
+    count(*) OVER () AS completed,
+    sum(CASE WHEN json_valid(r.result) THEN
+      coalesce(json_extract(r.result, '$.category'), 'unknown') = 'unknown' ELSE 1 END) OVER () AS unknown
+    FROM gate_triage t JOIN run r ON r.id = t.run_id JOIN card c ON c.id = r.card_id JOIN project p ON p.id = c.project_id
+    WHERE r.state = 'succeeded' AND r.ended_at >= :from AND r.ended_at <= :until
+    ORDER BY r.ended_at DESC, r.id DESC LIMIT :limit`, { ...window, limit: RECENT_TRIAGE_LIMIT });
+  return {
+    triageCounts: { completed: rows[0]?.completed ?? 0, unknown: rows[0]?.unknown ?? 0 },
+    triage: rows.flatMap((row) => {
+      const advice = triageAdvice(row);
+      return advice ? [{ ...advice, cardTitle: row.cardTitle, project: row.project, finishedAt: row.finishedAt }] : [];
+    }),
+  };
+}
+
 export function readInsights(db: Db, until: number, timezone: string, policyFor: (projectId?: number) => Policy,
   previewChoice: string | null): InsightsSnapshot {
   const from = until - ACTIVITY_WINDOW_MS;
@@ -43,6 +64,7 @@ export function readInsights(db: Db, until: number, timezone: string, policyFor:
     return {
       timezone, ...window, activity, minimumSamples: MINIMUM_SAMPLES,
       batches: batches.map((batch) => ({ ...batchInsight(db, batch, until), state: batch.state })),
+      ...readTriage(db, window),
       routing: readRoutingPreview(db, policyFor, window, previewChoice),
     };
   });

@@ -22,6 +22,7 @@ export type Id = number;
 
 /** The run kinds slice 1 starts: work, review and fix. */
 export type AgentKind = "work" | "review" | "fix";
+export type DispatchKind = AgentKind | "triage";
 
 // Policy ----------------------------------------------------------------------------------------------------
 
@@ -49,6 +50,7 @@ export interface Policy {
   gate: "off" | "core";
   merge: "owner" | "core";
   review_publication?: "summary" | "summary_and_approval";
+  gate_triage?: boolean;
   routing: Record<AgentKind, Route>;
   /** A review never runs on the server of the card's latest work or fix run (scheduler rule 5). */
   reviewer_other_server: boolean;
@@ -240,6 +242,8 @@ export interface View {
    * same transaction before calling `apply`. Null or absent: no other card has it.
    */
   pr_owner_card_id?: Id | null;
+  /** The current failed gate attempt, when it has a triage evidence packet. */
+  gate_triage?: { gate_attempt_id: Id; pr_number: Id; head_sha: string; run_id: Id | null };
   core_merge?: boolean;
   merge_intent_open?: boolean;
   /** The card whose outstanding merge intent holds the project's merge train. */
@@ -361,7 +365,8 @@ export interface Granted {
   type: "Granted";
   card_id: Id;
   batch_id: Id;
-  kind: AgentKind;
+  kind: DispatchKind;
+  gate_attempt_id?: Id;
   attempt: number;
   launch_key: string;
   parent_run_id: Id | null;
@@ -453,7 +458,8 @@ export type Change =
       /** A new run in `reserved`, its slot lease and nothing else; the start request is a separate `outbox`. */
       type: "run_reserve";
       card_id: Id;
-      kind: AgentKind;
+      kind: DispatchKind;
+      gate_attempt_id?: Id;
       attempt: number;
       launch_key: string;
       parent_run_id: Id | null;
@@ -595,7 +601,8 @@ export type WaitReason =
 
 /** The run a want asks for. */
 export interface RunPlan {
-  kind: AgentKind;
+  kind: DispatchKind;
+  gate_attempt_id?: Id;
   attempt: number;
   launch_key: string;
   parent_run_id: Id | null;
@@ -617,7 +624,7 @@ export interface Want {
   position: number | null;
   order_key: number;
   /** What the card needs next. */
-  need: AgentKind | "owner" | "nothing";
+  need: DispatchKind | "owner" | "nothing";
   /** Why it waits, or null when only the scheduler stands between the card and a run. */
   blocked: WaitReason | null;
   /** `stage_interval.waiting_on` for this want. */

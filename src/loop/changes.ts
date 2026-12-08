@@ -16,6 +16,10 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
         const run = reserveRun(db, change, change.at);
         if (run.launch_key !== change.launch_key || run.attempt !== change.attempt) throw new Error("Run changed before reservation.");
         acquireLease(db, change.slot_id, run.id, change.at);
+        if (change.gate_attempt_id !== undefined && !execute(db, `UPDATE gate_triage SET run_id = :runId
+          WHERE gate_attempt_id = :attemptId AND run_id IS NULL`, { runId: run.id, attemptId: change.gate_attempt_id })) {
+          throw new Error("The failed gate attempt already has a triage run.");
+        }
         break;
       }
       case "run_state": {

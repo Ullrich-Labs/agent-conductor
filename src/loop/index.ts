@@ -113,6 +113,7 @@ export class EngineLoop {
       ...options,
       call: this.#call,
       runtime: this.#runtime,
+      triageEnabled: (projectId) => this.policyFor(projectId).gate_triage === true,
       consumeReport: (run, at, ref) => this.#consumeReport(run, at, ref),
       assertOwner: () => this.#assertOwner(),
       safetyIntervalMs: this.#safetyInterval,
@@ -246,10 +247,12 @@ export class EngineLoop {
   readonly policyFor = (projectId?: number): Policy => {
     const id = db.getInstallationId(this.#db);
     const { corePipeline, reviewPublication } = this.#options;
+    const configured = (this.#options.policy ?? defaultPolicy)(id, projectId);
     return {
-      ...(this.#options.policy ?? defaultPolicy)(id, projectId),
+      ...configured,
       installation_id: id,
       gate: corePipeline ? "core" : "off",
+      gate_triage: Boolean(corePipeline && this.#options.reporting && configured.gate_triage !== false),
       merge: corePipeline ? "core" : "owner",
       review_publication: reviewPublication === undefined ? undefined
         : reviewPublication.reviewer ? "summary_and_approval" : "summary",

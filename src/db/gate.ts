@@ -1,8 +1,27 @@
 import { all, one, type Db } from "./connection.ts";
+import { sanitizeTriageResult } from "../triage-evidence.ts";
+import { unknownTriage } from "../engine/triage.ts";
+import type { RunRow } from "./runs.ts";
+import type { View } from "../engine/types.ts";
 import type { GateAttempt } from "../engine/gate.ts";
 
 export function currentGate(db: Db, cardId: number) {
   return one<GateAttempt & { failure: "failed" | "timed_out" | null }>(db, "SELECT * FROM gate_attempt WHERE card_id = :cardId AND invalidated_at IS NULL", { cardId });
+}
+
+export function currentGateTriage(db: Db, cardId: number): View["gate_triage"] {
+  return one<NonNullable<View["gate_triage"]>>(db, `SELECT t.gate_attempt_id, g.pr_number, g.head_sha, t.run_id
+    FROM gate_attempt g JOIN gate_triage t ON t.gate_attempt_id = g.id
+    WHERE g.card_id = :cardId AND g.invalidated_at IS NULL AND g.state = 'failed'`, { cardId });
+}
+
+export function triageAdvice(run: Pick<RunRow, "kind" | "state" | "result" | "base_sha">) {
+  if (run.kind !== "triage" || run.state !== "succeeded" || run.base_sha === null) return;
+  let result = unknownTriage();
+  if (run.result !== null) {
+    try { result = sanitizeTriageResult(JSON.parse(run.result)); } catch { /* Older or damaged result. */ }
+  }
+  return { ...result, headSha: run.base_sha };
 }
 
 /** A displaced capture can void the approval that existed when its request started. */

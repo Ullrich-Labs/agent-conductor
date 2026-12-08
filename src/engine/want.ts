@@ -6,6 +6,7 @@ import type {
   CardInfo,
   CardStage,
   DependencyInfo,
+  DispatchKind,
   FindingInfo,
   Id,
   NeedInfo,
@@ -52,6 +53,7 @@ export function canonical(view: View): View {
             needs: [...view.batch.needs].sort(byId).map(copyNeed),
           },
     pr_owner_card_id: view.pr_owner_card_id ?? null,
+    gate_triage: view.gate_triage,
     core_merge: view.core_merge,
     merge_intent_open: view.merge_intent_open,
     merge_intent_card_id: view.merge_intent_card_id,
@@ -109,7 +111,7 @@ export const NOT_COUNTED: readonly string[] = ["stale_commit", "same_head", "sta
 /** The id of the card's latest succeeded run that moved it, or 0: the current step began after it. */
 export function stepStart(runs: readonly RunInfo[]): Id {
   return runs.reduce(
-    (max, r) => (r.state === "succeeded" && (r.error_class === null || !NOT_COUNTED.includes(r.error_class)) && r.id > max ? r.id : max),
+    (max, r) => (r.kind !== "triage" && r.state === "succeeded" && (r.error_class === null || !NOT_COUNTED.includes(r.error_class)) && r.id > max ? r.id : max),
     0,
   );
 }
@@ -269,6 +271,15 @@ export function mergeTrainBlocker(view: View): Id | undefined {
     .sort((a, b) => a.position - b.position)[0]?.card_id;
 }
 
+/** An advisory run is scoped to the exact open failure and never releases its hold. */
+export function triageTarget(view: View): View["gate_triage"] {
+  const { card, gate_triage: target } = view;
+  const needs = openNeedsOf(view.needs);
+  if (target && card?.stage === "gate" && card.owner_held !== 1 &&
+      card.pr_number === target.pr_number && card.head_sha === target.head_sha && isObservedHead(card, target.head_sha) &&
+      needs.some((need) => need.kind === "gate_failed")) return target;
+}
+
 export function wantOf(view: View, policy: Policy): Want {
   const card = view.card;
   const membership = view.membership;
@@ -283,6 +294,15 @@ export function wantOf(view: View, policy: Policy): Want {
   };
   if (card === null) return blockedWant(base, "none", "nothing");
   if (isFinalStage(card.stage)) return blockedWant(base, "none", "nothing");
+  const batch = view.batch;
+  const triage = policy.gate_triage ? triageTarget(view) : undefined;
+  const canTriage = triage?.run_id === null && openRunOf(view.runs) === undefined &&
+    openNeedsOf(view.needs).every((entry) => entry.kind === "gate_failed") &&
+    membership !== null && batch?.id === membership.batch_id && batch.state === "running" &&
+    batch.open_runs.length < batch.parallel_limit;
+  if (canTriage) return { ...base, need: "triage", run: { ...plan(view, "triage", policy), gate_attempt_id: triage.gate_attempt_id },
+    blocked: null, on: "owner" };
+
   const need = needOfStage(card.stage);
   base.need = need;
   if (need === "work" || need === "review" || need === "fix") base.run = plan(view, need, policy);
@@ -290,7 +310,8 @@ export function wantOf(view: View, policy: Policy): Want {
   if (openNeedsOf(view.needs).length > 0) return blockedWant(base, "owner_decision", "owner");
   if (card.hold !== "none") return blockedWant(base, "held", "owner");
   const open = openRunOf(view.runs);
-  if (open !== undefined) {
+  const gateOrMerge = card.stage === "gate" || card.stage === "merge";
+  if (open !== undefined && (open.kind !== "triage" || !gateOrMerge)) {
     if (open.cancel_requested_at !== null) return blockedWant(base, "cancel_pending", "agent");
     if (open.state === "unknown") return blockedWant(base, "run_unclear", "agent");
     if (open.state === "running") return blockedWant(base, "agent_working", "agent");
@@ -309,7 +330,6 @@ export function wantOf(view: View, policy: Policy): Want {
   if (need === "nothing") return blockedWant(base, "none", "nothing");
   if (exhaustion(view, need, policy) !== null) return blockedWant(base, "owner_decision", "owner");
   if (need === "work" && dependencyOpen(view)) return blockedWant(base, "dependency_open", "dependency");
-  const batch = view.batch;
   if (membership === null || batch === null || batch.id !== membership.batch_id) {
     return blockedWant(base, "not_in_batch", "slot");
   }
@@ -320,7 +340,7 @@ export function wantOf(view: View, policy: Policy): Want {
   return { ...base, blocked: null, on: "slot" };
 }
 
-function plan(view: View, kind: AgentKind, policy: Policy): NonNullable<Want["run"]> {
+function plan(view: View, kind: DispatchKind, policy: Policy): NonNullable<Want["run"]> {
   const card = view.card!;
   const runs = view.runs;
   const attempt = runs.filter((r) => r.kind === kind).reduce((max, r) => Math.max(max, r.attempt), 0) + 1;

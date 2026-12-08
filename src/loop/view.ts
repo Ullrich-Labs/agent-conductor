@@ -1,5 +1,5 @@
 import * as db from "../db/index.ts";
-import { coreMergeState, currentGate, pendingExternalMergeAcks } from "../db/gate.ts";
+import { coreMergeState, currentGate, currentGateTriage, pendingExternalMergeAcks } from "../db/gate.ts";
 import type { BatchInfo, BatchLoad, NeedInfo, NeedKind, RunInfo, SlotInfo, View } from "../engine/index.ts";
 import { advisoryNeed, NEED_OPTIONS } from "../engine/policy.ts";
 import { dependencyDone, isFinalStage } from "../engine/want.ts";
@@ -80,6 +80,7 @@ export function buildView(
     })),
     membership,
     batch,
+    gate_triage: card?.stage === "gate" ? currentGateTriage(conn, card.id) : undefined,
     ...(card === undefined ? {} : coreMergeState(conn, card.id, card.project_id)),
     pr_owner_card_id: owner?.id === card?.id ? null : owner?.id ?? null,
   };

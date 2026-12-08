@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { validGitHubSha, type GateResult } from "../engine/gate.ts";
+import { gateFailureEvidence, hasPrivateKeyMaterial } from "../triage-evidence.ts";
 import type { GateRunner } from "../loop/ports.ts";
 
 export interface GateProject {
@@ -25,6 +26,36 @@ const STOP_WAIT_MS = 500;
 
 class GateFailure extends Error {}
 class GateStopFailure extends GateFailure {}
+
+/** Keep a bounded tail of complete lines, discarding any overlong line. */
+function outputTail() {
+  let tail = "";
+  let line = "";
+  let overflow = false;
+  let privateKeyFound = false;
+  let previousChunkTail = "";
+  return {
+    push(chunk: string) {
+      privateKeyFound ||= hasPrivateKeyMaterial(previousChunkTail + chunk);
+      previousChunkTail = chunk.slice(-800);
+      if (privateKeyFound) return;
+      const parts = chunk.split("\n");
+      for (const [index, part] of parts.entries()) {
+        if (!overflow && line.length + part.length <= 800) line += part;
+        else overflow = true;
+        if (index === parts.length - 1) break;
+        if (!overflow) tail = (tail + line + "\n").slice(-8192);
+        line = "";
+        overflow = false;
+      }
+    },
+    read() {
+      if (privateKeyFound) return undefined;
+      // Trimming may have cut the oldest line in the middle. Drop it in that case.
+      return (tail.length === 8192 ? tail.slice(tail.indexOf("\n") + 1) : tail) + (overflow ? "" : line);
+    },
+  };
+}
 
 function errno(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | undefined)?.code;
@@ -64,12 +95,12 @@ async function sweepScratch(root: string): Promise<void> {
 }
 
 function runProcess(executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv,
-  signal: AbortSignal, onOutput?: (chunk: string) => void): Promise<string> {
+  signal: AbortSignal, onOutput?: (chunk: string) => void, onErrorOutput?: (chunk: string) => void): Promise<string> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const git = executable === "/usr/bin/git";
     const child = spawn(executable, args, {
-      cwd, env, detached: true, stdio: ["ignore", git ? "pipe" : "ignore", "ignore"],
+      cwd, env, detached: true, stdio: ["ignore", git || onOutput ? "pipe" : "ignore", onErrorOutput ? "pipe" : "ignore"],
     });
     let output = "";
     let spawnError: Error | undefined;
@@ -79,6 +110,7 @@ function runProcess(executable: string, args: readonly string[], cwd: string, en
       if (onOutput) onOutput(chunk);
       else if (output.length < 4096) output += chunk;
     });
+    if (onErrorOutput) child.stderr?.setEncoding("utf8").on("data", onErrorOutput);
     const killGroup = () => {
       if (child.pid === undefined) return;
       try {
@@ -89,6 +121,7 @@ function runProcess(executable: string, args: readonly string[], cwd: string, en
         stopError = failure;
         stopTimer = setTimeout(() => {
           child.stdout?.destroy();
+          child.stderr?.destroy();
           child.unref();
           console.warn(failure.message);
           reject(failure);
@@ -135,6 +168,8 @@ export function createGateRunner({ projects, timeoutMs = 45 * 60_000, tempRoot =
       const stop = AbortSignal.any([signal, timeout]);
       let scratch: string | undefined;
       let sha: string | undefined;
+      const stdout = outputTail();
+      const stderr = outputTail();
       try {
         await startup;
         stop.throwIfAborted();
@@ -179,7 +214,7 @@ export function createGateRunner({ projects, timeoutMs = 45 * 60_000, tempRoot =
           "--setenv", "LC_ALL", "C", "--setenv", "GIT_CONFIG_NOSYSTEM", "1",
           "--setenv", "GIT_CONFIG_GLOBAL", "/dev/null", "--", "/bin/sh", "-ec",
           'cp -a /source/. /gate/checkout/; cd /gate/checkout; exec "$@"', "gate", ...project.command,
-        ], checkout, {}, stop);
+        ], checkout, {}, stop, stdout.push, stderr.push);
         stop.throwIfAborted();
         return { state: "passed", attempt_id: attempt.id, checked_out_sha: sha, full_gate: true };
       } catch (error) {
@@ -187,7 +222,9 @@ export function createGateRunner({ projects, timeoutMs = 45 * 60_000, tempRoot =
         if (signal.aborted) return { state: "cancelled", attempt_id: attempt.id, checked_out_sha: sha };
         const reason = timeout.aborted ? "The full gate reached its runner deadline."
           : error instanceof GateFailure ? error.message : "The runner could not prepare the local gate checkout.";
-        return { ...failure, checked_out_sha: sha, reason };
+        const captured = [stdout.read(), stderr.read()];
+        const evidence = captured.every((value) => value !== undefined) ? gateFailureEvidence(captured.join("\n")) : undefined;
+        return { ...failure, checked_out_sha: sha, reason, ...evidence };
       } finally {
         if (scratch !== undefined) await removeScratch(scratch);
       }

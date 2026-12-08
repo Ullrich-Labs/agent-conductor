@@ -46,8 +46,11 @@ test("runner gates the exact detached commit with a scrubbed environment and iso
   assert.equal(await readFile(marker, "utf8"), "owner");
   assert.deepEqual(await readdir(f.tempRoot), []);
   const wrong = { ...f.attempt, candidate_sha: f.tip };
-  assert.deepEqual(await f.runner(5_000).run(repo, wrong, new AbortController().signal),
-    { state: "failed", attempt_id: 1, checked_out_sha: f.tip, reason: "The sandbox or full gate command failed." });
+  const failure = await f.runner(5_000).run(repo, wrong, new AbortController().signal);
+  assert.equal(failure.state, "failed");
+  assert.equal(failure.attempt_id, 1);
+  assert.equal(failure.checked_out_sha, f.tip);
+  assert.equal(failure.reason, "The sandbox or full gate command failed.");
   assert.deepEqual(await readdir(f.tempRoot), []);
 });
 
@@ -106,6 +109,26 @@ test("runner rejects nested gitlinks even after a large tree listing", async (t)
     state: "failed", attempt_id: 1, checked_out_sha: candidate_sha,
     reason: "The gate cannot run on a candidate with Git submodules.",
   });
+});
+
+test("runner retains bounded, redacted failure output from both sandbox pipes", async (t) => {
+  const f = await fixture(t, "process.exit(0);");
+  const privatePath = ["", "home", "sample", "workspace"].join("/");
+  const credential = "ghp_" + "t".repeat(36);
+  substituteSandbox(t, process.execPath, ["-e", String.raw`
+    process.stdout.write("x".repeat(10000) + "\n");
+    process.stdout.write("not ok 1 - reads the card\n");
+    process.stderr.write("AssertionError: missing card\n");
+    process.stderr.write(${JSON.stringify(privatePath + "\n" + credential + "\n")});
+    process.exitCode = 1;
+  `]);
+  const result = await f.runner(5_000).run(repo, f.attempt, new AbortController().signal);
+  assert.equal(result.state, "failed");
+  assert.deepEqual(result.failing_tests, ["reads the card"]);
+  assert.match(result.log_excerpt ?? "", /AssertionError: missing card/);
+  assert.ok(!result.log_excerpt?.includes(privatePath));
+  assert.ok(!result.log_excerpt?.includes(credential));
+  assert.ok(!result.log_excerpt?.includes("x".repeat(100)));
 });
 
 function substituteSandbox(t: TestContext, executable: string, args: string[], started?: (pid: number) => void): void {

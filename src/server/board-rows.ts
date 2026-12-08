@@ -43,6 +43,7 @@ export function needInfo(row: NeedsOwnerRow): NeedInfo & Pick<NeedsOwnerRow, "op
 
 export function readPolicy(db: Db): Policy {
   const policy = defaultPolicy(getInstallationId(db));
+  policy.gate_triage = getSettingValue<boolean>(db, "policy.gate_triage");
   const maxFix = getSettingValue<number>(db, "policy.max_fix_rounds");
   const maxAttempts = getSettingValue<number>(db, "policy.max_attempts");
   if (Number.isSafeInteger(maxFix) && maxFix! >= 0) policy.max_fix_rounds = maxFix!;

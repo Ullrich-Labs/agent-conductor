@@ -65,12 +65,18 @@ function withGateRows(db: Db): Db {
       INSERT INTO gate_attempt
         (id, card_id, review_run_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, started_at, deadline_at)
         VALUES (${card}, ${card}, ${card + 2}, ${card}, '${head}', 'main', '${base}', '${candidate}', 0, 10);
-      UPDATE gate_attempt SET state = 'passed', finished_at = 1 WHERE id = ${card};
+      UPDATE gate_attempt SET state = 'failed', finished_at = 1, failure = 'failed' WHERE id = ${card};
+      INSERT INTO gate_triage (id, gate_attempt_id, evidence) VALUES (${card}, ${card}, '{}');
+      UPDATE gate_attempt SET invalidated_at = 1 WHERE id = ${card};
+      INSERT INTO gate_attempt
+        (id, card_id, review_run_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, started_at, deadline_at)
+        VALUES (${card + 2}, ${card}, ${card + 2}, ${card}, '${head}', 'main', '${base}', '${candidate}', 1, 10);
+      UPDATE gate_attempt SET state = 'passed', finished_at = 1 WHERE id = ${card + 2};
       UPDATE card SET stage = 'merge' WHERE id = ${card};
       INSERT INTO outbox (id, kind, dedupe_key, payload, card_id, created_at)
         VALUES (${card + 2}, 'merge', 'merge-${card}', '{}', ${card}, 1);
       INSERT INTO merge_intent (id, outbox_id, gate_attempt_id, project_id, batch_id)
-        VALUES (${card}, ${card + 2}, ${card}, 1, 1);
+        VALUES (${card}, ${card + 2}, ${card + 2}, 1, 1);
       INSERT INTO merge_observation (id, card_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, gated, observed_at)
         VALUES (${card}, ${card}, ${card}, '${head}', 'main', '${base}', '${candidate}', 0, 2);
       UPDATE outbox SET state = 'cancelled' WHERE id = ${card + 2};

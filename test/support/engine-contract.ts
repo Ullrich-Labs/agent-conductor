@@ -346,6 +346,7 @@ function synthetic(runId: number | null): boolean {
 function fromEngineChange(change: E.Change, needKinds: ReadonlyMap<number, E.NeedKind>): C.Change[] {
   switch (change.type) {
     case "run_reserve":
+      if (change.kind === "triage") throw new Error("Triage is outside the slice 1 contract.");
       return [
         {
           kind: "reserve_run",
@@ -586,6 +587,7 @@ export function assign(
   );
   return {
     grants: result.grants.map((g) => {
+      if (g.kind === "triage") throw new Error("Triage is outside the slice 1 contract.");
       const { launch_key } = g;
       return {
         kind: "Granted",

@@ -3,6 +3,7 @@ import { externalMergeAcknowledgments } from "../db/gate.ts";
 import { apply, type ApplyResult, type Change, type Fact, type Policy } from "../engine/index.ts";
 import type { TaskFact } from "../task-source/sync.ts";
 import { publicationReviewHead } from "../engine/want.ts";
+import { sanitizeTriageResult } from "../triage-evidence.ts";
 import { writeEngineChanges } from "./changes.ts";
 import { buildView } from "./view.ts";
 
@@ -53,7 +54,9 @@ function applyToSubject(
     const pr = publicationReviewHead(view);
     if (pr !== null) view.pr_owner_card_id = db.findCardByPullRequest(conn, view.card.project_id, pr.number)?.id ?? null;
   }
-  const result = apply(view, fact, at, current);
+  const input = fact.type === "RunReported" && view.runs.some((run) => run.id === target.runId && run.kind === "triage")
+    ? { ...fact, result: sanitizeTriageResult(fact.result) } : fact;
+  const result = apply(view, input, at, current);
   if (!recorded && (fact.type !== "RefreshWait" || result.reason === "applied")) {
     // Reports are stored on their run when accepted. The audit keeps the key and disposition even for invalid reports.
     const detail = fact.type === "RunReported" ? { launch: fact.launch_key } : fact;

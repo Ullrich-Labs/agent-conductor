@@ -1,6 +1,6 @@
 // Formatting only (section 5: the screens format times in the given time zone and show elapsed times).
 
-import type { Ms } from "../now/contract.ts";
+import type { Ms, TriageAdvice } from "../now/contract.ts";
 
 const clocks = new Map<string, Intl.DateTimeFormat>();
 
@@ -55,4 +55,17 @@ export function dateTime(time: Ms, timezone: string): string {
     dates.set(timezone, format);
   }
   return format.format(time).replace(",", "");
+}
+
+const triageLabels: Record<TriageAdvice["category"], string> = {
+  change_defect: "Defect in the change",
+  flaky_or_infrastructure: "Flaky test or infrastructure",
+  environment: "Environment problem",
+  test_update: "Test needs an update",
+  unknown: "Unknown",
+};
+
+export function renderTriageAdvice(advice: TriageAdvice): string {
+  return `<p><strong>${triageLabels[advice.category]}</strong> · ${escapeHtml(advice.reason)}
+    <br><strong>Suggested next step</strong> · ${escapeHtml(advice.next_step)}</p>`;
 }

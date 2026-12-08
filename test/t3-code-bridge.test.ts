@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -22,6 +22,72 @@ function permanent(error: unknown) {
 function refused(error: unknown) {
   return error instanceof RuntimeError && error.kind === "refused";
 }
+
+test("report-only T3 threads bind to separate empty workspaces and use the scoped relay", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "t3-triage-"));
+  const store = new DatabaseSync(":memory:");
+  const bridge = new T3CodeBridge({ endpoint: new URL("https://api.github.com"), bearer: "fixture",
+    store, reportDirectory: directory, installationId: "triage-fixture", runtimeMode: "full-access" });
+  t.after(() => { bridge.close(); store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const requests: { tag: string; payload: {
+    threadId: string; runtimeMode: string; workspaceStrategy: { type: string; worktreePath: string };
+    initialMessage: { messageId: string; text: string };
+  } }[] = [];
+  t.mock.method(globalThis, "fetch", async (input: URL) => {
+    if (input.pathname.endsWith("/rpc")) return Response.json({ ticket: "local-test" });
+    const launch = requests.find(({ payload }) => input.pathname.endsWith(encodeURIComponent(payload.threadId)))!.payload;
+    return Response.json({ projection: { thread: { id: launch.threadId, projectId: "fixture" },
+      runs: [{ id: "turn", threadId: launch.threadId, userMessageId: launch.initialMessage.messageId,
+        status: "completed", completedAt: "earlier" }] } });
+  });
+  class Socket extends EventTarget {
+    constructor() {
+      super();
+      queueMicrotask(() => this.dispatchEvent(new Event("open")));
+    }
+    send(body: string) {
+      requests.push(JSON.parse(body));
+      this.dispatchEvent(new MessageEvent("message", {
+        data: JSON.stringify({ _tag: "Exit", requestId: "1", exit: { _tag: "Success" } }),
+      }));
+    }
+    close() {}
+  }
+  const webSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
+  Object.defineProperty(globalThis, "WebSocket", { ...webSocket, value: Socket });
+  t.after(() => Object.defineProperty(globalThis, "WebSocket", webSocket));
+  const runtime = new T3CodeRuntime(bridge, () => undefined);
+  const reportUrl = "https://api.github.com" + "/api/agent/reports";
+  const firstBearer = `bridge.71.${randomBytes(32).toString("base64url")}`;
+  const secondBearer = `bridge.72.${randomBytes(32).toString("base64url")}`;
+  const start = {
+    launchKey: "triage-1", project: "fixture", prompt: "Only this bounded evidence.", reportOnly: true,
+    model: { provider: "codex", name: "example-model" }, reporting: { url: reportUrl, token: firstBearer },
+  } as const;
+  await assert.rejects(runtime.start({ ...start, worktree: { base: "a".repeat(40) } }), permanent);
+  await assert.rejects(runtime.start({ ...start, reporting: undefined }), permanent);
+  const one = await runtime.start(start);
+  const bearer = secondBearer;
+  const secondReport = { url: reportUrl, token: bearer };
+  await runtime.start({ ...start, launchKey: "triage-2", reporting: secondReport });
+  const [first, second] = requests.map(({ tag, payload }) => {
+    assert.equal(tag, "orchestration.launchThread");
+    assert.equal(payload.runtimeMode, "approval-required");
+    assert.equal(payload.workspaceStrategy.type, "existing_worktree");
+    const path = payload.workspaceStrategy.worktreePath;
+    assert.equal(dirname(path), directory);
+    assert.deepEqual(readdirSync(path), []);
+    assert.equal(lstatSync(path).mode & 0o777, 0o700);
+    assert.match(payload.initialMessage.text, /Only this bounded evidence/);
+    assert.match(payload.initialMessage.text, /<<'TRIAGE_REPORT'/);
+    assert.ok(!payload.initialMessage.text.includes(firstBearer) && !payload.initialMessage.text.includes(secondBearer));
+    return path;
+  });
+  assert.notEqual(first, second);
+  assert.equal((await runtime.status(one)).status, "idle");
+  assert.equal(existsSync(first!), false);
+  assert.equal(existsSync(second!), true);
+});
 
 test("bridge fix turns recover lost replies and keep their reports and cancellation separate", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "t3-bridge-"));
