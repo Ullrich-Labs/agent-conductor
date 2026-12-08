@@ -111,9 +111,10 @@ test("production screens render SQLite snapshots and live changes from the compi
   const compiled = build(t);
   const { createConfiguredApp } = await compiled.load("index.js");
   const { loadAssets } = await compiled.load("server/assets.js");
+  const { recordBatchForecast } = await compiled.load("insights/batch-data.js");
   const {
     addFinding, addSlot, getHost, getNeedsOwner, insertBatch, insertCard, insertHost, insertProject,
-    openDatabase, reserveRun, setBatchState, setCardStage, transitionRun, updateCardDetails,
+    openDatabase, openNeedsOwner, recordEvent, recordOwnerAction, reserveRun, setBatchState, setCardStage, transitionRun, updateCardDetails,
   } = await compiled.load("db/index.js");
   const { bootstrapAdmin } = await compiled.load("auth/index.js");
   const now = Date.UTC(2026, 1, 2, 12);
@@ -243,6 +244,7 @@ test("production screens render SQLite snapshots and live changes from the compi
     await page.settled();
     assert.deepEqual(page.requests, ["/api/insights"]);
     assert.match(page.root.html, /href="\/insights" aria-current="page">Insights/);
+    assert.match(page.root.html, /href="\/insights\?view=weekly">Weekly report/);
     assert.match(page.root.html, /0 cards with measured time/);
     assert.match(page.root.html, /Not enough data · 0 completed batches/);
   });
@@ -376,6 +378,232 @@ test("production screens render SQLite snapshots and live changes from the compi
     const response = await request("/api/insights");
     assert.equal(response.statusCode, 200);
     assert.deepEqual(response.json().batches.map((batch) => batch.name), ["Visible batch"]);
+  });
+
+  await t.test("the weekly report compares calendar weeks and renders measured activity for a viewer", async (ctx) => {
+    const timezone = "America/New_York";
+    const previous = Date.UTC(2026, 1, 23, 5);
+    const from = Date.UTC(2026, 2, 2, 5);
+    const until = Date.UTC(2026, 2, 9, 4);
+    const at = Date.UTC(2026, 2, 11, 12);
+    const minute = 60_000;
+    const { app, db } = openApp(ctx, "weekly-report", { now: () => at, timezone });
+    const viewer = session(db, "fixture-weekly-viewer", "viewer", at);
+    const operator = session(db, "fixture-weekly-operator", "operator", at);
+    const request = (path, options) => dispatch(app.handler, path, { ...viewer, ...options });
+    const search = "?view=weekly&week=2026-03-08";
+    const pagePath = "/insights" + search;
+    const apiPath = "/api" + pagePath;
+    const guestPage = await dispatch(app.handler, pagePath, { headers: { accept: "text/html" } });
+    assert.equal(guestPage.statusCode, 302);
+    assert.equal(guestPage.headers.get("location"), "/sign-in?next=/insights");
+    assert.equal((await dispatch(app.handler, apiPath)).statusCode, 401);
+    assert.equal((await request(pagePath)).statusCode, 200);
+
+    const ids = app.write(() => {
+      const project_id = insertProject(db, { name: "Measured project", repo: "example/measured" }, previous - 400 * minute);
+      const thinProject = insertProject(db, { name: "New project", repo: "example/thin" }, previous);
+      function batch(name, start, finish, recorded = true, project = project_id) {
+        const id = insertBatch(db, { project_id: project, name }, start);
+        setBatchState(db, id, "running", start);
+        if (recorded) recordBatchForecast(db, id);
+        if (finish !== null) setBatchState(db, id, "done", finish);
+        return id;
+      }
+      for (const [start, length] of [[previous - 30 * minute, 4], [previous - 20 * minute, 6], [previous - 10 * minute, 8]]) {
+        batch("Forecast training", start, start + length * minute);
+      }
+      batch("Prior batch", previous + minute, previous + 10 * minute);
+      const stillOpen = batch("Open from a prior week", previous + 60 * minute, null, true, thinProject);
+      const carryover = batch("Carryover", from - 10 * minute, from);
+      const measured = batch("Measured <batch>", from + minute, from + 4 * minute);
+      const legacy = batch("Legacy batch", from + 20 * minute, from + 30 * minute, false);
+      const later = batch("Finishes next week", from + 30 * minute, until);
+      const thin = batch("Thin history", from + 40 * minute, null, true, thinProject);
+      for (let offset = 1; offset <= 21; offset++) batch(`Other batch ${offset}`, from + (40 + offset) * minute, null, true, thinProject);
+      batch("Starts next week", until, null, true, thinProject);
+
+      const card = insertCard(db, { project_id, source_key: "9", title: "Measured card", url: "https://github.com/example/measured/issues/9" },
+        from - 10 * minute, "fixture");
+      setCardStage(db, card, { stage: "review", waiting_on: "owner", at: from - 10 * minute, actor: "fixture" });
+      setCardStage(db, card, { stage: "fix", waiting_on: "agent", at: from + 20 * minute, actor: "fixture" });
+      setCardStage(db, card, { stage: "done", waiting_on: "nothing", at: from + 23 * minute, actor: "fixture" });
+      const review = reserveRun(db, { card_id: card, kind: "review", deadline_at: until + minute }, from - 10 * minute);
+      transitionRun(db, review.id, "starting", from - 9 * minute, "fixture");
+      transitionRun(db, review.id, "failed", from + 2 * minute, "fixture");
+      addFinding(db, { run_id: review.id, severity: "minor", title: "Prior finding" }, from - 2 * minute);
+      addFinding(db, { run_id: review.id, severity: "major", title: "Boundary finding" }, from);
+      addFinding(db, { run_id: review.id, severity: "blocker", title: "Next week finding" }, until);
+      const fix = reserveRun(db, { card_id: card, kind: "fix", deadline_at: from + 20 * minute }, from + 2 * minute);
+      transitionRun(db, fix.id, "starting", from + 2 * minute, "fixture");
+      transitionRun(db, fix.id, "failed", from + 4 * minute, "fixture");
+
+      const cause = recordEvent(db, { kind: "fixture", card_id: card, at: from - minute, actor: "fixture" });
+      const need = openNeedsOwner(db, { card_id: card, kind: "wait_overdue", reason: "Fixture decision", cause_event_id: cause }, from - minute);
+      recordOwnerAction(db, { user_id: operator.id, card_id: card, kind: "fixture", needs_owner_id: need, at: from });
+      recordOwnerAction(db, { user_id: operator.id, card_id: card, kind: "fixture", at: from + minute });
+      return { carryover, measured, legacy, later, thin, stillOpen };
+    });
+
+    const response = await request(apiPath);
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const { week, previousWeek, batches } = response.json();
+    assert.equal(week.from, from);
+    assert.equal(week.until, until);
+    assert.equal(week.observedUntil, until);
+    assert.equal(previousWeek.from, previous);
+    assert.equal(week.batchesInPeriod, 27);
+    assert.equal(week.batchesStarted, 25);
+    assert.equal(week.batchesCompleted, 3);
+    assert.equal(previousWeek.batchesStarted, 3);
+    assert.equal(previousWeek.batchesCompleted, 1);
+    assert.equal(batches.length, 27);
+    assert.equal(batches.some((batch) => batch.name === "Starts next week"), false);
+    const findBatch = (id) => batches.find((batch) => batch.id === id);
+    assert.equal(findBatch(ids.carryover).actualFinishAt, from);
+    assert.equal(findBatch(ids.measured).sampleSize, 5);
+    assert.equal(findBatch(ids.measured).score.errorMs, -5 * minute);
+    assert.equal(findBatch(ids.legacy).source, "historical");
+    assert.equal(findBatch(ids.legacy).score, null);
+    assert.equal(findBatch(ids.later).actualFinishAt, null);
+    assert.equal(findBatch(ids.later).outcome, null);
+    assert.equal(findBatch(ids.thin).forecast, null);
+    assert.equal(findBatch(ids.stillOpen).outcome, null);
+    assert.equal(week.scoredForecasts, 2);
+    assert.equal(week.meanAbsoluteErrorMs, 4 * minute);
+    assert.equal(previousWeek.scoredForecasts, 1);
+    assert.equal(previousWeek.meanAbsoluteErrorMs, 3 * minute);
+    assert.equal(week.activity.cardTimeMs.owner, 20 * minute);
+    assert.equal(previousWeek.activity.cardTimeMs.owner, 10 * minute);
+    assert.equal(week.activity.runTimeMs.review, 2 * minute);
+    assert.equal(previousWeek.activity.runTimeMs.review, 9 * minute);
+    assert.equal(week.activity.fixAttemptsStarted, 1);
+    assert.equal(previousWeek.activity.fixAttemptsStarted, 0);
+    assert.deepEqual(week.activity.reviewFindings, { blocker: 0, major: 1, minor: 0, nit: 0 });
+    assert.deepEqual(previousWeek.activity.reviewFindings, { blocker: 0, major: 0, minor: 1, nit: 0 });
+    assert.equal(week.activity.ownerDecisions, 1);
+    assert.equal(previousWeek.activity.ownerDecisions, 0);
+
+    const page = mountBrowser(ctx, { ...browserOptions(request), search });
+    await compiled.load("web/insights-main.js", "?weekly");
+    await page.settled();
+    assert.deepEqual(page.requests, [apiPath]);
+    assert.match(page.root.html, /<h1>Weekly report<\/h1>/);
+    assert.match(page.root.html, /name="week" type="date" value="2026-03-02"/);
+    assert.match(page.root.html, /Print report/);
+    assert.match(page.root.html, /America\/New_York/);
+    assert.match(page.root.html, /Mean absolute forecast error<\/th><td>4 min<\/td>\s*<td>3 min<\/td><td>\+1 min/);
+    assert.match(page.root.html, /Waiting for the owner<\/th><td>20 min<\/td>\s*<td>10 min<\/td><td>\+10 min/);
+    assert.match(page.root.html, /Measured &lt;batch&gt;/);
+    assert.match(page.root.html, /5 min early/);
+    assert.match(page.root.html, /Historical estimate/);
+    assert.match(page.root.html, /0 completed batches <small>3 needed/);
+  });
+
+  await t.test("the weekly report handles empty and invalid selections", async (ctx) => {
+    const { request } = application(ctx, "weekly-empty");
+    const search = "?view=weekly&week=2026-01-25";
+    const path = "/api/insights";
+    assert.equal((await request(path + "?view=weekly&week=2026-02-30")).statusCode, 400);
+    const empty = (await request(path + search)).json();
+    assert.equal(empty.week.hasActivity, false);
+    assert.equal(empty.previousWeek.hasActivity, false);
+    assert.equal(empty.week.meanAbsoluteErrorMs, null);
+    assert.deepEqual(empty.batches, []);
+    const current = (await request(path + "?view=weekly")).json();
+    assert.equal(current.week.startDate, "2026-02-02");
+    assert.equal(current.week.observedUntil, now);
+    assert.equal(current.previousWeek.observedUntil - current.previousWeek.from, now - current.week.from);
+
+    const page = mountBrowser(ctx, { ...browserOptions(request), search });
+    await compiled.load("web/insights-main.js", "?weekly-empty");
+    await page.settled();
+    assert.match(page.root.html, /No activity was recorded for the selected week/);
+    assert.match(page.root.html, /Owner decisions<\/th><td>Unknown<\/td>\s*<td>Unknown<\/td><td>Not enough data/);
+    assert.match(page.root.html, /Scored forecasts<\/th><td>Unknown<\/td>\s*<td>Unknown<\/td><td>Not enough data/);
+    assert.match(page.root.html, /Mean absolute forecast error<\/th><td>Unknown<\/td>\s*<td>Unknown<\/td><td>Not enough data/);
+    assert.match(page.root.html, /Waiting for the owner<\/th><td>Unknown<\/td>\s*<td>Unknown<\/td><td>Not enough data/);
+    assert.match(page.root.html, /No recorded batches in this period/);
+  });
+
+  await t.test("a future weekly report shows Not started and keeps the prior week's measured data", async (ctx) => {
+    const { app, db, request } = application(ctx, "weekly-future");
+    app.write(() => {
+      const project_id = insertProject(db, { name: "Weekly project", repo: "example/weekly" }, now - 20_000);
+      const batch = insertBatch(db, { project_id, name: "Already completed" }, now - 20_000);
+      setBatchState(db, batch, "running", now - 20_000);
+      setBatchState(db, batch, "done", now - 10_000);
+    });
+    const search = "?view=weekly&week=2026-02-09";
+    const serverPage = await request("/insights" + search);
+    const response = await request("/api/insights" + search);
+    assert.equal(serverPage.statusCode, 200);
+    assert.equal(response.statusCode, 200);
+    const { week, previousWeek, batches } = response.json();
+    assert.equal(week.observedUntil, week.from);
+    assert.equal(week.hasActivity, false);
+    assert.deepEqual(batches, []);
+    assert.equal(previousWeek.observedUntil, now);
+    assert.equal(previousWeek.batchesCompleted, 1);
+
+    const page = mountBrowser(ctx, { ...browserOptions(request), search, html: serverPage.chunks.join("") });
+    await compiled.load("web/insights-main.js", "?weekly-future");
+    await page.settled();
+    assert.match(page.root.html, />Not started</);
+    assert.doesNotMatch(page.root.html, /No activity was recorded|No recorded batches|No change/);
+    assert.match(page.root.html, /Batches completed<\/th><td>Unknown<\/td>\s*<td>1<\/td><td>Not enough data/);
+    assert.match(page.root.html, /Scored forecasts<\/th><td>Unknown<\/td>\s*<td>0<\/td><td>Not enough data/);
+    assert.match(page.root.html, /Waiting for the owner<\/th><td>Unknown<\/td>\s*<td>Unknown<\/td><td>Not enough data/);
+    assert.match(page.root.html, /Prior week measured through <time datetime="2026-02-02T12:00:00.000Z"/);
+  });
+
+  await t.test("a week in progress across the spring clock change excludes later prior-week events", async (ctx) => {
+    const at = Date.UTC(2026, 2, 8, 16); // Sunday 12:00 EDT
+    const previousCutoff = Date.UTC(2026, 2, 1, 16); // Sunday 11:00 EST
+    const minute = 60_000;
+    const { app, db } = openApp(ctx, "weekly-spring", { now: () => at, timezone: "America/New_York" });
+    const viewer = session(db, "fixture-spring-viewer", "viewer", at);
+    const request = (path, options) => dispatch(app.handler, path, { ...viewer, ...options });
+    app.write(() => {
+      const project_id = insertProject(db, { name: "Spring project", repo: "example/spring" }, previousCutoff - 10 * minute);
+      const priorCard = insertCard(db, { project_id, source_key: "1", title: "Prior review", url: "https://github.com/example/spring/issues/1" },
+        previousCutoff - 10 * minute, "fixture");
+      const review = reserveRun(db, { card_id: priorCard, kind: "review", deadline_at: previousCutoff + 20 * minute }, previousCutoff - 10 * minute);
+      transitionRun(db, review.id, "starting", previousCutoff - 8 * minute, "fixture");
+      addFinding(db, { run_id: review.id, severity: "minor", title: "Before cutoff" }, previousCutoff - 1);
+      addFinding(db, { run_id: review.id, severity: "major", title: "At cutoff" }, previousCutoff);
+      addFinding(db, { run_id: review.id, severity: "blocker", title: "After cutoff" }, previousCutoff + 1);
+      transitionRun(db, review.id, "failed", previousCutoff + 5 * minute, "fixture");
+      setCardStage(db, priorCard, { stage: "done", waiting_on: "nothing", at: previousCutoff + 5 * minute, actor: "fixture" });
+
+      const starts = Date.UTC(2026, 2, 8, 6, 45); // 01:45 EST
+      const ends = Date.UTC(2026, 2, 8, 7, 15); // 03:15 EDT
+      const card = insertCard(db, { project_id, source_key: "2", title: "Crosses the clock change", url: "https://github.com/example/spring/issues/2" },
+        starts, "fixture");
+      setCardStage(db, card, { stage: "working", waiting_on: "agent", at: starts, actor: "fixture" });
+      setCardStage(db, card, { stage: "done", waiting_on: "nothing", at: ends, actor: "fixture" });
+    });
+
+    const search = "?view=weekly&week=2026-03-08";
+    const response = await request("/api/insights" + search);
+    assert.equal(response.statusCode, 200);
+    const { week, previousWeek } = response.json();
+    assert.equal(week.observedUntil, at);
+    assert.equal(week.until, Date.UTC(2026, 2, 9, 4));
+    assert.equal(week.activity.cardTimeMs.agent, 30 * minute);
+    assert.equal(previousWeek.observedUntil, previousCutoff);
+    assert.equal(previousWeek.activity.runTimeMs.review, 8 * minute);
+    assert.deepEqual(previousWeek.activity.reviewFindings, { blocker: 0, major: 0, minor: 1, nit: 0 });
+
+    const page = mountBrowser(ctx, { ...browserOptions(request), search });
+    await compiled.load("web/insights-main.js", "?weekly-spring");
+    await page.settled();
+    assert.match(page.root.html, /Both weeks use the shorter available span/);
+    assert.match(page.root.html, /Selected week measured through <time datetime="2026-03-08T16:00:00.000Z"/);
+    assert.match(page.root.html, /Prior week measured through <time datetime="2026-03-01T16:00:00.000Z"/);
+    assert.match(page.root.html, /Review findings<\/th><td>0<\/td>\s*<td>1<\/td><td>−1/);
+    assert.match(page.root.html, /With an agent<\/th><td>30 min<\/td>\s*<td>0 s<\/td><td>\+30 min/);
   });
 
   await t.test("the public sign-in page posts to the auth endpoint and returns to Settings", async (ctx) => {

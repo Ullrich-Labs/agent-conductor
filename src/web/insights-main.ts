@@ -1,10 +1,11 @@
-import type { BatchInsight, InsightsSnapshot } from "../insights/contract.ts";
+import type { BatchInsight, InsightsSnapshot, WeeklyBatch, WeeklyReportPeriod, WeeklyReportSnapshot } from "../insights/contract.ts";
 import { renderBrand, renderNav } from "./chrome.ts";
 import { escapeHtml as h, plural, span } from "./format.ts";
 
 const root = document.getElementById("app")!;
 const brand = document.querySelector('meta[name="app-name"]')?.getAttribute("content") ?? "";
 const header = `<header class="top">${renderBrand(brand)}${renderNav("insights", null)}</header>`;
+const weeklyUrl = "/insights?view=weekly";
 
 const cardLabels = {
   agent: "With an agent", slot: "Waiting for a slot", dependency: "Waiting for a dependency",
@@ -46,7 +47,7 @@ function renderActivity({ activity: a }: InsightsSnapshot): string {
 }
 
 function renderBatch(
-  batch: BatchInsight, minimumSamples: number, time: (at: number) => string,
+  batch: BatchInsight | WeeklyBatch, minimumSamples: number, time: (at: number) => string,
 ): string {
   const { forecast, score, sampleSize } = batch;
   const historical = batch.source === "historical";
@@ -54,9 +55,10 @@ function renderBatch(
     : score.errorMs === 0 ? "On forecast"
       : `${duration(score.absoluteErrorMs)} ${score.errorMs < 0 ? "early" : "late"}`;
   const actual = batch.actualFinishAt !== null ? time(batch.actualFinishAt)
-    : batch.state === "running" || batch.state === "paused" ? "Unknown · awaiting finish" : "Unknown";
+    : "state" in batch && (batch.state === "running" || batch.state === "paused") ? "Unknown · awaiting finish" : "Unknown";
+  const state = "state" in batch ? batch.state : batch.outcome;
   return `<tr>
-    <th scope="row">${h(batch.name)}<small>${h(batch.project)} · ${batch.state}</small></th>
+    <th scope="row">${h(batch.name)}<small>${h(batch.project)}${state ? ` · ${state}` : ""}</small></th>
     <td>${batch.startedAt === null ? "Unknown" : time(batch.startedAt)}</td>
     <td>${forecast ? time(forecast.typicalFinishAt) : "Not enough data"}
       ${forecast ? `<small>${historical ? "Historical estimate" : "Recorded at start"}</small>` : ""}</td>
@@ -67,14 +69,30 @@ function renderBatch(
   </tr>`;
 }
 
-function renderInsights(snapshot: InsightsSnapshot): string {
+function batchTable(batches: readonly (BatchInsight | WeeklyBatch)[], minimumSamples: number, time: (at: number) => string): string {
+  return `<div class="panel insight-table" role="region" aria-labelledby="forecasts-title" tabindex="0">
+    <table>
+      <thead><tr><th scope="col">Batch</th><th scope="col">Started</th><th scope="col">Median forecast</th>
+        <th scope="col">Historical 80th percentile</th><th scope="col">Actual finish</th>
+        <th scope="col">Error</th><th scope="col">Sample</th></tr></thead>
+      <tbody>${batches.map((batch) => renderBatch(batch, minimumSamples, time)).join("")}</tbody>
+    </table>
+  </div>`;
+}
+
+function timeInZone(timezone: string) {
   const format = new Intl.DateTimeFormat("en-GB", {
     year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
-    hourCycle: "h23", timeZone: snapshot.timezone,
+    hourCycle: "h23", timeZone: timezone,
   });
-  const time = (at: number) => `<time datetime="${new Date(at).toISOString()}">${h(format.format(at))}</time>`;
+  return (at: number) => `<time datetime="${new Date(at).toISOString()}">${h(format.format(at))}</time>`;
+}
+
+function renderInsights(snapshot: InsightsSnapshot): string {
+  const time = timeInZone(snapshot.timezone);
   return `${header}<main class="screen insights">
     <div class="insight-title"><h1>Insights</h1><span class="dim">As of ${time(snapshot.until)} · ${h(snapshot.timezone)}</span>
+      <a class="btn sm" href="${weeklyUrl}">Weekly report</a>
       <a class="btn sm" href="/insights">Refresh</a></div>
     ${renderActivity(snapshot)}
     <section class="insight-section" aria-labelledby="forecasts-title">
@@ -82,34 +100,133 @@ function renderInsights(snapshot: InsightsSnapshot): string {
       ${snapshot.batches.length === 0
         ? `<p class="panel insight-empty">Not enough data · 0 completed batches</p>`
         : `<p class="dim">Forecasts use earlier completed batches from the same project. Error is measured against the median forecast recorded at start.</p>
-          <div class="panel insight-table" role="region" aria-labelledby="forecasts-title" tabindex="0">
-            <table>
-              <thead><tr><th scope="col">Batch</th><th scope="col">Started</th><th scope="col">Median forecast</th>
-                <th scope="col">Historical 80th percentile</th><th scope="col">Actual finish</th>
-                <th scope="col">Error</th><th scope="col">Sample</th></tr></thead>
-              <tbody>${snapshot.batches.map((batch) => renderBatch(batch, snapshot.minimumSamples, time)).join("")}</tbody>
-            </table>
-          </div>`}
+          ${batchTable(snapshot.batches, snapshot.minimumSamples, time)}`}
     </section>
   </main>`;
 }
 
+const dates = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" });
+function weekLabel(week: WeeklyReportPeriod): string {
+  return h(dates.formatRange(new Date(week.startDate), new Date(week.endDate)));
+}
+
+function weekPicker(date: string): string {
+  return `<form class="weekly-picker" action="/insights" method="get">
+    <input type="hidden" name="view" value="weekly">
+    <label for="weekly-date">Week containing</label>
+    <input id="weekly-date" name="week" type="date" value="${h(date)}" required>
+    <button class="btn sm" type="submit">Show week</button>
+  </form>`;
+}
+
+function comparisonRow(
+  label: string, current: number | null, previous: number | null, display: (value: number) => string,
+): string {
+  const delta = current === null || previous === null ? null : current - previous;
+  const change = delta === null ? "Not enough data" : delta === 0 ? "No change" : `${delta > 0 ? "+" : "−"}${display(Math.abs(delta))}`;
+  return `<tr><th scope="row">${label}</th><td>${current === null ? "Unknown" : display(current)}</td>
+    <td>${previous === null ? "Unknown" : display(previous)}</td><td>${change}</td></tr>`;
+}
+
+function renderWeeklyReport({ week, previousWeek, timezone, batches, minimumSamples }: WeeklyReportSnapshot): string {
+  const time = timeInZone(timezone);
+  const measure = (label: string, read: (period: WeeklyReportPeriod) => number | null, display: (value: number) => string = String) => {
+    const value = (period: WeeklyReportPeriod) => period.observedUntil > period.from && period.hasActivity ? read(period) : null;
+    return comparisonRow(label, value(week), value(previousWeek), display);
+  };
+  const totalFindings = (period: WeeklyReportPeriod) => Object.values(period.activity.reviewFindings).reduce((sum, n) => sum + n, 0);
+  const waits = (Object.keys(cardLabels) as (keyof typeof cardLabels)[]).map((key) => measure(cardLabels[key],
+    (period) => period.activity.timedCards > 0 ? period.activity.cardTimeMs[key] : null, duration)).join("");
+  const started = week.observedUntil > week.from;
+  const status = started ? "No activity was recorded for the selected week." : "Not started";
+  const priorCutoff = `Prior week measured through ${time(previousWeek.observedUntil)}.`;
+  let periodNote = "";
+  if (started && week.observedUntil < week.until) {
+    periodNote = `Both weeks use the shorter available span so they cover the same elapsed time from Monday. Selected week measured through ${time(week.observedUntil)}. ${priorCutoff}`;
+  } else if (previousWeek.observedUntil > previousWeek.from && previousWeek.observedUntil < previousWeek.until) {
+    periodNote = priorCutoff;
+  }
+  return `${header}<main class="screen insights weekly-report">
+    <div class="insight-title"><h1>Weekly report</h1>
+      <div class="weekly-controls"><a class="btn sm" href="/insights">Back to Insights</a>
+        <button class="btn sm" type="button" id="print-weekly-report">Print report</button></div>
+    </div>
+    <div class="weekly-toolbar">${weekPicker(week.startDate)}
+      <p class="dim">${weekLabel(week)} · ${h(timezone)} · All projects</p>
+    </div>
+    ${periodNote ? `<p class="dim">${periodNote}</p>` : ""}
+    ${week.hasActivity ? "" : `<p class="panel insight-empty">${status}</p>`}
+    <section class="insight-section" aria-labelledby="weekly-metrics-title">
+      <h2 id="weekly-metrics-title">Activity and change</h2>
+      <p class="dim">Counts reflect recorded events. Owner decisions are responses to Needs you entries.</p>
+      <div class="panel insight-table weekly-metrics" role="region" aria-labelledby="weekly-metrics-title" tabindex="0">
+        <table>
+          <thead><tr><th scope="col">Measure</th><th scope="col">Selected week<small>${weekLabel(week)}</small></th>
+            <th scope="col">Prior week<small>${weekLabel(previousWeek)}</small></th><th scope="col">Change</th></tr></thead>
+          <tbody>
+            ${measure("Batches open or finished", (period) => period.batchesInPeriod)}
+            ${measure("Batches started", (period) => period.batchesStarted)}
+            ${measure("Batches completed", (period) => period.batchesCompleted)}
+            ${measure("Fix attempts started", (period) => period.activity.fixAttemptsStarted)}
+            ${measure("Review findings", totalFindings)}
+            ${measure("Blocker findings", (period) => period.activity.reviewFindings.blocker)}
+            ${measure("Major findings", (period) => period.activity.reviewFindings.major)}
+            ${measure("Minor findings", (period) => period.activity.reviewFindings.minor)}
+            ${measure("Nit findings", (period) => period.activity.reviewFindings.nit)}
+            ${measure("Owner decisions", (period) => period.activity.ownerDecisions)}
+            ${measure("Mean absolute forecast error", (period) => period.meanAbsoluteErrorMs, duration)}
+            ${measure("Scored forecasts", (period) => period.scoredForecasts)}
+          </tbody>
+          <tbody>
+            <tr class="weekly-group"><th scope="rowgroup" colspan="4">Card time by wait reason</th></tr>
+            ${measure("Cards with measured time", (period) => period.activity.timedCards)}
+            ${waits}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    ${started ? `<section class="insight-section" aria-labelledby="forecasts-title">
+      <h2 id="forecasts-title">Batch forecasts and actuals</h2>
+      ${batches.length === 0 ? `<p class="panel insight-empty">No recorded batches in this period.</p>`
+        : `<p class="dim">Includes batches open or finished during the period. Error uses the median forecast recorded at start for batches completed in the period.</p>
+          ${batchTable(batches, minimumSamples, time)}`}
+    </section>` : ""}
+  </main>`;
+}
+
 async function load(): Promise<void> {
-  root.innerHTML = `${header}<main><p class="loading" role="status">Loading Insights…</p></main>`;
+  const query = new URLSearchParams(location.search);
+  const weekly = query.get("view") === "weekly";
+  const date = query.get("week");
+  const title = weekly ? "Weekly report" : "Insights";
+  const url = weekly ? weeklyUrl + (date === null ? "" : `&week=${encodeURIComponent(date)}`) : "/insights";
+  if (weekly) document.title = brand ? `${brand} · ${title}` : title;
+  root.innerHTML = `${header}<main><p class="loading" role="status">Loading ${title}…</p></main>`;
   try {
-    const response = await fetch("/api/insights", { credentials: "same-origin", headers: { accept: "application/json" } });
+    const response = await fetch(`/api${url}`, { credentials: "same-origin", headers: { accept: "application/json" } });
     if (response.status === 401) {
       root.innerHTML = `<main class="signin panel" aria-labelledby="signin-title">
         <h1 id="signin-title">Signed out</h1><p>Sign in to see Insights.</p>
         <a class="btn pri" href="/sign-in?next=/insights">Sign in</a></main>`;
       return;
     }
+    if (weekly && response.status === 400) {
+      root.innerHTML = `${header}<main class="screen insights"><div class="insight-title"><h1>Weekly report</h1>
+        <a class="btn sm" href="/insights">Back to Insights</a></div>${weekPicker("")}
+        <p role="alert">Choose a valid date for the week.</p></main>`;
+      return;
+    }
     if (!response.ok) throw new Error("Insights request failed.");
-    root.innerHTML = renderInsights(await response.json() as InsightsSnapshot);
+    root.innerHTML = weekly ? renderWeeklyReport(await response.json() as WeeklyReportSnapshot)
+      : renderInsights(await response.json() as InsightsSnapshot);
   } catch {
     root.innerHTML = `${header}<main class="screen">
-      <p role="alert">Insights could not be loaded. <a href="/insights">Try again</a></p></main>`;
+      <p role="alert">${title} could not be loaded. <a href="${h(url)}">Try again</a></p></main>`;
   }
 }
+
+root.addEventListener("click", (event) => {
+  if ((event.target as HTMLElement | null)?.id === "print-weekly-report") window.print();
+});
 
 void load();
