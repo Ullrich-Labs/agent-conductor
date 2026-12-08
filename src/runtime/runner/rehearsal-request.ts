@@ -188,17 +188,21 @@ async function parseRequest(req: IncomingMessage) {
 
 export type RehearsalRequestEvidence = Awaited<ReturnType<typeof parseRequest>>["evidence"];
 
-/** Both offline receivers enforce the same request and connection policy. */
-export function rehearsalReceiver(receive: (request: Awaited<ReturnType<typeof parseRequest>>, res: ServerResponse) => void,
-  rejected?: () => void) {
+/** The trial brokers share this request and connection policy. */
+export function rehearsalReceiver(
+  receive: (request: Awaited<ReturnType<typeof parseRequest>>, res: ServerResponse) => void | Promise<void>,
+  rejected?: () => void,
+  idleTimeoutMs = 5000,
+) {
   let attempted = false;
   const server = createServer({ requestTimeout: 4000, headersTimeout: 4000 }, async (req, res) => {
     if (attempted) return void res.writeHead(409, { connection: "close" }).end();
     attempted = true;
     try {
-      receive(await parseRequest(req), res);
+      await receive(await parseRequest(req), res);
     } catch (error) {
       req.resume();
+      if (res.destroyed) return;
       if (error instanceof UnrecognizedFields) {
         res.writeHead(400, { connection: "close", "content-type": "application/json" })
           .end(JSON.stringify({ unknownFieldCount: error.count }));
@@ -216,6 +220,6 @@ export function rehearsalReceiver(receive: (request: Awaited<ReturnType<typeof p
   });
   server.on("connect", (_req, connection) => connection.destroy());
   server.on("upgrade", (_req, connection) => connection.destroy());
-  server.setTimeout(5000, (socket) => socket.destroy());
+  server.setTimeout(idleTimeoutMs, (socket) => socket.destroy());
   return server;
 }

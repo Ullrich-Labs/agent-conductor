@@ -308,22 +308,13 @@ is expected to exceed the fixture cap. It also sends account headers the
 fixture drops. Review the measured native request and event shapes, limits,
 and account routing with the owner before authorizing any live allowance.
 
-Refresh on the host before forwarding when the access lease has under 60
-seconds left. Confirm a permissible host refresh path and use single-flight
-refresh per account and an owner-set deadline. Recheck expiry and account
-scope before sending. An expired or unavailable lease blocks the turn. An
-upstream authorization refusal stops the attempt without replay. Clear
-cached access on cancellation, expiry or shutdown. Use the provider's
-account controls if revocation is needed. Audit turn ID, timestamps, model,
-byte counts and fixed outcome codes. Keep payloads, credentials, account
-identifiers, and raw upstream headers and errors out of logs. The fixture
-emits only counts and codes for the host to stamp with a turn ID and time,
-and exercises fake refresh and explicit expiry. It records the terminal
-audit outcome when a refresh is cancelled or expires, and holds the slot
-until that refresh settles. Its fake tokens are plain
-JavaScript strings. Dropping references leaves no guarantee of erasure
-from memory or protection from swap or crash dumps. A live design needs
-a separate decision on memory handling before accepting real tokens.
+The fixture exercises fake refresh and explicit expiry. It records the
+terminal audit outcome when a refresh is cancelled or expires, and holds
+the slot until that refresh settles. The host broker below checks expiry
+before listening and again before sending. Keep payloads, credentials,
+account identifiers and raw upstream headers and errors out of audit logs.
+JavaScript strings have no guaranteed erasure. The operator must settle
+process isolation, swap and crash handling before accepting real tokens.
 
 Tools in the same turn can use the socket to send their own text up to the
 input cap and consume the single admission. They can include checkout data
@@ -352,6 +343,86 @@ questions. The broker enforces host and route policy. Linux can also restrict
 the broker UID's destinations and isolate the worker in a network namespace
 with no external routes or DNS. IP filtering alone cannot prove a provider
 hostname, and same-turn tool access to the socket remains possible.
+
+### Approval 3 host broker
+
+The Linux broker is a host launcher API outside SSH exchange and worker
+configuration. The trusted launcher builds the worker's actual Bubblewrap
+mount plan and passes it to `startLiveCodexBroker` before launching either
+side. The broker checks every host source, including the executable
+descriptor, worktree, CLI home, config and relay paths. It compares device
+and inode identities along both sets of paths and checks the kernel's
+mount table for aliases at any depth. Live launch requires recognized
+native filesystem types for worker sources, their ancestors and any
+nested mounts included by a recursive bind. Union and user-space
+filesystems, including OverlayFS and FUSE, fail closed. A live broker
+needs a private mount whose mount ID is separate from all worker sources. The only broker path
+the launcher may bind is `provider.sock`.
+
+Mount topology can still change between validation and Bubblewrap startup.
+Such changes require host administrative capability. Building the live
+launcher is an Approval 3 prerequisite. It must start the worker in a
+private, non-propagating mount namespace.
+
+After the broker is listening, the future launcher must call
+`workerMounts(executableFd)` with the sealed executable already open.
+It must place the returned descriptors in the exact child slots named
+in the sandbox arguments, immediately after the executable descriptor,
+and close its copies after spawning. Bubblewrap uses those open descriptors
+for the mounts, so replacing a pathname after validation cannot change
+what is bound. The bridge preconnects to the Unix socket, and the broker
+closes its listener before the pinned Codex process starts. Verify the live
+timeout, native sender attribution, exact saved session and private report
+before the trial.
+
+The config lives in a private directory outside Git and all worker mounts.
+Use an absolute path with no directory symlinks. Ancestors must be owned by
+root or the broker user and have no group or world write permission. The
+broker opens the directory by walking that verified ancestry. It resolves
+the configuration, approval, trust bundle, login, spent marker and socket
+relative to the open directory descriptor.
+
+The private configuration supplies `live: true`, the expected subscription
+`account`, a `responses` route with `host`, `path` and `addresses` fields,
+and `caSha256` containing the lowercase SHA-256 digest of the exact
+`provider-ca.pem` bytes to use for TLS. The addresses are owner-approved
+public IPv4 pins. The separately created, owner-only `owner-approval`
+file contains the lowercase SHA-256 digest of the canonical directory
+path, a NUL byte, and the exact UTF-8 configuration bytes, in that order.
+The broker verifies the trust bundle against the approved digest and
+passes the same bytes to TLS. A fresh directory is scoped to one approval.
+The broker durably creates `approval-spent` before consulting the login or
+resolver. Keep the marker as evidence of consumption across restarts.
+
+The broker reads `auth.json` through a read-only descriptor. It checks
+the subscription mode, expected account, and expiry from the access
+token claims. It refuses startup below 60 seconds and checks again at
+admission. It re-originates the validated D-021 body with its host-owned
+bearer and drops every worker header. It opens HTTPS on TCP 443 to a
+pinned address in the broker's answer for the configured name. Any answer
+outside that name's public pins fails closed. The TLS name and HTTP host
+stay set to the approved hostname. The HTTPS client uses the explicit
+trust bundle and connects to the pinned address directly. Startup rejects
+proxy environment settings and Node's proxy switch. It refuses redirects,
+upgrades and retries. Only the configured model and optional
+refresh names are queried through the host's trusted resolver. Before
+activation, verify the host egress rules for the resolver and provider pins.
+
+A broker that reaches the model sends one request, limited to 65,536 bytes
+before and after validation. It accepts a bounded event stream only when the
+terminal result is the fixed `READY` reply. The worker receives rebuilt
+local events. Raw provider content, headers and errors stay on the host.
+Cancellation closes the bridge and aborts the outbound operation.
+
+Keep refresh off until the owner decides how to handle token rotation. The
+provider may rotate the refresh token and invalidate the owner's existing
+login. A separate `allowRefresh: true` and `refresh`
+route with the additional `clientId` field must be in the owner-approved
+configuration. A fresh startup lease that becomes too short while waiting
+for the request may trigger one refresh there. The broker rechecks the
+renewed account and expiry before the model call. The renewed token is
+held for that attempt only. The operator must confirm the grant contract
+and decide how to handle provider-side rotation before authorizing it.
 
 ### Later milestone for a second operator
 

@@ -5,8 +5,7 @@ import { rehearsalReceiver, type RehearsalRequestEvidence } from "./rehearsal-re
 
 const REPLY = "READY";
 
-function fakeResponse(payload: string): string {
-  const model: unknown = JSON.parse(payload).model;
+export function fixedCodexTrialResponse(model: string): string {
   const item = { id: "msg_offline", type: "message", role: "assistant", status: "completed",
     content: [{ type: "output_text", text: REPLY, annotations: [] }] };
   const response = { id: "resp_offline", object: "response", model, status: "completed", output: [item] };
@@ -23,7 +22,7 @@ function fakeResponse(payload: string): string {
 export function approvedCodexRehearsalProvider() {
   let request: RehearsalRequestEvidence | undefined;
   const server = rehearsalReceiver((accepted, res) => {
-    const result = fakeResponse(accepted.payload);
+    const result = fixedCodexTrialResponse(accepted.body.model as string);
     request = accepted.evidence;
     res.writeHead(200, { "content-type": "text/event-stream", "content-length": Buffer.byteLength(result),
       connection: "close" }).end(result);

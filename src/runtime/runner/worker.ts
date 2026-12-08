@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync,
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync,
   writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer, type Server } from "node:net";
@@ -14,13 +14,14 @@ import { fakeProviderRelay, type FakeProviderAccess } from "./fake-provider-rela
 import { makeWorktree } from "./git.ts";
 import { digest, findRun, findTurn, locked, openJournal, retryBusy, revision, type RunnerConfig } from "./journal.ts";
 import { controlPath, readMessage } from "./wire.ts";
-import { processGone, processStart, SYSTEM_MOUNTS } from "./platform.ts";
+import { processGone, processStart } from "./platform.ts";
 import { bindProvisionedCodex, launchSeal, prepareCodexProvisioning, prepareLaunch, type LaunchVerifier, type TrustedLaunch } from "./launch.ts";
 import { nativeLaunchVerifier, provisionCodexSession } from "./native.ts";
 import { copyNativeHistory, readNativeStore } from "./native-store.ts";
 import { clearRelayProxyEnvironment, postDirect } from "./relay-http.ts";
 import { approvedCodexRehearsalProvider, readRehearsalReply } from "./approved-codex-rehearsal.ts";
-import { REHEARSAL_BRIDGE, REHEARSAL_PROMPT } from "./rehearsal-transport.ts";
+import { REHEARSAL_PROMPT } from "./rehearsal-transport.ts";
+import { planWorkerSandbox } from "./worker-sandbox.ts";
 
 export interface WorkerJob {
   readonly reference: string;
@@ -33,7 +34,6 @@ export interface WorkerJob {
 type Reporting = { readonly url: string; readonly token: string };
 const MAX_REPORTS_PER_TURN = 4;
 const MAX_RELAY_CONNECTIONS = 4;
-const PROVIDER_FD = 4;
 
 const REPORT_CLIENT = `#!/runtime/node
 const request = require("node:http").request({ socketPath: "/relay/report.sock", method: "POST",
@@ -67,26 +67,6 @@ function listen(server: Server, path: string): Promise<void> {
     server.once("error", reject);
     server.listen(path, resolve);
   });
-}
-
-function workerArgs(launch: TrustedLaunch, readOnly: boolean, tree: string, relayDir: string, rehearsalHome?: string): string[] {
-  return [
-    "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv", "--info-fd", "3",
-    ...SYSTEM_MOUNTS.flatMap((path) => [path === "/usr" ? "--ro-bind" : "--ro-bind-try", path, path]),
-    "--symlink", "usr/bin", "/bin", "--dev", "/dev", "--tmpfs", "/tmp",
-    ...(rehearsalHome ? ["--proc", "/proc", "--ro-bind", join(relayDir, "provider.sock"), "/offline-provider.sock"] : []),
-    "--ro-bind", realpathSync(process.execPath), "/runtime/node", "--ro-bind-fd", String(PROVIDER_FD), "/runtime/provider",
-    readOnly ? "--ro-bind" : "--bind", join(tree, "checkout"), "/work",
-    ...(rehearsalHome ? [] : ["--bind", join(tree, "scratch"), "/scratch", "--ro-bind", relayDir, "/relay"]),
-    ...(launch.nativeStore
-      ? [rehearsalHome ? "--bind" : "--ro-bind", rehearsalHome ?? launch.nativeStore.path, "/cli-home",
-        "--ro-bind", join(launch.home, "config.toml"), "/cli-home/config.toml"]
-      : ["--ro-bind", launch.home, "/cli-home"]),
-    "--remount-ro", "/",
-    ...Object.entries(launch.environment).flatMap(([key, value]) => ["--setenv", key, value]),
-    "--chdir", launch.nativeStore ? "/work" : "/cli-home", "--",
-    ...(rehearsalHome ? ["/usr/bin/python3", "-I", "-c", REHEARSAL_BRIDGE] : []), "/runtime/provider", ...launch.args,
-  ];
 }
 
 export async function supervise(config: RunnerConfig, job: WorkerJob,
@@ -236,9 +216,14 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
     mkdirSync(join(config.state, "trees"), { recursive: true, mode: 0o700 });
     if (job.base) await makeWorktree(tree, config.projects[job.base.project], job.base.commit, job.base.branch, active.signal);
     mkdirSync(relayDir, { mode: 0o700 });
+    const mode = job.command.expected.permissionMode;
+    const providerSocket = join(relayDir, "provider.sock");
+    const plan = planWorkerSandbox(launch, rehearsal || mode === "plan" || mode === "read-only", tree, relayDir,
+      rehearsalHome ? { home: rehearsalHome, socket: providerSocket } : undefined);
     if (rehearsal) {
+      plan.brokerArgs(relayDir, providerSocket);
       approvedProvider = approvedCodexRehearsalProvider();
-      await listen(approvedProvider.server, join(relayDir, "provider.sock"));
+      await listen(approvedProvider.server, providerSocket);
     } else {
       writeFileSync(join(relayDir, "agent-report"), REPORT_CLIENT, { mode: 0o500 });
       await listen(relay, join(relayDir, "report.sock"));
@@ -255,8 +240,7 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
     }));
     if (!allowed || active.signal.aborted) return;
 
-    const mode = job.command.expected.permissionMode;
-    const args = workerArgs(launch, rehearsal || mode === "plan" || mode === "read-only", tree, relayDir, rehearsalHome);
+    const args = rehearsal ? plan.brokerArgs(relayDir, providerSocket) : [...plan.args];
     const limit = "/usr/bin/prlimit";
     const limitArgs = ["--core=0:0", "--nofile=256:256", "--fsize=134217728:134217728", "--cpu=120:125", "--"];
     const limited = existsSync(limit);
