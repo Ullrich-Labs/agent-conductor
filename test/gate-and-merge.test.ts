@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import test, { after, type TestContext } from "node:test";
 import * as db from "../src/db/index.ts";
 import { reserveQueuePublicId } from "../src/db/queue-public-correlation.ts";
@@ -148,9 +148,8 @@ class GitHubDouble implements GitHubAdmission {
   };
 }
 
-async function drain(): Promise<void> {
-  for (let step = 0; step < 100; step++) await Promise.resolve();
-}
+// Let the engine and offline responses finish their queued work without advancing the manual clock.
+async function drain(): Promise<void> { await nextTurn(); }
 
 function setup(t: TestContext, opts: {
   cards?: number; parallelLimit?: number; file?: boolean; safetyIntervalMs?: number; waitTimeoutMs?: number;
@@ -162,6 +161,7 @@ function setup(t: TestContext, opts: {
   policy?: LoopOptions["policy"];
   reviewPublication?: LoopOptions["reviewPublication"];
   taskSource?: LoopOptions["taskSource"] | ((conn: db.Db) => LoopOptions["taskSource"]);
+  wrapConnection?: (conn: db.Db) => db.Db;
 } = {}) {
   const folder = opts.file ? mkdtempSync(join(tmpdir(), "gate-db-")) : undefined;
   const file = folder ? join(folder, "test.sqlite") : ":memory:";
@@ -169,7 +169,11 @@ function setup(t: TestContext, opts: {
   const github = new GitHubDouble();
   const runner = new GateDouble();
   const errors: unknown[] = [];
-  let conn = db.openDatabase(file, { now: clock.now });
+  function openConnection() {
+    const connection = db.openDatabase(file, { now: clock.now });
+    return opts.wrapConnection?.(connection) ?? connection;
+  }
+  let conn = openConnection();
   const project = db.insertProject(conn, { name: "Example", repo: "example/tasks" }, clock.now());
   const batch = db.insertBatch(conn, { project_id: project, name: "Batch", parallel_limit: opts.parallelLimit ?? 2 }, clock.now());
   const user = db.insertUser(conn, "owner", clock.now());
@@ -218,7 +222,7 @@ function setup(t: TestContext, opts: {
       await loop.stop();
       if (folder) {
         conn.close();
-        conn = db.openDatabase(file, { now: clock.now });
+        conn = openConnection();
       }
       clock.advance(downtime);
       loop = makeLoop(withPipeline);
@@ -2442,7 +2446,25 @@ function waitForDependency(f: ReturnType<typeof setup>, card: number, prerequisi
 }
 
 test("a shared 20,000-card prerequisite chain leaves an unrelated gate and deadline live", async (t) => {
-  const f = setup(t, { cards: 7 });
+  let prerequisiteReads = 0;
+  const f = setup(t, {
+    cards: 7,
+    wrapConnection: (connection) => new Proxy(connection, {
+      get(conn, property) {
+        if (property !== "prepare") return Reflect.get(conn, property);
+        return (sql: string) => {
+          const statement = conn.prepare(sql);
+          if (!sql.includes("AS upstream_stage")) return statement;
+          return {
+            all(params: db.Params) {
+              prerequisiteReads++;
+              return statement.all(params);
+            },
+          };
+        };
+      },
+    }),
+  });
   moveToRunningBatch(f, 3);
   moveToRunningBatch(f, 4, 5);
   moveToRunningBatch(f, 6, 7);
@@ -2450,14 +2472,22 @@ test("a shared 20,000-card prerequisite chain leaves an unrelated gate and deadl
   db.transaction(f.conn, () => {
     let prerequisite = unselectedTask(f, 8);
     for (const front of [1, 4, 6]) waitForDependency(f, front, prerequisite);
-    for (let number = 9; number <= length + 6; number++) {
+    for (let number = 9; number <= length + 7; number++) {
       const next = unselectedTask(f, number);
       db.addDependency(f.conn, prerequisite, next, f.clock.now());
       prerequisite = next;
     }
   });
   for (const card of [2, 3, 5, 7]) f.approve(card);
-  const started = process.cpuUsage();
+  const readsPerPass: number[] = [];
+  const arm = f.clock.at.bind(f.clock);
+  t.mock.method(f.clock, "at", (at: number, wake: () => void) => {
+    // The coordinator arms its next wake after each pass, including passes without a traversal.
+    if (prerequisiteReads > 0) readsPerPass.push(prerequisiteReads);
+    prerequisiteReads = 0;
+    return arm(at, wake);
+  });
+
   await f.start();
   await f.tick(50);
   assert.deepEqual(f.needs("train_stalled").map(({ card_id }) => card_id), [1, 4, 6]);
@@ -2465,8 +2495,10 @@ test("a shared 20,000-card prerequisite chain leaves an unrelated gate and deadl
   assert.equal(unrelatedGate.state, "running");
   await f.tick(unrelatedGate.deadline_at - f.clock.now());
   assert.deepEqual(f.needs("gate_failed").map(({ card_id }) => card_id), [2, 3]);
-  const { user, system } = process.cpuUsage(started);
-  assert.ok(user + system < 3_000_000, "the coordinator processes the shared chain within three CPU seconds");
+  assert.ok(readsPerPass.length > 0);
+  for (const reads of readsPerPass) {
+    assert.equal(reads, length, "the train fronts share one read of each prerequisite in a coordinator pass");
+  }
   assert.deepEqual(f.errors, []);
 });
 

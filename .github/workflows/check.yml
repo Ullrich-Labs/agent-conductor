@@ -2,6 +2,7 @@ name: Check
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
@@ -27,4 +28,4 @@ jobs:
       - run: npm ci
       - run: npm run check
         env:
-          LOG_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+          LOG_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
