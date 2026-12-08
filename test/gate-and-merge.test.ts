@@ -8,6 +8,7 @@ import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promi
 import test, { after, type TestContext } from "node:test";
 import * as db from "../src/db/index.ts";
 import { reserveQueuePublicId } from "../src/db/queue-public-correlation.ts";
+import { activePreparation, claimEnqueue, settlePreparation } from "../src/db/production-queue.ts";
 import { recordRoutingContext } from "../src/db/routing-evidence.ts";
 import { updateCardTaskPullRequest, updateProjectTaskCursor } from "../src/db/task-source.ts";
 import { defaultPolicy } from "../src/engine/policy.ts";
@@ -21,6 +22,7 @@ import { readRoutingHistory } from "../src/insights/routing-data.ts";
 import { createAgentReports, FakeAgentRuntime, FakeT3CodeTransport, REPORT_PATH, RuntimeError, T3CodeRuntime, type RuntimeStart } from "../src/runtime/index.ts";
 import { createQueueAdmission, createQueueAdmissionForFixture as createFixtureQueue, createRestAdmission,
   createRestAdmissionForFixture, type MergeQueueChecks } from "../src/pipeline/github-admission.ts";
+import { createProductionQueueAdmissionForFixture } from "../src/pipeline/github-production-queue.ts";
 import { createApp } from "../src/server/app.ts";
 import { readBoardRows, readPolicy } from "../src/server/board-rows.ts";
 import { decide } from "../src/server/now-commands.ts";
@@ -154,6 +156,9 @@ async function drain(): Promise<void> { await nextTurn(); }
 function setup(t: TestContext, opts: {
   cards?: number; parallelLimit?: number; file?: boolean; safetyIntervalMs?: number; waitTimeoutMs?: number;
   admission?: GitHubAdmission;
+  admissionFactory?: (connection: db.Db) => GitHubAdmission;
+  gateRunner?: GateRunner;
+  gateTimeoutMs?: number;
   checkpoint?: LoopOptions["checkpoint"];
   notifier?: LoopOptions["notifier"];
   runtime?: LoopOptions["runtime"];
@@ -189,7 +194,8 @@ function setup(t: TestContext, opts: {
   function engineOptions(withPipeline = true): Omit<LoopOptions, "db"> {
     const taskSource = typeof opts.taskSource === "function" ? opts.taskSource(conn) : opts.taskSource;
     return { clock, runtime: opts.runtime ?? new FakeAgentRuntime(), retryBaseMs: 10, safetyIntervalMs: opts.safetyIntervalMs ?? 1_000,
-      portTimeoutMs: 100, corePipeline: withPipeline ? { github: opts.admission ?? github, runner, gateTimeoutMs: 90, waitTimeoutMs: opts.waitTimeoutMs ?? 50 } : undefined,
+      portTimeoutMs: 100, corePipeline: withPipeline ? { github: opts.admissionFactory?.(conn) ?? opts.admission ?? github,
+        runner: opts.gateRunner ?? runner, gateTimeoutMs: opts.gateTimeoutMs ?? 90, waitTimeoutMs: opts.waitTimeoutMs ?? 50 } : undefined,
       checkpoint: opts.checkpoint, notifier: opts.notifier, taskSource, reviewPublication: opts.reviewPublication, reporting: opts.reporting, policy: opts.policy,
       onError: (error) => { errors.push(error); },
     };
@@ -4428,3 +4434,1069 @@ test("offline REST records a different landing as external when a base update be
   assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 0);
   assert.equal(f.needs("merge_conflict").length, 1);
 });
+
+test("production queue requires two distinct exact gates and prepares only for the train front", async (t) => {
+  const http = new GitHubDouble();
+  const prepares: number[] = [];
+  const admission: GitHubAdmission = Object.assign(http, {
+    prepareQueue: async (_repo: string, attempt: GateAttempt, _signal: AbortSignal, stillEligible: () => boolean) => {
+      assert.ok(stillEligible());
+      prepares.push(attempt.pr_number);
+      return http.candidate(attempt.pr_number);
+    },
+  });
+  const f = setup(t, { admission, cards: 2 });
+  f.approve(1);
+  f.approve(2);
+  await f.start();
+  assert.deepEqual(f.runner.jobs.map(({ attempt }) => attempt.candidate_sha), [H1]);
+  assert.deepEqual(prepares, []);
+  f.runner.pass(0);
+  await f.tick();
+  assert.deepEqual(prepares, [1]);
+  assert.equal(f.stage(), "gate");
+  assert.equal(f.intentCount(), 0);
+  assert.equal(f.runner.jobs[1]?.attempt.candidate_sha, http.candidate(1).candidate_sha);
+  assert.equal(http.calls.length, 0);
+  f.runner.pass(1);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.stage(), "done");
+  assert.equal(http.calls.length, 1);
+  assert.equal(http.calls[0]?.candidate.candidate_sha, f.runner.jobs[1]?.attempt.candidate_sha);
+  assert.equal(f.runner.jobs[2]?.attempt.candidate_sha, H2);
+});
+
+function productionQueueFixture(t: TestContext, options?: {
+  runner?: GateRunner;
+  checkpoint?: LoopOptions["checkpoint"];
+  bypassCoreCheck?: boolean;
+}) {
+  const http = new OfflineGitHub();
+  const appId = 123;
+  const installationId = 456;
+  const jwt = "fixture.jwt";
+  const appToken = "fixture.installation";
+  const path = `/repositories/${REPO_ID}`;
+  const actions = ["check (22)", "check (24)"];
+  const repository = { id: REPO_ID, node_id: "repo-node" };
+  const app = { id: appId };
+  const installation = { id: installationId, app_id: appId, suspended_at: null as string | null, repository_selection: "selected" };
+  const scoped = { total_count: 1, repositories: [{ id: REPO_ID }] };
+  const permissions = { checks: "write" };
+  const provisioned = { token: appToken, permissions: { ...permissions, metadata: "read" } };
+  const required = [...actions.map((context) => ({ context, integration_id: 999 })), { context: GATE_CHECK_NAME, integration_id: appId }];
+  const receipts: Record<string, unknown>[] = [];
+  const enqueues: string[] = [];
+  let queued: MergeCandidate | undefined;
+  let entryId = "queue-entry";
+  let canEnqueue = true;
+  let loseEnqueueReply = false;
+  let hideQueue = false;
+  let loseCheckFor: string | undefined;
+  let mutationReplyId: string | undefined;
+  let queueRule = true;
+  let beforeDispatch: ((body: string) => void) | undefined;
+  let closedPr: number | undefined;
+  let closedNodeId: string | undefined;
+  const pins = { appId, installationId, checkName: GATE_CHECK_NAME };
+  let graphHead: string | undefined;
+  let graphErrors = false;
+  let missingGraphPull = false;
+  const pullIds = new Map<number, string>();
+  let checkReceiptUnavailable = false;
+  let issued = 0;
+  function graphPull(pr: number) {
+    const current = http.state.candidate(pr);
+    return {
+      id: pullIds.get(pr) ?? `pull-${pr}`, number: pr, headRefOid: graphHead ?? current.head_sha, baseRefOid: current.base_sha,
+      baseRefName: current.target_branch, state: "OPEN", mergeStateStatus: canEnqueue ? "CLEAN" : "BLOCKED",
+    };
+  }
+  const request: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const headers = new Headers(init?.headers);
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    const authorization = headers.get("authorization");
+    assert.equal(url.origin, "https://api.github.com");
+    if (url.pathname === "/app") {
+      assert.equal(authorization, `Bearer ${jwt}`);
+      return Response.json(app);
+    }
+    if (url.pathname === `/app/installations/${installationId}`) return Response.json(installation);
+    if (url.pathname === `/app/installations/${installationId}/access_tokens`) {
+      issued++;
+      assert.deepEqual(body, { repository_ids: [REPO_ID], permissions });
+      return Response.json(provisioned, { status: 201 });
+    }
+    if (url.pathname === "/installation/repositories") {
+      assert.equal(authorization, `Bearer ${appToken}`);
+      return Response.json(scoped);
+    }
+    if (url.pathname === path) return Response.json(repository);
+    if (url.pathname === `${path}/rules/branches/main`) {
+      return Response.json([...(queueRule ? [{ type: "merge_queue" }] : []), {
+        type: "required_status_checks", parameters: { required_status_checks: required },
+      }]);
+    }
+    if (url.pathname === "/graphql" && body.query.includes("query QueueCandidate")) {
+      const { number } = body.variables;
+      const entry = !hideQueue && queued;
+      const failedField = missingGraphPull ? "pullRequest" : graphErrors ? "mergeQueue" : undefined;
+      return Response.json({ ...(failedField && { errors: [{ message: "field read failed", path: ["node", failedField] }] }),
+        data: { node: { id: repository.node_id, databaseId: REPO_ID, pullRequest: missingGraphPull ? null : graphPull(number),
+        mergeQueue: {
+          configuration: { mergingStrategy: "ALLGREEN", mergeMethod: "MERGE", maximumEntriesToMerge: 1, minimumEntriesToMerge: 1 },
+          entries: { totalCount: entry ? 1 : 0, pageInfo: { hasNextPage: false }, nodes: entry ? [{
+            id: entryId, position: 1, state: "AWAITING_CHECKS", pullRequest: graphPull(entry.pr_number),
+            baseCommit: { oid: entry.base_sha }, headCommit: { oid: entry.candidate_sha },
+          }] : [] },
+        },
+      } } });
+    }
+    if (url.pathname === "/graphql") {
+      assert.equal(authorization, `Bearer ${TEST_BEARER}`);
+      const { pull: pullId, head, key } = body.variables;
+      enqueues.push(key);
+      const pr = Number(pullId.split("-").at(-1));
+      assert.equal(head, http.state.heads.get(pr));
+      assert.match(key, publicQueueId);
+      assert.equal(headers.get("idempotency-key"), key);
+      assert.equal(f.conn.isTransaction, false);
+      assert.equal(db.one<{ public_id: string }>(f.conn, "SELECT public_id FROM queue_preparation WHERE settled = 0")?.public_id, key);
+      assert.ok(receipts.some((receipt) => receipt.head_sha === head));
+      assert.equal(queued, undefined, "duplicate enqueue");
+      queued = http.state.candidate(pr);
+      http.commits.set(queued.candidate_sha, http.commit(queued));
+      if (loseEnqueueReply) throw new Error("Lost enqueue reply");
+      return Response.json({ data: { enqueuePullRequest: {
+        clientMutationId: mutationReplyId ?? key, mergeQueueEntry: { id: entryId },
+      } } });
+    }
+    if (url.pathname === `${path}/check-runs`) {
+      assert.equal(authorization, `Bearer ${appToken}`);
+      assert.match(body.external_id, publicQueueId);
+      assert.deepEqual(body, { name: GATE_CHECK_NAME, head_sha: body.head_sha, external_id: headers.get("idempotency-key"),
+        status: "completed", conclusion: "success" });
+      const receipt = { ...body, app: { id: appId } };
+      receipts.push(receipt);
+      if (loseCheckFor === body.head_sha) throw new Error("Lost check reply");
+      return Response.json(receipt, { status: 201 });
+    }
+    if (url.pathname.startsWith(`${path}/commits/`) && url.pathname.endsWith("/check-runs")) {
+      if (checkReceiptUnavailable) return Response.json({}, { status: 503 });
+      const checks = receipts.filter((receipt) => receipt.head_sha === url.pathname.split("/").at(-2));
+      return Response.json({ total_count: checks.length, check_runs: checks });
+    }
+    if (closedPr !== undefined && url.pathname === `${path}/pulls/${closedPr}`) {
+      const response = await http.fetch(input, init);
+      return Response.json({ ...await response.json(), state: "closed", merged: false,
+        ...(closedNodeId && { node_id: closedNodeId }) });
+    }
+    const newPullId = pullIds.get(Number(url.pathname.split("/").at(-1)));
+    if (newPullId !== undefined && url.pathname.startsWith(`${path}/pulls/`)) {
+      const response = await http.fetch(input, init);
+      return Response.json({ ...await response.json(), node_id: newPullId });
+    }
+    return http.fetch(input, init);
+  };
+  const connector = (connection: db.Db) => createProductionQueueAdmissionForFixture(
+    (use) => use(TEST_BEARER),
+    { repo: OFFLINE_REPO, repositoryId: REPO_ID, branch: "main", actionCheckNames: actions, ...pins, appJwt: () => jwt },
+    connection,
+    { fetch: request, singleSend: Object.assign((url: URL, init: RequestInit, check: () => boolean) => {
+      beforeDispatch?.(String(init.body));
+      if (!check()) throw new GitHubDispatchCancelled();
+      return request(url, init);
+    }, { [SINGLE_SEND]: true as const }) },
+  );
+  const f = setup(t, { file: true, cards: 2, checkpoint: options?.checkpoint, admissionFactory(connection) {
+    const admission = connector(connection);
+    return options?.bypassCoreCheck ? {
+      ...admission,
+      merge: (repo, candidate, key, signal, _eligible, observeHead) =>
+        admission.merge(repo, candidate, key, signal, () => true, observeHead),
+    } : admission;
+  },
+    ...(options?.runner && { gateRunner: options.runner, gateTimeoutMs: 6_000, waitTimeoutMs: 6_000 }) });
+  return {
+    f, http, app, installation, scoped, repository, required, provisioned, receipts, enqueues, pins,
+    get admission() { return connector(f.conn); },
+    get group() { return queued; },
+    get issuedTokens() { return issued; },
+    changeGraphHead(oid: string) { graphHead = oid; },
+    graphErrors(value: boolean) { graphErrors = value; },
+    missingGraphPull(value: boolean) { missingGraphPull = value; },
+    changePullId(pr: number, id: string) { pullIds.set(pr, id); },
+    receiptUnavailable() { checkReceiptUnavailable = true; },
+    removeGroup() { queued = undefined; },
+    allowEnqueue(value: boolean) { canEnqueue = value; },
+    loseEnqueueReply() { loseEnqueueReply = true; },
+    hideQueue(value: boolean) { hideQueue = value; },
+    loseCheckFor(value: string) { loseCheckFor = value; },
+    wrongMutationReply() { mutationReplyId = "wrong-id"; },
+    removeQueueRule() { queueRule = false; },
+    changeEntry(id: string) { entryId = id; },
+    rebuild(candidateSha: string) {
+      const { pr_number, head_sha, target_branch, base_sha } = http.state.candidate(queued!.pr_number);
+      http.state.candidates.set(JSON.stringify([pr_number, head_sha, target_branch, base_sha]), candidateSha);
+      queued = http.state.candidate(pr_number);
+      http.commits.set(candidateSha, http.commit(queued));
+    },
+    beforeDispatch(change: (body: string) => void) { beforeDispatch = change; },
+    closeQueuedPull() { closedPr = queued?.pr_number; queued = undefined; },
+    changeClosedPullId(id: string) { closedNodeId = id; },
+    addOtherEntry(pr: number) {
+      queued = http.state.candidate(pr);
+      entryId = "other-entry";
+      http.commits.set(queued.candidate_sha, http.commit(queued));
+    },
+    land(candidate: MergeCandidate, evidence?: Partial<CommitEvidence>) { queued = undefined; http.confirm(candidate, evidence); },
+    async approveAndPassHead() {
+      f.approve(1);
+      f.approve(2);
+      await f.start();
+      assert.equal(f.runner.jobs[0]?.attempt.candidate_sha, H1);
+      f.runner.pass(0);
+      await f.tick();
+    },
+  };
+}
+
+test("production queue recovers a lost enqueue and check reply without replay across restart", async (t) => {
+  const p = productionQueueFixture(t);
+  const { f } = p;
+  p.allowEnqueue(false);
+  p.loseCheckFor(H1);
+  await p.approveAndPassHead();
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1]);
+  assert.equal(p.enqueues.length, 0, "wait for GitHub's required head checks");
+  p.allowEnqueue(true);
+  p.loseEnqueueReply();
+  p.hideQueue(true);
+  await f.tick();
+  assert.equal(p.enqueues.length, 1);
+  assert.equal(f.runner.jobs.length, 1);
+  await f.restart(60);
+  assert.equal(f.needs("merge_wait").length, 1);
+  const now = readNow(f.conn, readBoardRows(f.conn), { timezone: "UTC", dayStart: 0, runtimes: [] });
+  const follower = now.cards.find(({ id }) => id === 2)!;
+  assert.equal(follower.waiting.reason, "merge_train");
+  assert.match(follower.waiting.text, /#1/);
+  f.decide("merge_wait", "check_merge");
+  await f.tick();
+  assert.equal(p.enqueues.length, 1, "a blank lookup after restart or owner recheck cannot authorize replay");
+  assert.equal(f.runner.jobs.length, 1, "the follower still waits for the blocked train");
+  p.hideQueue(false);
+  await f.tick();
+  const group = p.group!;
+  assert.equal(f.runner.jobs[1]?.attempt.candidate_sha, group.candidate_sha);
+  assert.equal(f.needs("merge_wait").length, 0);
+  p.loseCheckFor(group.candidate_sha);
+  f.runner.pass(1);
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1, group.candidate_sha]);
+  await f.restart();
+  p.land(group);
+  await f.tick();
+  assert.equal(f.stage(), "done");
+  assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 1);
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1, group.candidate_sha]);
+  assert.equal(p.enqueues.length, 1);
+});
+
+const refusedProduction: Record<string, (p: ReturnType<typeof productionQueueFixture>) => void> = {
+  "App identity": (p) => { p.app.id++; },
+  "installation identity": (p) => { p.installation.id++; },
+  "installation App identity": (p) => { p.installation.app_id++; },
+  "installation uses all repositories": (p) => { p.installation.repository_selection = "all"; },
+  "installation suspension": (p) => { p.installation.suspended_at = "2020-01-01T00:00:00Z"; },
+  "token repository identity": (p) => { p.scoped.repositories[0]!.id++; },
+  "token has broader scope": (p) => { p.scoped.total_count++; },
+  "token grants broader permissions": (p) => { Object.assign(p.provisioned.permissions, { contents: "write" }); },
+  "token lacks Checks write": (p) => { p.provisioned.permissions.checks = "read"; },
+  "wrong repository ID": (p) => { p.repository.id++; },
+  "required merge queue is missing": (p) => { p.removeQueueRule(); },
+  "required check has wrong publisher": (p) => { p.required.at(-1)!.integration_id++; },
+  "required Actions check is missing": (p) => { p.required.shift(); },
+};
+for (const [name, alter] of Object.entries(refusedProduction)) {
+  test(`production queue refuses ${name} before writing`, async (t) => {
+    const p = productionQueueFixture(t);
+    alter(p);
+    await p.approveAndPassHead();
+    await p.f.tick();
+    assert.equal(p.enqueues.length + p.receipts.length, 0);
+  });
+}
+
+test("production queue recovers only the accepted entry and advances after the old pull closes", async (t) => {
+  const p = productionQueueFixture(t);
+  const { f } = p;
+  await p.approveAndPassHead();
+  assert.equal(p.enqueues.length, 1);
+  p.changeEntry("different-entry");
+  const observed = await p.admission.inspect(OFFLINE_REPO, 1, new AbortController().signal);
+  assert.equal(observed.state === "open" && observed.candidate_sha, null);
+  await f.tick(60);
+  assert.equal(f.runner.jobs.length, 1);
+  assert.equal(p.enqueues.length, 1);
+  assert.deepEqual(f.needs("merge_wait").map(({ options }) => options), ['["check_merge"]']);
+  p.closeQueuedPull();
+  await f.tick();
+  f.decide("pr_closed", "drop");
+  await f.tick();
+  assert.equal(f.runner.jobs[1]?.attempt.candidate_sha, H2);
+  f.runner.pass(1);
+  await f.tick();
+  assert.equal(p.enqueues.length, 2);
+  assert.notEqual(p.enqueues[0], p.enqueues[1]);
+  assert.equal(p.group?.pr_number, 2);
+});
+
+test("production queue treats a mismatched mutation ID as uncertain and recovers from the current feed", async (t) => {
+  const p = productionQueueFixture(t);
+  p.wrongMutationReply();
+  await p.approveAndPassHead();
+  assert.equal(p.enqueues.length, 1);
+  // An uncorrelated reply cannot pin its entry ID. The active original tuple is the evidence.
+  p.changeEntry("verified-current-entry");
+  await p.f.tick();
+  assert.equal(p.f.runner.jobs[1]?.attempt.candidate_sha, p.group?.candidate_sha);
+  assert.equal(p.enqueues.length, 1);
+});
+
+for (const phase of ["head", "group"] as const) {
+  test(`production queue refuses a ${phase} pass reported for an untested SHA`, async (t) => {
+    const p = productionQueueFixture(t);
+    if (phase === "group") {
+      await p.approveAndPassHead();
+      await p.f.tick();
+    } else {
+      p.f.approve(1);
+      await p.f.start();
+    }
+    p.f.runner.pass(phase === "group" ? 1 : 0, { checked_out_sha: "f".repeat(40) });
+    await p.f.tick();
+    await p.f.tick();
+    assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), phase === "group" ? [H1] : []);
+    assert.equal(p.f.needs("gate_failed").length, 1);
+  });
+}
+
+test("production queue refuses writes called without a current recorded gate or merge claim", async (t) => {
+  const p = productionQueueFixture(t);
+  const { f } = p;
+  f.approve(1);
+  await f.start();
+  const head = f.runner.jobs[0]!.attempt;
+  const signal = new AbortController().signal;
+  assert.equal(await p.admission.prepareQueue!(OFFLINE_REPO, { ...head, state: "passed" }, signal, () => true), null);
+  assert.equal(p.receipts.length, 0);
+  f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+  const group = p.group!;
+  assert.equal((await p.admission.merge(OFFLINE_REPO, group, "unknown-intent", signal, () => true)).state, "absent");
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1]);
+});
+
+for (const write of ["head check", "enqueue", "group check"]) {
+  test(`production queue rechecks eligibility at dispatch of the ${write}`, async (t) => {
+    const p = productionQueueFixture(t);
+    const { f } = p;
+    const group = write === "group check";
+    if (group) {
+      await p.approveAndPassHead();
+      await f.tick();
+    } else {
+      f.approve(1);
+      await f.start();
+    }
+    let interrupted = false;
+    p.beforeDispatch((body) => {
+      const request = JSON.parse(body);
+      if ((write === "enqueue" ? request.query?.includes("mutation QueuePull") : request.external_id) && !interrupted) {
+        interrupted = true;
+        p.http.state.heads.set(1, H2);
+        assert.equal(f.loop.accept({ type: "PullRequestObserved", card_id: 1, number: 1, state: "open", head_sha: H2 }).reason, "applied");
+      }
+    });
+    f.runner.pass(group ? 1 : 0);
+    await f.tick();
+    await f.tick();
+    assert.equal(interrupted, true);
+    assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), write === "head check" ? [] : [H1]);
+    assert.equal(p.enqueues.length, group ? 1 : 0);
+  });
+}
+
+test("production queue reruns the gate when GitHub rebuilds the group during release preparation", async (t) => {
+  const p = productionQueueFixture(t);
+  await p.approveAndPassHead();
+  await p.f.tick();
+  let rebuilt = false;
+  const rebuiltSha = "d".repeat(40);
+  p.beforeDispatch((body) => {
+    if (!rebuilt && JSON.parse(body).repository_ids) {
+      rebuilt = true;
+      p.rebuild(rebuiltSha);
+    }
+  });
+  p.f.runner.pass(1);
+  for (let turn = 0; turn < 6; turn++) await p.f.tick();
+  assert.equal(rebuilt, true);
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1]);
+  const replacement = p.f.runner.jobs.findIndex(({ attempt }) => attempt.candidate_sha === rebuiltSha);
+  assert.equal(replacement, 2);
+  p.f.runner.pass(replacement);
+  await p.f.tick();
+  await p.f.tick();
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1, rebuiltSha]);
+  assert.equal(p.enqueues.length, 1);
+});
+
+for (const receiptChange of [
+  { app: { id: 999 } }, { external_id: "unrelated" }, { conclusion: "neutral" }, { status: "queued" }, { name: "Other check" },
+]) {
+  test(`production queue denies landing credit for a mismatched check ${Object.keys(receiptChange)[0]}`, async (t) => {
+    const p = productionQueueFixture(t);
+    await p.approveAndPassHead();
+    await p.f.tick();
+    p.f.runner.pass(1);
+    await p.f.tick();
+    await p.f.tick();
+    const group = p.group!;
+    Object.assign(p.receipts.at(-1)!, receiptChange);
+    p.land(group);
+    await p.f.tick();
+    assert.equal(p.f.stage(), "done");
+    assert.equal(p.f.needs("merge_conflict").length, 1);
+    assert.equal(db.one<{ gated: number }>(p.f.conn, "SELECT gated FROM merge_observation")?.gated, 0);
+  });
+}
+
+test("production queue runs both exact checkouts through Bubblewrap", { skip: gateSandboxUnavailable }, async (t) => {
+  const local = await gateFixture(t, "process.exit(0);");
+  const head = local.attempt.head_sha;
+  const base = local.tip;
+  const group = local.git("-c", "user.name=Example", "-c", `user.email=${["fixture", "github.com"].join("@")}`,
+    "commit-tree", `${head}^{tree}`, "-p", base, "-p", head, "-m", "Queue candidate");
+  local.git("update-ref", "refs/heads/queue-fixture", group);
+  const p = productionQueueFixture(t, { runner: local.runner(5_000) });
+  const { f } = p;
+  db.setCardPullRequest(f.conn, 1, { pr_number: 1, head_sha: head });
+  updateCardTaskPullRequest(f.conn, 1, JSON.stringify([1, "open", head]));
+  p.http.state.heads.set(1, head);
+  p.http.state.bases.set("main", base);
+  p.http.state.candidates.set(JSON.stringify([1, head, "main", base]), group);
+  f.approve(1);
+  await f.start();
+  const deadline = Date.now() + 6_000;
+  while (p.receipts.length < 2 && Date.now() < deadline) {
+    await delay(15);
+    await f.tick(3);
+  }
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [head, group]);
+  assert.deepEqual(f.attempts().map(({ candidate_sha, state }) => [candidate_sha, state]), [[head, "passed"], [group, "passed"]]);
+  assert.equal(local.git("rev-parse", "HEAD"), base);
+});
+
+test("production queue refuses an unbound REST pull response", async (t) => {
+  const p = productionQueueFixture(t);
+  p.http.beforePull = () => Response.json({
+    number: 2, node_id: "pull-1", state: "open", merged: false,
+    head: { sha: H1 }, base: { ref: "main", repo: { id: REPO_ID }, sha: B1 },
+  });
+  p.f.approve(1);
+  await p.f.start();
+  assert.equal(p.f.runner.jobs.length, 0);
+  assert.equal(p.enqueues.length + p.receipts.length, 0);
+});
+
+test("production queue will not run a group gate on the already tested head", async (t) => {
+  const http = new GitHubDouble();
+  const admission = Object.assign(http, {
+    prepareQueue: async (): Promise<MergeCandidate> => ({ ...http.candidate(1), candidate_sha: H1 }),
+  });
+  const f = setup(t, { admission });
+  f.approve(1);
+  await f.start();
+  f.runner.pass(0);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.runner.jobs.length, 1);
+  assert.equal(f.intentCount(), 0);
+});
+
+test("production queue keeps a recorded entry bound to its publisher configuration", async (t) => {
+  const p = productionQueueFixture(t);
+  await p.approveAndPassHead();
+  const active = p.group!.candidate_sha;
+  const signal = new AbortController().signal;
+  const inspect = () => p.admission.inspect(OFFLINE_REPO, 1, signal);
+  const observed = await inspect();
+  assert.equal(observed.state === "open" && observed.candidate_sha, active);
+  const changes = [{ appId: 999 }, { installationId: 999 }, { checkName: "Replacement" }];
+  const original = { ...p.pins };
+  for (const change of changes) {
+    Object.assign(p.pins, change);
+    const read = await inspect();
+    assert.equal(read.state === "open" && read.candidate_sha, null, JSON.stringify(change));
+    Object.assign(p.pins, original);
+  }
+});
+
+test("production queue delays enqueue until GitHub considers the head checks ready", async (t) => {
+  const p = productionQueueFixture(t);
+  p.allowEnqueue(false);
+  await p.approveAndPassHead();
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1]);
+  assert.equal(p.enqueues.length, 0);
+  p.allowEnqueue(true);
+  await p.f.tick();
+  assert.equal(p.enqueues.length, 1);
+});
+
+test("production queue ignores a head witness from a conflicting REST repository", async (t) => {
+  const p = productionQueueFixture(t);
+  p.f.approve(1);
+  const observed: unknown[] = [];
+  p.http.repositoryId++;
+  const state = await p.admission.inspect(OFFLINE_REPO, 1, new AbortController().signal, (head) => observed.push(head));
+  assert.deepEqual(state, { state: "unavailable" });
+  assert.deepEqual(observed, []);
+});
+
+test("production queue database refuses to use a passing head gate as a merge intent", async (t) => {
+  const http = new GitHubDouble();
+  const f = setup(t, { admission: Object.assign(http, { prepareQueue: async () => null }) });
+  f.approve(1);
+  await f.start();
+  f.runner.pass(0);
+  await f.tick();
+  const gate = f.attempts()[0]!;
+  assert.equal(gate.state, "passed");
+  await f.loop.stop();
+  const project = db.getCard(f.conn, 1)!.project_id;
+  const batch = db.getOpenMembership(f.conn, 1)!.batch_id;
+  db.setCardStage(f.conn, 1, { stage: "merge", waiting_on: "merge", at: f.clock.now(), actor: "test" });
+  const dedupe = "fixture-head-intent";
+  const outbox = db.enqueueOutbox(f.conn, { kind: "merge", card_id: 1,
+    dedupe_key: dedupe, payload: { gate_attempt_id: gate.id } }, f.clock.now());
+  assert.throws(() => db.run(f.conn, `INSERT INTO merge_intent(outbox_id, gate_attempt_id, project_id, batch_id)
+    VALUES (:outbox, :gate, :project, :batch)`, { outbox, gate: gate.id, project, batch }), /head gate cannot release/);
+});
+
+test("production queue shares the two automatic supersessions across both phases", async (t) => {
+  const http = new GitHubDouble();
+  const f = setup(t, { admission: Object.assign(http, {
+    prepareQueue: async () => http.candidate(1),
+  }) });
+  f.approve(1);
+  await f.start();
+  f.runner.pass(0);
+  await f.tick();
+  assert.equal(f.runner.jobs[1]?.attempt.candidate_sha, http.candidate(1).candidate_sha);
+
+  f.runner.pass(1);
+  await drain();
+  http.candidates.set(JSON.stringify([1, H1, "main", B1]), "d".repeat(40));
+  await f.tick();
+  assert.equal(f.runner.jobs[2]?.attempt.candidate_sha, "d".repeat(40));
+
+  http.bases.set("main", B2);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.runner.jobs[3]?.attempt.candidate_sha, H1);
+  f.runner.pass(3);
+  await f.tick();
+  assert.equal(f.runner.jobs[4]?.attempt.candidate_sha, http.candidate(1).candidate_sha);
+
+  http.bases.set("main", "f".repeat(40));
+  await f.tick();
+  await f.tick();
+  assert.equal(f.runner.jobs.length, 5);
+  assert.equal(f.needs("gate_failed").length, 1);
+});
+
+test("production queue records a conflicting GraphQL head before any follow-up queue reads", async (t) => {
+  const p = productionQueueFixture(t);
+  p.f.approve(1);
+  await p.f.start();
+  p.changeGraphHead(H2);
+  p.f.runner.pass(0);
+  await p.f.tick();
+  assert.equal(p.f.stage(), "review");
+  assert.equal(p.enqueues.length + p.receipts.length, 0);
+});
+
+for (const scenario of ["unsent", "removed", "rebuilt", "closed"] as const) {
+  test(`production queue releases the blocked train after a ${scenario} group check`, async (t) => {
+    let crash = scenario === "unsent";
+    const p = productionQueueFixture(t, { checkpoint(step, row) {
+      if (step === "claim_committed" && row.kind === "merge" && crash) {
+        crash = false;
+        throw new Error("Interrupted after the outbox claim");
+      }
+    } });
+    const { f } = p;
+    await p.approveAndPassHead();
+    await f.tick();
+    f.runner.pass(1);
+    await f.tick();
+    await f.tick();
+    assert.equal(f.intentCount(), 1);
+    assert.equal(p.receipts.length, scenario === "unsent" ? 1 : 2);
+    if (scenario === "unsent") {
+      await f.restart();
+    } else {
+      p.graphErrors(true);
+      await f.restart(60);
+      assert.equal(f.needs("merge_wait").length, 1);
+      assert.equal(db.listOutboxInState(f.conn, "unknown").filter(({ kind }) => kind === "merge").length, 1);
+      f.decide("merge_wait", "check_merge");
+      if (scenario === "removed") p.removeGroup();
+      if (scenario === "rebuilt") p.rebuild("d".repeat(40));
+      if (scenario === "closed") p.closeQueuedPull();
+      p.graphErrors(false);
+    }
+    for (let turn = 0; turn < 4; turn++) await f.tick();
+    assert.equal(db.one(f.conn, "SELECT 1 FROM merge_intent WHERE resolved_at IS NULL"), undefined);
+    assert.equal(f.needs("merge_wait").length, 0);
+    if (scenario === "rebuilt") assert.equal(f.runner.jobs[2]?.attempt.candidate_sha, p.group?.candidate_sha);
+    if (scenario === "closed") {
+      assert.equal(f.needs("pr_closed").length, 1);
+      f.decide("pr_closed", "drop");
+      await f.tick();
+      assert.equal(f.runner.jobs.at(-1)?.attempt.pr_number, 2);
+    }
+  });
+}
+
+for (const retry of ["same head", "changed head"] as const) {
+  test(`production queue retries a confirmed removed entry on the ${retry}`, async (t) => {
+    const p = productionQueueFixture(t);
+    const { f } = p;
+    await p.approveAndPassHead();
+    await f.tick();
+    f.runner.fail(1);
+    await f.tick();
+    p.removeGroup();
+    p.changeEntry("replacement-entry");
+    if (retry === "changed head") {
+      p.http.state.heads.set(1, H2);
+      await f.tick();
+      assert.equal(f.stage(), "review");
+      f.approve(1);
+    } else {
+      f.decide("gate_failed", "retry_gate");
+    }
+    await f.tick();
+    assert.equal(f.runner.jobs[2]?.attempt.candidate_sha, retry === "changed head" ? H2 : H1);
+    f.runner.pass(2);
+    await f.tick();
+    await f.tick();
+    assert.equal(p.enqueues.length, 2);
+    assert.notEqual(p.enqueues[0], p.enqueues[1]);
+    assert.equal(f.runner.jobs[3]?.attempt.candidate_sha, p.group?.candidate_sha);
+  });
+}
+
+test("production queue records an identifiable head despite a partial queue reply", async (t) => {
+  const p = productionQueueFixture(t);
+  p.f.approve(1);
+  await p.f.start();
+  p.changeGraphHead(H2);
+  p.graphErrors(true);
+  p.f.runner.pass(0);
+  await p.f.tick();
+  p.changeGraphHead(H1);
+  p.graphErrors(false);
+  await p.f.tick();
+  assert.equal(p.f.stage(), "review");
+  assert.equal(p.enqueues.length + p.receipts.length, 0);
+});
+
+test("production queue shows the front review as the follower blocker before the first gate", async (t) => {
+  const p = productionQueueFixture(t);
+  db.setCardHold(p.f.conn, 1, { hold: "blocked", owner_held: 1, reason: "held by the owner", at: p.f.clock.now(), actor: "test" });
+  p.f.approve(2);
+  const app = createApp(p.f.conn, { origins: [ORIGIN], now: p.f.clock.now, engine: p.f.engineOptions() });
+  t.after(() => app.close());
+  const viewer = session(p.f.conn, "queue-viewer", "operator", p.f.clock.now());
+  const now = (await dispatch(app.handler, "/api/now", viewer)).json<NowSnapshot>();
+  const waiting = now.cards.find(({ id }) => id === 2)?.waiting;
+  assert.equal(waiting?.reason, "merge_train");
+  assert.match(waiting.text, /#1/);
+});
+
+test("production queue reuses the verified head receipt without minting another installation token", async (t) => {
+  const p = productionQueueFixture(t);
+  p.allowEnqueue(false);
+  await p.approveAndPassHead();
+  assert.equal(p.issuedTokens, 1);
+  p.allowEnqueue(true);
+  await p.f.tick();
+  assert.equal(p.enqueues.length, 1);
+  assert.equal(p.issuedTokens, 1);
+});
+
+for (const guard of ["group pass", "active entry"] as const) {
+  test(`production queue enforces the ${guard} at the group-check dispatch boundary`, async (t) => {
+    const p = productionQueueFixture(t, { bypassCoreCheck: true });
+    const { f } = p;
+    await p.approveAndPassHead();
+    await f.tick();
+    const group = p.group!;
+    let interrupted = false;
+    p.beforeDispatch((body) => {
+      const request = JSON.parse(body);
+      if (!request.external_id || request.head_sha !== group.candidate_sha || interrupted) return;
+      interrupted = true;
+      if (guard === "group pass") {
+        db.run(f.conn, "UPDATE gate_attempt SET invalidated_at = :at WHERE id = :id",
+          { id: f.runner.jobs[1]!.attempt.id, at: f.clock.now() });
+      } else {
+        const preparation = activePreparation(f.conn, { repo: OFFLINE_REPO, repositoryId: REPO_ID })!;
+        settlePreparation(f.conn, preparation.public_id);
+      }
+    });
+    f.runner.pass(1);
+    await f.tick();
+    await f.tick();
+    assert.equal(interrupted, true);
+    assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1]);
+  });
+}
+
+for (const guard of ["head pass", "unclaimed preparation"] as const) {
+  test(`production queue enforces the ${guard} at the head-check dispatch boundary`, async (t) => {
+    const p = productionQueueFixture(t);
+    const { f } = p;
+    p.graphErrors(true);
+    await p.approveAndPassHead();
+    await f.loop.stop();
+    p.graphErrors(false);
+    const head = f.attempts()[0]!;
+    let interrupted = false;
+    p.beforeDispatch((body) => {
+      if (!JSON.parse(body).external_id || interrupted) return;
+      interrupted = true;
+      if (guard === "head pass") {
+        db.run(f.conn, "UPDATE gate_attempt SET invalidated_at = :at WHERE id = :id",
+          { id: head.id, at: f.clock.now() });
+      } else {
+        const scope = { repo: OFFLINE_REPO, repositoryId: REPO_ID, ...p.pins };
+        const publicId = reserveQueuePublicId(f.conn, REPO_ID, "enqueue", "concurrent-preparation");
+        assert.ok(claimEnqueue(f.conn, scope, publicId, head, "pull-1"));
+      }
+    });
+    await p.admission.prepareQueue!(OFFLINE_REPO, head, new AbortController().signal, () => true).catch(() => null);
+    assert.equal(interrupted, true);
+    assert.equal(p.receipts.length + p.enqueues.length, 0);
+  });
+}
+
+test("production queue cannot correlate a lost enqueue reply with a new base", async (t) => {
+  const p = productionQueueFixture(t);
+  p.loseEnqueueReply();
+  await p.approveAndPassHead();
+  p.http.state.bases.set("main", B2);
+  p.rebuild("d".repeat(40));
+  await p.f.tick();
+  assert.equal(p.f.runner.jobs[1]?.attempt.candidate_sha, H1);
+  p.f.runner.pass(1);
+  await p.f.tick();
+  assert.equal(p.f.runner.jobs.length, 2);
+  assert.equal(p.enqueues.length, 1);
+});
+
+for (const evidence of ["wrong pull ID", "nonempty queue"]) {
+  test(`production queue retains the earlier claim with ${evidence}`, async (t) => {
+    const p = productionQueueFixture(t);
+    const { f } = p;
+    await p.approveAndPassHead();
+    p.closeQueuedPull();
+    if (evidence === "wrong pull ID") p.changeClosedPullId("another-pull");
+    else p.addOtherEntry(2);
+    await f.tick();
+    f.decide("pr_closed", "drop");
+    await f.tick();
+    assert.equal(f.runner.jobs.at(-1)?.attempt.pr_number, 2);
+    f.runner.pass(f.runner.jobs.length - 1);
+    await f.tick();
+    assert.equal(activePreparation(f.conn, { repo: OFFLINE_REPO, repositoryId: REPO_ID })?.pr_number, 1);
+    assert.equal(p.enqueues.length, 1);
+  });
+}
+
+test("production queue denies landing credit with a different second parent", async (t) => {
+  const p = productionQueueFixture(t);
+  await p.approveAndPassHead();
+  await p.f.tick();
+  p.f.runner.pass(1);
+  await p.f.tick();
+  await p.f.tick();
+  const group = p.group!;
+  p.land(group, { parents: [{ sha: group.base_sha }, { sha: H2 }] });
+  await p.f.tick();
+  assert.equal(p.f.needs("merge_conflict").length, 1);
+  assert.equal(db.one<{ gated: number }>(p.f.conn, "SELECT gated FROM merge_observation")?.gated, 0);
+});
+
+test("production queue sends an unverified landing to the owner when its receipt is inaccessible", async (t) => {
+  const p = productionQueueFixture(t);
+  const { f } = p;
+  await p.approveAndPassHead();
+  await f.tick();
+  f.runner.pass(1);
+  await f.tick();
+  await f.tick();
+  p.receiptUnavailable();
+  p.land(p.group!);
+  await f.tick();
+  assert.equal(f.needs("merge_conflict").length, 1);
+  assert.equal(db.one(f.conn, "SELECT 1 FROM merge_intent WHERE resolved_at IS NULL"), undefined);
+  assert.equal(db.one<{ gated: number }>(f.conn, "SELECT gated FROM merge_observation")?.gated, 0);
+});
+
+test("production queue retains an acknowledged enqueue when the original intent sees an empty queue", async (t) => {
+  const p = productionQueueFixture(t);
+  await p.approveAndPassHead();
+  const active = activePreparation(p.f.conn, { repo: OFFLINE_REPO, repositoryId: REPO_ID });
+  assert.ok(active?.entry_id);
+  p.removeGroup();
+  await p.f.tick();
+  const reconciled = activePreparation(p.f.conn, { repo: OFFLINE_REPO, repositoryId: REPO_ID });
+  assert.equal(reconciled?.public_id, active.public_id);
+  assert.equal(p.enqueues.length, 1);
+});
+
+test("production queue retains an unconfirmed enqueue even after a new head passes", async (t) => {
+  const p = productionQueueFixture(t);
+  const { f } = p;
+  p.loseEnqueueReply();
+  await p.approveAndPassHead();
+  p.removeGroup();
+  p.http.state.heads.set(1, H2);
+  await f.tick();
+  assert.equal(f.stage(), "review");
+  f.approve(1);
+  await f.tick();
+  assert.equal(f.runner.jobs[1]?.attempt.candidate_sha, H2);
+  f.runner.pass(1);
+  await f.tick();
+  const active = activePreparation(f.conn, { repo: OFFLINE_REPO, repositoryId: REPO_ID });
+  assert.ok(active);
+  assert.equal(active.head_sha, H1);
+  assert.equal(active.entry_id, null);
+  assert.equal(p.enqueues.length, 1);
+});
+
+test("production queue records a changed head from the entry when the top-level pull is missing", async (t) => {
+  const p = productionQueueFixture(t);
+  const { f } = p;
+  await p.approveAndPassHead();
+  p.changeGraphHead(H2);
+  p.missingGraphPull(true);
+  await f.tick();
+  p.changeGraphHead(H1);
+  p.missingGraphPull(false);
+  for (let turn = 0; turn < 3; turn++) await f.tick();
+  if (f.runner.jobs[1]) {
+    f.runner.pass(1);
+    await f.tick();
+    await f.tick();
+  }
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1]);
+  assert.equal(f.stage(), "review");
+  assert.equal(f.runner.jobs.length, 1);
+});
+
+for (const removal of ["removed", "still present", "unconfirmed"] as const) {
+  test(`production queue handles a dropped front card with its entry ${removal}`, async (t) => {
+    const p = productionQueueFixture(t);
+    const { f } = p;
+    if (removal === "unconfirmed") p.loseEnqueueReply();
+    await p.approveAndPassHead();
+    if (removal === "unconfirmed") {
+      p.removeGroup();
+      f.loop.accept({ type: "PullRequestObserved", card_id: 1, number: 1, state: "closed", head_sha: H1 });
+      f.decide("pr_closed", "drop");
+    } else {
+      await f.tick();
+      f.runner.fail(1);
+      await f.tick();
+      f.decide("gate_failed", "drop");
+    }
+    assert.equal(f.stage(), "dropped");
+    if (removal === "removed") p.removeGroup();
+    await f.tick();
+    const next = f.runner.jobs.length - 1;
+    assert.equal(f.runner.jobs[next]?.attempt.pr_number, 2);
+    f.runner.pass(next);
+    await f.tick();
+    if (removal === "removed") {
+      await f.tick();
+      assert.equal(p.enqueues.length, 2);
+      assert.equal(p.group?.pr_number, 2);
+      assert.equal(f.runner.jobs[3]?.attempt.candidate_sha, p.group?.candidate_sha);
+    } else {
+      await f.tick(50);
+      const wait = f.needs("merge_wait")[0]!;
+      assert.equal(wait.card_id, 2);
+      assert.match(wait.reason, /pull request #1\b/);
+      assert.equal(p.enqueues.length, 1);
+      f.decide("merge_wait", "check_merge");
+      await f.tick();
+      assert.equal(p.enqueues.length, 1);
+    }
+  });
+}
+
+test("production queue re-gates the displaced card after another batch uses the emptied queue", async (t) => {
+  const p = productionQueueFixture(t);
+  const { f } = p;
+  moveToRunningBatch(f, 2);
+  await p.approveAndPassHead();
+  await f.tick();
+  const displaced = p.group!;
+  const oldGate = f.runner.jobs.findIndex(({ attempt }) => attempt.candidate_sha === displaced.candidate_sha);
+  const otherHead = f.runner.jobs.findIndex(({ attempt }) => attempt.pr_number === 2 && attempt.candidate_sha === H2);
+  assert.ok(oldGate >= 0 && otherHead >= 0);
+
+  p.removeGroup();
+  p.changeEntry("second-batch-entry");
+  f.runner.pass(otherHead);
+  await f.tick();
+  await f.tick();
+  assert.equal(p.enqueues.length, 2);
+  assert.equal(f.stage(), "gate");
+  assert.equal(f.attempts().at(-1)?.state, "running");
+  const replacement = p.group!;
+  assert.equal(replacement.pr_number, 2);
+  const otherGate = f.runner.jobs.findIndex(({ attempt }) => attempt.candidate_sha === replacement.candidate_sha);
+  assert.ok(otherGate >= 0);
+
+  f.runner.pass(oldGate);
+  f.runner.pass(otherGate);
+  await f.tick();
+  await f.tick();
+  await f.tick(50);
+  assert.equal(f.stage(), "merge");
+  assert.ok(f.needs("merge_wait").some(({ card_id }) => card_id === 1));
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1, H2, replacement.candidate_sha]);
+
+  p.land(replacement);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.stage(2), "done");
+  assert.equal(f.stage(), "gate");
+  assert.equal(f.runner.jobs.at(-1)?.attempt.candidate_sha, H1);
+  assert.equal(f.runner.jobs.at(-1)?.attempt.base_sha, replacement.candidate_sha);
+  assert.equal(f.needs("merge_wait").some(({ card_id }) => card_id === 1), false);
+  assert.equal(p.enqueues.length, 2);
+});
+
+test("production queue retires an acknowledged claim when its head moves during recovery", async (t) => {
+  const p = productionQueueFixture(t);
+  const { f } = p;
+  await p.approveAndPassHead();
+  p.removeGroup();
+  let reads = 0;
+  p.http.beforePull = (pr) => {
+    // Inspect and preparation read the original head. The old-claim read sees the push.
+    if (pr === 1 && ++reads === 3) p.http.state.heads.set(1, H2);
+  };
+  await f.tick();
+  assert.equal(f.stage(), "review");
+  assert.equal(activePreparation(f.conn, { repo: OFFLINE_REPO, repositoryId: REPO_ID }), undefined);
+  assert.equal(p.enqueues.length, 1);
+});
+
+for (const phase of ["head check", "enqueue"] as const) {
+  for (const change of ["queue occupied", "pull ID changed"] as const) {
+    test(`production queue rechecks ${change} before ${phase}`, async (t) => {
+      const p = productionQueueFixture(t);
+      let changed = false;
+      p.beforeDispatch((body) => {
+        const request = JSON.parse(body);
+        if (changed || !(phase === "head check" ? request.repository_ids : request.external_id)) return;
+        changed = true;
+        if (change === "queue occupied") p.addOtherEntry(2);
+        else p.changePullId(1, "alternate-pull-1");
+      });
+      await p.approveAndPassHead();
+      assert.equal(changed, true);
+      assert.equal(p.receipts.length, phase === "enqueue" ? 1 : 0);
+      assert.equal(p.enqueues.length, 0);
+    });
+  }
+}
+
+test("production queue checks branch rules again after posting the head check", async (t) => {
+  const p = productionQueueFixture(t);
+  p.beforeDispatch((body) => {
+    if (JSON.parse(body).external_id) p.removeQueueRule();
+  });
+  await p.approveAndPassHead();
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1]);
+  assert.equal(p.enqueues.length, 0);
+});
+
+test("production queue checks branch rules again before releasing the group", async (t) => {
+  const p = productionQueueFixture(t);
+  await p.approveAndPassHead();
+  await p.f.tick();
+  p.removeQueueRule();
+  p.f.runner.pass(1);
+  await p.f.tick();
+  await p.f.tick();
+  assert.deepEqual(p.receipts.map(({ head_sha }) => head_sha), [H1]);
+});
+
+test("production queue cannot gate the next front card while the old merge intent is open", async (t) => {
+  const p = productionQueueFixture(t);
+  const { f } = p;
+  await p.approveAndPassHead();
+  await f.tick();
+  f.runner.pass(1);
+  await f.tick();
+  await f.tick();
+  assert.equal(p.receipts.length, 2);
+  f.loop.accept({ type: "PullRequestObserved", card_id: 1, number: 1, state: "closed", head_sha: H1 });
+  f.decide("pr_closed", "drop");
+  await f.tick();
+  assert.ok(db.one(f.conn, "SELECT 1 FROM merge_intent WHERE resolved_at IS NULL"));
+  assert.equal(f.runner.jobs.some(({ attempt }) => attempt.pr_number === 2), false);
+});
+
+for (const condition of ["front head moved", "preparation wait expired"] as const) {
+  test(`production queue loop refuses dispatch when the ${condition}`, async (t) => {
+    const http = new GitHubDouble();
+    let observed: boolean | undefined;
+    const f = setup(t, { admission: Object.assign(http, {
+      prepareQueue: async (_repo: string, _head: GateAttempt, _signal: AbortSignal, stillEligible: () => boolean) => {
+        if (observed === undefined) {
+          if (condition === "front head moved") {
+            http.heads.set(1, H2);
+            f.loop.accept({ type: "PullRequestObserved", card_id: 1, number: 1, state: "open", head_sha: H2 });
+            // A later wait for the new head cannot authorize sending the old attempt.
+            db.run(f.conn, "UPDATE core_wait SET deadline_at = :deadline WHERE card_id = 1", { deadline: f.clock.now() + 50 });
+          } else {
+            f.clock.advance(50);
+          }
+          observed = stillEligible();
+        }
+        return null;
+      },
+    }) });
+    f.approve(1);
+    await f.start();
+    f.runner.pass(0);
+    await f.tick();
+    assert.equal(observed, false);
+  });
+}

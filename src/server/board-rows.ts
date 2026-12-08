@@ -54,7 +54,7 @@ export function readPolicy(db: Db): Policy {
 }
 
 /** Read the same stored work and scheduler facts for snapshots and HTTP engine facts. */
-export function readBoardRows(db: Db) {
+export function readBoardRows(db: Db, queueRepository?: string) {
   const policy = readPolicy(db);
   const projects = listProjects(db);
   const hosts = listHosts(db);
@@ -65,7 +65,7 @@ export function readBoardRows(db: Db) {
   const leaseBySlot = new Map(leases.map((lease) => [lease.host_slot_id, lease]));
   const cards = all<CardRow>(db, "SELECT * FROM card ORDER BY id");
   const cardIndex = byId(cards);
-  const mergeStateFor = coreMergeStates(db);
+  const mergeStateFor = coreMergeStates(db, queueRepository);
   const pendingMergeAcks = pendingExternalMergeAcks(db);
   const deadlines = coreDeadlines(db);
   const waiting = all<{ card_id: number; deadline_at: number }>(db, `SELECT c.id AS card_id, min(w.deadline_at) AS deadline_at

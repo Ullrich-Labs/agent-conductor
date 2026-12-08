@@ -24,6 +24,7 @@ import { sql as queuePublicCorrelation } from "./0022-queue-public-correlation.t
 import { sql as batchForecast } from "./0023-batch-forecast.ts";
 import { sql as gateTriage } from "./0024-gate-triage.ts";
 import { sql as routingEvidence } from "./0025-routing-evidence.ts";
+import { sql as productionQueue } from "./0026-production-queue.ts";
 
 export interface Migration {
   readonly version: number;
@@ -58,4 +59,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 23, name: "batch-forecast", sql: batchForecast },
   { version: 24, name: "gate-triage", sql: gateTriage },
   { version: 25, name: "routing-evidence", sql: routingEvidence },
+  { version: 26, name: "production-queue", sql: productionQueue },
 ];

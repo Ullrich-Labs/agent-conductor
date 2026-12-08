@@ -1,6 +1,7 @@
 # Gate and merge trial
 
-The normal startup leaves the core pipeline off. The trial is currently offline.
+The normal startup leaves the core pipeline off. The production connector has
+offline coverage and requires a separately approved live setup.
 Supply both ports in an explicit app integration using `createApp`'s
 `githubCorePipeline` callback. It provides the same stored GitHub connection as
 task sync. The callback runs only with an engine and a configured key store.
@@ -69,35 +70,82 @@ to prevent that race. The outbox reuses its intent key on definitive refusals.
 GitHub does not promise to deduplicate REST merge requests by that header.
 Timeouts and server errors leave reconciliation open until there is evidence.
 
-Use `createQueueAdmission` only after the owner approves an eligible trial
-repository. See the [admission design](../design/gate-and-merge.md#4-admission-boundary)
-for required queue protection, target restrictions, merge method and the
-single-PR limit. Check permission and protection requirements with the owner
-before preparing any real PR.
+## Production queue setup
 
-The queue trial has two steps.
+Leave `githubCorePipeline` unset on normal startup. An approved private
+integration can supply both ports using the stored GitHub connection for
+enqueue and a private App JWT provider for Checks. Use the following callback
+with the approved values.
 
-1. The trial driver calls `enqueue` for one approved front PR with the reviewed
-   head SHA, a recorded preparation key, and a callback that rechecks
-   eligibility immediately before dispatch. Retain that key and reconcile any
-   ambiguous enqueue before attempting another. A GraphQL client mutation ID
-   correlates replies and does not ensure deduplication.
-2. A trusted `MergeQueueChecks` integration supplies the active
-   `merge_group` SHA for the pinned repository and PR tuple, plus the name of
-   the configured required check. After that exact SHA passes, the adapter
-   publishes the check on that SHA through its single-send transport. Only
-   matching landed evidence completes the gated intent.
-   A different landing requires owner acknowledgment. An unclear release stays
-   pending until GitHub confirms it or positively rules out a landing.
+```ts
+githubCorePipeline: (bearer, db) => ({
+  github: createProductionQueueAdmission(bearer, {
+    repo: projectSlug,
+    repositoryId,
+    branch: "main",
+    checkName: "Full gate",
+    actionCheckNames: ["check (22)", "check (24)"],
+    appId,
+    installationId,
+    appJwt: getAppJwt,
+  }, db),
+  runner: createGateRunner({ projects }),
+})
+```
 
-Pass the instance database to `createQueueAdmission`. Before sending an enqueue
-or check request, the connector saves a random public ID for that repository,
-operation, and intent. Retries use the saved ID in the request header and
-GitHub's correlation field. The queue lookup gives `proveAbsent` that same
-public ID. Without a saved ID, lookup cannot use this callback to clear an
-ambiguous delivery. Keep the database with the trial instance across restarts.
+Keep the credential provider and App key outside the public repository and the
+gate sandbox. The JWT provider receives the operation's abort signal. Run one
+active coordinator for the repository. Configure the mirror to receive the
+reviewed head and the current queue commit. The default candidate wait is
+10 minutes and each full gate has 45 minutes. Set GitHub's check response
+timeout to cover the time until the new group is observed and its full gate
+finishes. Keep the instance database and
+its migration backups across restarts.
 
-The trusted merge group feed, check configuration and credentials, and durable
-queue preparation driver still need an approved trial integration. Verify that
-GitHub drops stale groups on base or target changes and lands the exact checked
-SHA before enabling the queue adapter in a live service.
+Live use has two approval points.
+
+1. Approve the existing App's selected-repository installation for this
+   repository with Checks write. Verify the App and installation IDs and use
+   the stored GitHub account for enqueue. Keep App metadata and the chosen
+   check name suitable for public readback.
+2. Approve adding the distinct gate check to the active ruleset and pin
+   its expected source to that App. Keep both Actions checks for pull requests
+   and merge groups. Verify a single-PR, `MERGE`, `ALLGREEN` queue on the
+   approved target. Prevent the connector actors from using bypass and check
+   that retargeting cannot reach a queue without the same gate protection.
+
+In an approved live trial, verify that GraphQL's entry head and base identify
+the active queue group, GitHub makes the PR eligible for enqueue after the
+head checks, changes to head/base/target invalidate stale groups, and the
+observed landing equals the checked queue SHA. Verify the App-scoped Checks
+receipt and existing Actions checks by reading them back. See the
+[admission design](../design/gate-and-merge.md#production-queue-integration).
+
+### Blocked queue preparation
+
+The front card first passes a gate on the reviewed head. The connector publishes
+the required App check on that head, waits for GitHub to report the PR ready
+and sends one enqueue. Only a poll of the active matching queue entry enables
+the separate gate and check on the queue commit.
+
+For **Check GitHub again**, inspect the PR named in the wait and its queue
+entry in GitHub. A dropped card's PR can still be the blocker. If the wait
+names no PR, inspect the front PR's required checks and pinned App
+configuration. The connector polls again after a restart.
+
+A lost enqueue with no identified entry retains its claim even when the
+queue read is empty. If that attempt cannot be recovered, close the named
+PR and verify it has left the queue. If GitHub removes an identified entry
+after a gate failure, **Retry gate** allows another attempt on that PR.
+Once GitHub confirms the entry is gone and the queue is empty, any batch's
+front card in the repository can proceed after a fresh head gate. This can
+happen while the displaced card's queue-commit gate is still running. The
+displaced card waits while the new entry is active and gates again against
+the updated base if that entry lands. Retain the SQLite records when
+investigating.
+
+A matching, correlated App success on the landed queue SHA completes the
+gated intent. A closed PR or a verified removal or rebuild settles the
+obsolete group and lets the train resume when the front card is ready.
+When GitHub confirms a landing without the matching gate evidence, review
+it and acknowledge it in Needs you.

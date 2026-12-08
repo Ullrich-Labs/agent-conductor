@@ -5,6 +5,8 @@ Slice 2 implements and simulates these cases for
 
 Migration `0019-gate-and-merge` adds the gate and merge evidence tables after `0018-review-publication`.
 Migration `0020-rest-merge-evidence` adds attribution for the offline REST landing.
+Migration `0026-production-queue` records the head gate's purpose and the durable
+enqueue and check dispatch claims.
 
 ## 1. Ground rules
 
@@ -183,12 +185,85 @@ can distinguish a pending operation, a confirmed merge and a proven absence thro
 delivery without that evidence the app keeps reconciling and the owner sees the deadline. Without both real
 ports, owner merge applies only to cards that have never entered the core pipeline.
 
+### Production queue integration
+
+The opt-in adapter polls GitHub GraphQL using the repository node ID obtained
+from the pinned numeric repository. This reuses the GitHub connection and
+requires no inbound route, webhook secret or persisted event cache. One poll
+reads the current pull request, the branch's queue configuration and its
+entries. Production also cross-checks the REST pull ID against GraphQL.
+Trusted GraphQL head observations go through the same recorder as REST
+before the connector reads the queue commit. Both the top-level PR and the
+queue entry can independently supply a head witness for the pinned PR.
+A witnessed head change voids the existing approval even when a GraphQL
+field failure prevents admission.
+The poll accepts only a complete single-entry queue in merge mode with
+`ALLGREEN`, the expected PR/head/branch/base, and an active first entry.
+It verifies that GitHub's reported group commit has exactly two parents in
+order, the observed base and reviewed head. Missing, partial or conflicting
+evidence leaves the group unavailable. Confirm the entry fields and behavior
+with an approved live trial.
+[GitHub GraphQL pull request reference](https://github.com/github/docs/blob/main/content/graphql/reference/pulls.md)
+
+GitHub requires branch checks before enqueue. The core records a full pass
+on the exact reviewed head in the existing gate recorder and keeps the card
+in Gate. The head attempt cannot create a merge intent. The connector
+publishes its own required success on the head, waits until GitHub reports
+`CLEAN`, and uses the mutation's expected-head guard. It runs another full
+gate on the exact active group commit and uses the existing merge outbox to
+publish the second success. GitHub separately enforces both Actions checks.
+The adapter reads active branch rules and requires the distinct gate check
+to be pinned to the configured App. It verifies the App and selected
+installation with a JWT, mints a Checks-write token restricted to the pinned
+repository, and checks that token's repository list before posting.
+A verified head receipt can be reused within the same gate attempt and
+publisher configuration without minting another installation token.
+[GitHub queue requirements](https://github.com/github/docs/blob/main/content/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue.md)
+[GitHub installation token scope](https://github.com/github/docs/blob/main/content/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app.md)
+
+The transport rechecks the current gate and train eligibility at dispatch,
+after connection setup. At that boundary it claims the durable enqueue row
+or check dispatch using the reserved opaque ID. Enqueue stores the pinned
+repository, publisher, pull ID and reviewed tuple. One unsettled enqueue
+is allowed for the repository. The verified mutation reply can supply an
+entry ID. After a lost reply, an active entry for the exact stored tuple can
+be recovered and pinned by ID. An empty queue leaves an unacknowledged
+enqueue unresolved while the original PR remains open. A complete poll of
+an empty queue permits a fresh enqueue after an identified entry disappears
+and a fresh head gate passes. Any batch's front card in the repository can
+take that slot, including while the displaced card's queue-commit gate is
+still running. The displaced card waits while the new entry is active. If
+the new entry lands, the displaced card gates again against the updated
+base before it can proceed. A confirmed closure or merge of the original
+PR also permits a new preparation when the queue is empty. The original
+send claim is never replayed.
+
+Without a committed check dispatch record, an interrupted merge outbox
+claim can use the existing proven-absence recovery. An incomplete poll keeps
+an uncertain check in reconciliation. A complete poll showing an empty queue
+or a different group for the same PR settles the obsolete candidate, as does
+a confirmed closure. Rebuilds require a fresh gate on the new group SHA.
+In queue mode an open merge intent keeps the train front out of the gate
+invalidation path. Claim, merge and lookup check for target changes and
+settle the intent before gate processing resumes.
+The core credits a landing only when GitHub confirms the exact tested
+candidate and the correlated successful App check. A known landing without
+that evidence requires owner acknowledgment.
+
+Enqueue's expected-head guard cannot atomically pin the destination branch.
+The approved rules must protect every queue the PR could enter during a
+retarget, and the live trial must confirm that stale checks cannot release
+retargeted or rebuilt groups. Verify that neither connector actor can bypass
+the required checks and that the checked commit is the one GitHub lands.
+The application leaves the connector off by default.
+
 ## 5. Deadlines and owner actions
 
 | Wait | Default | Owner action after expiry |
 |---|---|---|
 | Full gate | 45 minutes per attempt | Retry on current commits, hold or drop the card |
 | Candidate preparation | 10 minutes | Check GitHub again |
+| Queue head check, enqueue and group appearance | 10 minutes after the head gate passes | Inspect the PR and its queue entry, then check GitHub again |
 | Merge delivery and confirmation | 10 minutes across both, including retries | Check GitHub again |
 | Train front with no progress path | 10 minutes | Check the train again, hold or drop the card |
 

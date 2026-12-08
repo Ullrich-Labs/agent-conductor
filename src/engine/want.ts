@@ -55,6 +55,7 @@ export function canonical(view: View): View {
     pr_owner_card_id: view.pr_owner_card_id ?? null,
     gate_triage: view.gate_triage,
     core_merge: view.core_merge,
+    queue_preparing: view.queue_preparing,
     merge_intent_open: view.merge_intent_open,
     merge_intent_card_id: view.merge_intent_card_id,
   };
@@ -322,7 +323,10 @@ export function wantOf(view: View, policy: Policy): Want {
     return blockedWant(base, need === "work" ? "work_publication" : "fix_publication", "merge");
   }
   if (need === "review" && !isObservedHead(card, card.head_sha)) return blockedWant(base, "pr_unobserved", "merge");
-  if (card.stage === "gate") return blockedWant(base, "gate_pending", "gate");
+  if (card.stage === "gate") {
+    return view.queue_preparing && mergeTrainBlocker(view) !== undefined
+      ? blockedWant(base, "merge_train", "merge") : blockedWant(base, "gate_pending", "gate");
+  }
   if (card.stage === "merge" && view.core_merge) {
     return blockedWant(base, mergeTrainBlocker(view) === undefined ? "merge_pending" : "merge_train", "merge");
   }

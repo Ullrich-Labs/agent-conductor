@@ -249,6 +249,8 @@ export interface View {
   /** The current failed gate attempt, when it has a triage evidence packet. */
   gate_triage?: { gate_attempt_id: Id; pr_number: Id; head_sha: string; run_id: Id | null };
   core_merge?: boolean;
+  /** Production queue preparation makes followers inherit the front card's wait. */
+  queue_preparing?: boolean;
   merge_intent_open?: boolean;
   /** The card whose outstanding merge intent holds the project's merge train. */
   merge_intent_card_id?: Id;
