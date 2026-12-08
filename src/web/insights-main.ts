@@ -182,6 +182,11 @@ function renderInsights(snapshot: InsightsSnapshot, choice: string | null): stri
     <div class="insight-title"><h1>Insights</h1><span class="dim">As of ${time(snapshot.until)} · ${h(snapshot.timezone)}</span>
       <a class="btn sm" href="${weeklyUrl}">Weekly report</a>
       <a class="btn sm" href="/insights">Refresh</a></div>
+    <section class="insight-section" aria-labelledby="owner-alerts-title">
+      <h2 id="owner-alerts-title">Owner alerts</h2>
+      <p>${h(snapshot.ownerAlerts.text)} <a href="/settings">Open Settings</a></p>
+      ${snapshot.ownerAlerts.lastSentAt === null ? "" : `<p class="dim">Last delivery ${time(snapshot.ownerAlerts.lastSentAt)}</p>`}
+    </section>
     ${renderRouting(snapshot, choice)}
     ${renderActivity(snapshot)}
     ${snapshot.triage?.length ? `<section class="insight-section" aria-labelledby="triage-title">

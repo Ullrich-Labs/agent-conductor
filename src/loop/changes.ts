@@ -1,12 +1,13 @@
 import {
-  run as execute, acquireLease, addCardToBatch, addDependency, addFinding, alertDedupeKey, enqueueOutbox, getNeedsOwner, getRunByLaunchKey, isOpenRunState,
-  markFindingFixed, openNeedsOwner, rearmCancel, recordEvent, recordNudge, reserveRun, resolveLabelDelivery, resolveNeedsOwner, setBatchCardState,
+  run as execute, acquireLease, addCardToBatch, addDependency, addFinding, enqueueOutbox, getNeedsOwner, getRunByLaunchKey, isOpenRunState,
+  markFindingFixed, rearmCancel, recordEvent, recordNudge, reserveRun, resolveLabelDelivery, resolveNeedsOwner, setBatchCardState,
   setBatchState, setPublication, settleClosedStart, settleReportedStart, setCardHold, setCardPullRequest, setCardStage, setCardWaitingOn, transitionRun, updateRun,
   waiveDependency, type Db,
 } from "../db/index.ts";
 import { updateCardTaskPullRequest } from "../db/task-source.ts";
 import type { Change } from "../engine/index.ts";
 import { recordBatchForecast } from "../insights/batch-data.ts";
+import { openAlertedNeed } from "./owner-alerts.ts";
 
 /** Apply the core's changes within the caller's transaction. Shared by the loop and HTTP commands. */
 export function writeEngineChanges(db: Db, changes: readonly Change[], at: number, actor: string): void {
@@ -72,14 +73,10 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
           data: { batch_id: change.batch_id, kind: change.kind },
         });
         const subject = change.card_id === null ? { batch_id: change.batch_id! } : { card_id: change.card_id };
-        const id = openNeedsOwner(db, {
+        openAlertedNeed(db, {
           ...subject, kind: change.kind, reason: change.reason, cause_event_id: cause, options: change.options,
           recommended_action: change.kind === "label_delivery_unclear" ? null : change.options[0] ?? null,
           run_id: change.run_id, dependency_ids: change.dependency_ids, outbox_id: change.outbox_id,
-        }, change.at);
-        const alertKey = alertDedupeKey(id);
-        enqueueOutbox(db, {
-          kind: "alert", dedupe_key: alertKey, payload: { needs_owner_id: id }, card_id: change.card_id,
         }, change.at);
         break;
       }

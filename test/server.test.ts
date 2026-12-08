@@ -80,7 +80,8 @@ for (const [name, make] of Object.entries(SETTINGS_SCENARIOS)) {
     assert.deepEqual(s.checklist, expected.checklist);
     assert.deepEqual(s.create, expected.create);
     assert.deepEqual(s.choices, expected.choices);
-    assert.deepEqual(s.connections.map((c) => [c.id, c.state, c.keys, c.test?.state, c.commands]),
+    assert.equal(s.connections.find((c) => c.kind === "owner_alert")?.ownerAlerts?.enabled, false);
+    assert.deepEqual(s.connections.filter((c) => c.kind !== "owner_alert").map((c) => [c.id, c.state, c.keys, c.test?.state, c.commands]),
       expected.connections.map((c) => [c.id, c.state, c.keys, c.test?.state, c.commands]));
     assert.deepEqual(s.projects.map((p) => [p.id, p.rules, p.enabled, p.test?.state, p.commands]),
       expected.projects.map((p) => [p.id, p.rules, p.enabled, p.test?.state, p.commands]));

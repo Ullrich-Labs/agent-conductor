@@ -33,9 +33,14 @@ export interface NewOutboxRow {
 }
 
 /** The dedupe key of the alert for a "needs you" entry: a second incident on the same card is a second alert. */
-export function alertDedupeKey(needsOwnerId: number): string {
-  return `alert:needs_owner:${needsOwnerId}`;
+export function alertDedupeKey(needsOwnerId: number, reason: "opened" | "aging" = "opened"): string {
+  const key = `alert:needs_owner:${needsOwnerId}`;
+  return reason === "opened" ? key : `${key}:${reason}`;
 }
+
+/** Read earlier alerts as well as those recorded by the current foreground paths. */
+export const ALERT_NEED_ID = "coalesce(json_extract(item.payload, '$.needs_owner_id'), json_extract(item.payload, '$.need'))";
+export const ALERT_FIRST_ATTEMPT_AT = "json_extract(item.payload, '$.firstAttemptAt')";
 
 /** Records an outside action. Returns its id, or null when an action with the same dedupe key exists. */
 export function enqueueOutbox(db: Db, row: NewOutboxRow, at: number): number | null {
@@ -157,8 +162,8 @@ export function listOutboxInState(db: Db, state: OutboxState): OutboxRow[] {
   return all<OutboxRow>(db, "SELECT * FROM outbox WHERE state = :state ORDER BY id", { state });
 }
 
-export type OutboxLane = "delivery" | "cancel";
-const IN_LANE = "(:lane IS NULL OR (item.kind = 'cancel') = (:lane = 'cancel'))";
+export type OutboxLane = "delivery" | "cancel" | "alert";
+const IN_LANE = `(:lane IS NULL OR CASE item.kind WHEN 'cancel' THEN 'cancel' WHEN 'alert' THEN 'alert' ELSE 'delivery' END = :lane)`;
 
 export function interruptedEngineActions(db: Db, lane: OutboxLane | null = null): OutboxRow[] {
   return all<OutboxRow>(db, `SELECT item.* FROM outbox AS item WHERE item.state = 'sending'

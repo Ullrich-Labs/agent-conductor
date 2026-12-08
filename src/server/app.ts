@@ -6,6 +6,7 @@ import { RequestError, sendAsset } from "../auth/http.ts";
 import { all, getSecretRevision, getSettingValue, type Db, type Synchronous } from "../db/index.ts";
 import { EngineLoop, LoopLeaseBusy, systemClock, type Clock, type CorePipelinePorts, type LoopOptions } from "../loop/index.ts";
 import { monitorSettingsWaits } from "../loop/wait-deadlines.ts";
+import { alertsEnabledSince } from "../loop/owner-alerts.ts";
 import type { Choices } from "../settings/contract.ts";
 import { readPolicy } from "./board-rows.ts";
 import { CommandRefusal } from "./command-error.ts";
@@ -20,6 +21,7 @@ import { CONNECTIONS, DEFAULT_CHOICES, GITHUB_REVIEWER_CONNECTION, projectPolicy
 import type { WithBearer } from "../task-source/github-http.ts";
 import { storedGitHubBearer, storedReviewer, storedTaskSource } from "./task-source.ts";
 import { createSettingsWorker } from "./settings-worker.ts";
+import type { NtfyChannel } from "./ntfy.ts";
 
 const SETTINGS_COMMAND = "/api/settings/command";
 const NOW_COMMAND = /^\/api\/(needs|batches|cards)\/([1-9][0-9]*)\/(decide|command)$/;
@@ -35,6 +37,7 @@ export interface AppOptions extends HttpOptions {
   taskSourceFetch?: typeof fetch;
   githubReviewPublication?: boolean;
   githubCorePipeline?: (bearer: WithBearer, db: Db) => CorePipelinePorts;
+  ntfy?: NtfyChannel;
 }
 
 export function createApp(db: Db, options: AppOptions) {
@@ -47,14 +50,22 @@ export function createApp(db: Db, options: AppOptions) {
     [CONNECTIONS[0].secretName, options.settingsChecks?.github],
     [CONNECTIONS[1].secretName, options.settingsChecks?.runtime],
     [GITHUB_REVIEWER_CONNECTION.secretName, options.settingsChecks?.githubReviewer],
+    ...(options.ntfy ? [[options.ntfy.secretName, options.ntfy.probe] as const] : []),
   ]), now);
   const engineOptions = options.engine;
+  const notifier = engineOptions && (engineOptions.notifier ?? options.ntfy?.notifier(db, keyStore));
+  const alertAvailability = {
+    enabled: () => alertsEnabledSince(notifier) !== null,
+    canTest: Boolean(options.ntfy && options.settingsChecks),
+    canEnable: Boolean(engineOptions && options.ntfy && !engineOptions.notifier && keyStore),
+    channel: options.ntfy,
+  };
   const storedGitHubReviewer = githubReviewPublication && keyStore ? storedReviewer(keyStore, options.taskSourceFetch) : undefined;
   const startup = new AbortController();
   let starting: Promise<void> | undefined;
   const settingsPolicy = (projectId?: number) => projectPolicy(db, readPolicy(db), projectId);
   const loop = engineOptions && new EngineLoop({
-    ...engineOptions, db, clock: engineOptions.clock ?? { ...systemClock, now },
+    ...engineOptions, db, notifier, clock: engineOptions.clock ?? { ...systemClock, now },
     policy: engineOptions.policy ?? ((_id, projectId) => settingsPolicy(projectId)),
     corePipeline: engineOptions.corePipeline ?? (keyStore && options.githubCorePipeline?.(storedGitHubBearer(keyStore), db)),
     taskSource: engineOptions.taskSource ?? (keyStore && storedTaskSource(db, keyStore, options.taskSourceFetch)),
@@ -66,7 +77,7 @@ export function createApp(db: Db, options: AppOptions) {
   });
   const policyFor = loop?.policyFor ?? settingsPolicy;
   const live = createLiveData(db, {
-    now, timezone, choices, agentLink: options.agentLink, githubReviewPublication, policyFor,
+    now, timezone, choices, agentLink: options.agentLink, githubReviewPublication, policyFor, alertAvailability,
     isCliServer: options.settingsChecks?.cliServer?.configured,
   });
   function write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
@@ -75,7 +86,7 @@ export function createApp(db: Db, options: AppOptions) {
     return result;
   }
   const worker = options.settingsChecks && createSettingsWorker(db, {
-    checks: options.settingsChecks, keys: keyStore, pairingIssuer, write, finish: completeTest,
+    checks: { ...options.settingsChecks, ntfy: options.ntfy }, keys: keyStore, pairingIssuer, write, finish: completeTest,
   });
 
   const bearerPost = options.bearerPost;
@@ -103,7 +114,7 @@ export function createApp(db: Db, options: AppOptions) {
         const report = readWeeklyReport(db, now(), timezone, query.get("week"));
         return report === null ? sendJson(res, 400, { error: "Choose a valid date for the week." }) : sendJson(res, 200, report);
       }
-      return sendJson(res, 200, readInsights(db, now(), timezone, policyFor, query.get("routingChoice")));
+      return sendJson(res, 200, readInsights(db, now(), timezone, policyFor, query.get("routingChoice"), alertAvailability.enabled()));
     }
 
     if (path === "/api/now/stream" || path === "/api/settings/stream") {
@@ -128,7 +139,7 @@ export function createApp(db: Db, options: AppOptions) {
           const id = settingsCommandId(body);
           const refusal = write(() => settingsCommand(db, context, body, live.settingsState(), choices, keyStore, now(), id,
             loop && ((host_id, enabled) => { loop.accept({ type: "HostChanged", host_id, enabled }, "settings"); }),
-            options.settingsChecks?.pairing && { scope: options.settingsChecks.pairing.scope, issuer: pairingIssuer }), id);
+            options.settingsChecks?.pairing && { scope: options.settingsChecks.pairing.scope, issuer: pairingIssuer }, alertAvailability), id);
           if (refusal) throw refusal;
           if (body.command === "test" || body.command === "server.pair") void worker?.wake();
         }

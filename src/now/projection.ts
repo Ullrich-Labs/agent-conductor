@@ -211,6 +211,7 @@ function optionLabel(kind: NeedKind, id: string): string {
     case "view_pull_request": return "Open pull request on GitHub";
     case "view_batches": return "View batches";
     case "retry_delivery": return "Retry delivery";
+    case "retry_alert_possible_duplicate": return "Retry alert (may send twice)";
     case "check_delivery": return "Check delivery again";
     case "confirm_delivery": return "I confirmed it was delivered";
     case "skip_delivery": return "Stop checking delivery";

@@ -1,11 +1,18 @@
 import { all, getSettingValue, one, type Db, type ProjectRow } from "../db/index.ts";
 import type { Policy } from "../engine/index.ts";
 import type { Choices, ConnectionView, RulesDefaults, TestTarget, TestView } from "../settings/contract.ts";
+import { NTFY_SECRET_NAME } from "./ntfy.ts";
 
 export const GITHUB_REVIEWER_CONNECTION = {
   id: "github.reviewer", kind: "github", name: "GitHub reviewer", secretName: "github.reviewer.token", label: "Reviewer token",
   okLine: "The reviewer account can authenticate with GitHub.",
   setupLine: "Optional. Add a reviewer token with pull request write access to publish native GitHub approvals.",
+} as const;
+
+export const NTFY_CONNECTION = {
+  id: "owner_alerts.ntfy", kind: "owner_alert", name: "Owner alerts · ntfy", secretName: NTFY_SECRET_NAME, label: "Access token",
+  okLine: "The ntfy topic accepted the test notification and returned it from its cache.",
+  setupLine: "Add the private ntfy topic’s access token.",
 } as const;
 
 export const CONNECTIONS = [
@@ -20,6 +27,7 @@ export const CONNECTIONS = [
     setupLine: "Add the runtime's access token.",
   },
   GITHUB_REVIEWER_CONNECTION,
+  NTFY_CONNECTION,
 ] as const satisfies readonly {
   id: string; kind: ConnectionView["kind"]; name: string; secretName: string; label: string; okLine: string; setupLine: string;
 }[];
@@ -51,6 +59,8 @@ export interface TestRequest {
   id: string | number;
   keyRevision: number | null;
   commandId?: string;
+  notify?: false;
+  alertDestination?: string;
   pairing?: { by: number; reason: "initial_pairing" | "replace_identity"; issuer: string; expectedIdentity?: string };
 }
 
@@ -68,6 +78,8 @@ const TEST_MESSAGES = {
   key_unavailable: "The key required for this check is unavailable.",
   superseded: "The key changed before the check could run. Test again.",
   pairing_failed: "Pairing failed. Check the server address and credentials, then try again.",
+  test_interrupted: "The test was interrupted. Check the destination before running another test.",
+  alert_destination_changed: "The ntfy destination changed. Add a token and test the new destination.",
 } as const;
 
 export type TestOutcome = keyof typeof TEST_MESSAGES;
@@ -85,19 +97,20 @@ export function readSettingsTests(db: Db) {
   // Keep a running test and its last completed predecessor. These rows store only target identifiers.
   const rows = all<TestRow>(db, `SELECT id, payload, state, created_at, sent_at, last_error FROM (
     SELECT id, payload, state, created_at, sent_at, last_error,
-      row_number() OVER (PARTITION BY json_extract(payload, '$.target'), json_extract(payload, '$.id') ORDER BY id DESC) AS rank
+      row_number() OVER (PARTITION BY json_extract(payload, '$.target'), json_extract(payload, '$.id'),
+        json_extract(payload, '$.alertDestination') ORDER BY id DESC) AS rank
     FROM outbox WHERE kind = 'settings_test'
   ) WHERE rank <= 2 ORDER BY id DESC`);
   const byTarget = new Map<string, { latest: TestRow; finished: TestRow | null }>();
   for (const row of rows) {
     const request = JSON.parse(row.payload) as TestRequest;
-    const key = `${request.target}:${request.id}`;
+    const key = `${request.target}:${request.id}:${request.alertDestination ?? ""}`;
     const existing = byTarget.get(key);
     const finished = row.sent_at === null ? null : row;
     if (!existing) byTarget.set(key, { latest: row, finished });
     else existing.finished ??= finished;
   }
-  return (target: TestTarget, id: number | string) => byTarget.get(`${target}:${id}`);
+  return (target: TestTarget, id: number | string, destination?: string) => byTarget.get(`${target}:${id}:${destination ?? ""}`);
 }
 
 /** A credential error or a queue timeout cannot replace the last reachability observation. */

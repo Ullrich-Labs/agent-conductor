@@ -142,6 +142,7 @@ export function runCommand(w: SettingsWorld, body: unknown): CommandReply {
   const user = w.user;
 
   switch (cmd.command) {
+    case "alerts.set_enabled": return refuse(409, "Configure ntfy, the key store and the engine first.");
     case "server.pair": return refuse(409, "Configure a runtime before pairing this server.");
     case "test": {
       const target = cmd.target;
