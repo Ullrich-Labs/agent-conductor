@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import * as http from "node:http";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,14 @@ if (mode === "exchange") {
   if (existsSync(skipClaim)) unlinkSync(skipClaim);
   else {
     const job = input as WorkerJob;
+    const fakeAccess = join(config.state, "fixture-provider-access");
+    const fakeProvider = existsSync(fakeAccess) ? JSON.parse(readFileSync(fakeAccess, "utf8")) as { port: number; token: string } : undefined;
+    const proxyPort = join(config.state, "fixture-proxy-port");
+    if (existsSync(proxyPort)) {
+      const proxy = ["http:", "", "127.0.0.1:" + Number(readFileSync(proxyPort, "utf8"))].join("/");
+      Object.assign(process.env, { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: proxy, HTTPS_PROXY: proxy, ALL_PROXY: proxy });
+      (http as typeof http & { setGlobalProxyFromEnv?: () => void }).setGlobalProxyFromEnv?.();
+    }
     let sandbox = existsSync(join(config.state, "missing-sandbox")) ? join(config.state, "does-not-exist")
       : existsSync(join(config.state, "broken-sandbox")) ? "/bin/false" : undefined;
     if (job.key === "fixture:held-evidence") {
@@ -48,10 +57,6 @@ exec /usr/bin/bwrap "$@"
         XDG_DATA_HOME: "/cli-home", XDG_STATE_HOME: "/cli-home", TMPDIR: "/tmp", LANG: "C", GIT_CONFIG_NOSYSTEM: "1",
       };
       const claude = provider === "claude";
-      if (!claude) {
-        const known = join(config.state, "fixture-codex-session");
-        if (!job.session || !existsSync(known) || readFileSync(known, "utf8") !== session) return;
-      }
       const expectedArgs = claude ? [
         "--safe-mode", "--setting-sources", "", "--settings", "/cli-home/settings.json",
         "--strict-mcp-config", "--mcp-config", "/cli-home/mcp.json", "--add-dir", "/work",
@@ -104,6 +109,6 @@ trust_level = "untrusted"
         effort, speed: "standard", permissionMode,
       } };
     };
-    await supervise(config, job, { sandbox, verifyLaunch });
+    await supervise(config, job, { sandbox, verifyLaunch, fakeProvider, offlineCodexFixture: config.profile.provider === "codex" ? true : undefined });
   }
 }

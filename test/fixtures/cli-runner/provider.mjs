@@ -1,5 +1,6 @@
 import { existsSync, fstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { request as httpRequest } from "node:http";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -13,9 +14,9 @@ const home = process.env.HOME;
 const session = flag(claude ? (resumed ? "--resume" : "--session-id") : "resume");
 const mode = flag(claude ? "--permission-mode" : "--sandbox");
 if (!session || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(session)) process.exit(1);
-if (!claude && (!existsSync("/scratch/codex-session") || readFileSync("/scratch/codex-session", "utf8") !== session)) {
-  process.exit(1);
-}
+const nativeRollout = join(home, "sessions", "2026", "01", "01", "rollout-2026-01-01T00-00-00-" + session + ".jsonl");
+if (!claude && (process.cwd() !== "/work" || !existsSync(nativeRollout) ||
+    JSON.parse(readFileSync(nativeRollout, "utf8")).id !== session)) process.exit(1);
 const prompt = readFileSync(0, "utf8");
 if (prompt.includes("Forge stdout")) {
   const forged = claude ? {
@@ -51,6 +52,21 @@ function save(name, content) {
   writeFileSync(temporary, content);
   renameSync(temporary, "/scratch/" + name);
 }
+function providerRequest(path, method, input) {
+  return new Promise((resolve) => {
+    const request = httpRequest({
+      socketPath: "/relay/provider.sock", path, method,
+      headers: { "content-type": "application/json", authorization: "Bearer worker-header" },
+    }, (response) => {
+      let body = "";
+      response.on("data", (chunk) => { body += chunk; });
+      response.on("end", () => resolve({ status: response.statusCode, body, authorization: response.headers.authorization ?? null }));
+    });
+    request.setTimeout(1000, () => request.destroy());
+    request.on("error", () => resolve({ status: 0 }));
+    request.end(JSON.stringify({ input }));
+  });
+}
 save("turn-count", String((existsSync(countPath) ? Number(readFileSync(countPath, "utf8")) : 0) + 1));
 const targets = prompt.match(/^Probe mounts (.+)$/m)?.[1];
 save("observed.json", JSON.stringify({
@@ -72,6 +88,23 @@ save("observed.json", JSON.stringify({
     { encoding: "utf8" }).stdout?.trim(),
 }));
 for (;;) {
+  if (existsSync("/scratch/probe-provider")) {
+    const { port, credentialPath } = JSON.parse(readFileSync("/scratch/probe-provider", "utf8"));
+    rmSync("/scratch/probe-provider");
+    const target = ["http:", "", "127.0.0.1:" + port, "v1", "messages"].join("/");
+    const direct = await fetch(target, { signal: AbortSignal.timeout(500) })
+      .then(() => true, () => false);
+    save("provider-outcome", JSON.stringify({
+      direct,
+      credentialFile: existsSync(credentialPath) || existsSync("/cli-home/auth.json") || existsSync("/cli-home/.credentials.json"),
+      credentialEnvironment: Object.keys(process.env).some((key) => /AUTH|TOKEN|SECRET|API_KEY/.test(key)),
+      allowed: await providerRequest("/v1/messages", "POST", "fixture"),
+      wrongRoute: await providerRequest("/elsewhere", "POST", "fixture"),
+      wrongMethod: await providerRequest("/v1/messages", "GET", "fixture"),
+      absolute: await providerRequest(target, "POST", "fixture"),
+      redirect: await providerRequest("/v1/messages", "POST", "redirect"),
+    }));
+  }
   if (existsSync("/scratch/report.json")) {
     const body = readFileSync("/scratch/report.json");
     rmSync("/scratch/report.json");

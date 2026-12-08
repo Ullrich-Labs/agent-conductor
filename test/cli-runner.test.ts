@@ -12,10 +12,12 @@ import { fileURLToPath } from "node:url";
 import { createAuthenticatedHandler } from "../src/auth/index.ts";
 import { openDatabase, transitionRun } from "../src/db/index.ts";
 import { parseCliInventory } from "../src/runtime/cli-config.ts";
-import { CliSshRuntime, cliRunReference } from "../src/runtime/cli-ssh.ts";
+import { CliSshRuntime, cliCommand, cliRunReference } from "../src/runtime/cli-ssh.ts";
 import { createCliSshTransport } from "../src/runtime/openssh-transport.ts";
 import { createAgentReports, REPORT_PATH } from "../src/runtime/reports.ts";
 import { makeWorktree, resolveBase } from "../src/runtime/runner/git.ts";
+import { prepareCodexProvisioning } from "../src/runtime/runner/launch.ts";
+import { provisionCodexSession } from "../src/runtime/runner/native.ts";
 import type { RuntimeHandle, RuntimeStart } from "../src/runtime/runtime.ts";
 import { checkStateMounts, processGone, processStart, readBootId, readPidNamespace } from "../src/runtime/runner/platform.ts";
 import { loopbackSsh } from "./support/cli-ssh-trial.ts";
@@ -79,10 +81,10 @@ function relaySocket(state: string, handle: RuntimeHandle): string {
   return join(state, folder, "report.sock");
 }
 
-function postReport(socketPath: string, body: object): Promise<number> {
+function postReport(socketPath: string, body: object, path = "/"): Promise<number> {
   const data = JSON.stringify(body);
   return new Promise((resolve) => {
-    const request = httpRequest({ socketPath, method: "POST", agent: false, headers: {
+    const request = httpRequest({ socketPath, path, method: "POST", agent: false, headers: {
       "content-type": "application/json", "content-length": Buffer.byteLength(data),
     } }, (res) => {
       res.resume();
@@ -153,8 +155,14 @@ async function runnerFixture(t: TestContext, fixture: typeof profiles[number] | 
   git("-C", repo, "add", "README.md");
   git("-C", repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "-qm", "Fixture");
   const executable = join(root, "provider");
-  writeFileSync(executable, "#!/runtime/node\n" + readFileSync(new URL("./fixtures/cli-runner/provider.mjs", import.meta.url), "utf8"),
-    { mode: 0o700 });
+  const workerScript = readFileSync(new URL("./fixtures/cli-runner/provider.mjs", import.meta.url), "utf8");
+  const script = fixture.profile.provider === "codex" ? (() => {
+    const offline = readFileSync(new URL("./fixtures/cli-runner/offline-provider.mjs", import.meta.url), "utf8")
+      .replaceAll('"gpt-6.2-sol"', JSON.stringify(fixture.profile.model));
+    return 'await import("data:text/javascript;base64," + (process.argv.includes("app-server") ? ' +
+      JSON.stringify(Buffer.from(offline).toString("base64")) + " : " + JSON.stringify(Buffer.from(workerScript).toString("base64")) + "));";
+  })() : workerScript;
+  writeFileSync(executable, "#!/runtime/node\n" + script, { mode: 0o700 });
   writeFileSync(config, JSON.stringify({ state, projects: { [project]: repo }, profile: fixture.profile, executable, reportOrigin: origin, startupTimeoutMs: options.startupTimeoutMs }),
     { mode: 0o600 });
   const { identity } = JSON.parse(execFileSync(process.execPath, [entry, "init", config], { encoding: "utf8" }));
@@ -201,7 +209,7 @@ else process.exitCode = code ?? 1;
     return { launchKey: key, project, prompt, worktree: { base: "main" } };
   }
 
-  return { state, repo, config, reports, reporting, run, launch_key, host, transport, context, restarted, request, resources, identity };
+  return { state, repo, config, executable, reports, reporting, run, launch_key, host, transport, context, restarted, request, resources, identity };
 }
 
 test("a fresh Codex launch refuses before starting a worker", runnerOptions, async (t) => {
@@ -215,18 +223,95 @@ test("a fresh Codex launch refuses before starting a worker", runnerOptions, asy
   assert.deepEqual(await restarted.list(input.launchKey), []);
 });
 
+test("runner relays stay direct, keep authorization private, and stop on cancel or supervisor death", runnerOptions, async (t) => {
+  const { state, restarted, request, reporting, run, launch_key } = await runnerFixture(t, profiles[0], { dropFirst: false });
+  const token = "fixture-" + randomBytes(16).toString("hex");
+  const observed: unknown[] = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    observed.push({ path: req.url, method: req.method, authorized: req.headers.authorization === "Bearer " + token, body });
+    if (body.input === "redirect") return void res.writeHead(307, { location: "/elsewhere" }).end();
+    res.writeHead(200, { authorization: "Bearer " + token }).end(token);
+  });
+  t.after(() => {
+    upstream.closeAllConnections();
+    return new Promise<void>((resolve) => upstream.close(() => resolve()));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const address = upstream.address();
+  assert.ok(address && typeof address !== "string");
+  const port = address.port;
+  const credentialPath = join(state, "fixture-provider-access");
+  writeFileSync(credentialPath, JSON.stringify({ port, token }), { mode: 0o600 });
+  let proxied = 0;
+  const proxy = createServer((_req, res) => { proxied++; res.writeHead(500).end(); });
+  proxy.on("connect", (_req, socket) => { proxied++; socket.destroy(); });
+  t.after(() => {
+    proxy.closeAllConnections();
+    return new Promise<void>((resolve) => proxy.close(() => resolve()));
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const proxyAddress = proxy.address();
+  assert.ok(proxyAddress && typeof proxyAddress !== "string");
+  writeFileSync(join(state, "fixture-proxy-port"), String(proxyAddress.port), { mode: 0o600 });
+  const handle = await restarted.start({ ...request(launch_key), reporting });
+  const result = join(state, "trees", handle.reference, "scratch", "provider-outcome");
+  const probe = join(dirname(result), "probe-provider");
+  writeFileSync(probe + ".tmp", JSON.stringify({ port, credentialPath }));
+  renameSync(probe + ".tmp", probe);
+  assert.deepEqual(JSON.parse(await until(() => existsSync(result) ? readFileSync(result, "utf8") : undefined)), {
+    direct: false, credentialFile: false, credentialEnvironment: false,
+    allowed: { status: 204, body: "", authorization: null },
+    wrongRoute: { status: 404, body: "", authorization: null },
+    wrongMethod: { status: 404, body: "", authorization: null },
+    absolute: { status: 404, body: "", authorization: null },
+    redirect: { status: 502, body: "", authorization: null },
+  });
+  assert.deepEqual(observed, ["fixture", "redirect"].map((input) => ({
+    path: "/v1/messages", method: "POST", authorized: true, body: { input },
+  })));
+  const report = { version: 1, report_id: randomUUID(), run_id: run.id, card_id: run.card_id, launch_key,
+    role: "work", status: "blocked", result: { reason: "Disposable fixture report." } };
+  assert.equal(await postReport(relaySocket(state, handle), report), 204);
+  assert.deepEqual(await restarted.result(handle), report);
+  assert.equal(proxied, 0);
+  assert.equal((await restarted.cancel(handle)).workerProcess, "stopped");
+  assert.equal(existsSync(join(dirname(relaySocket(state, handle)), "provider.sock")), false);
+
+  const dying = await restarted.start(request("fixture:provider-killed"));
+  const providerSocket = join(dirname(relaySocket(state, dying)), "provider.sock");
+  const journal = new DatabaseSync(join(state, "journal.db"));
+  const owner = journal.prepare("SELECT owner_pid,owner_started FROM turns WHERE reference=? AND key=?")
+    .get(dying.reference, dying.launchKey);
+  journal.close();
+  assert.ok(typeof owner?.owner_pid === "number" && typeof owner.owner_started === "string");
+  const { owner_pid: pid, owner_started: started } = owner;
+  assert.equal(processStart(pid), started);
+  assert.equal(await postReport(providerSocket, { input: "before supervisor death" }, "/v1/messages"), 204);
+  process.kill(pid, "SIGKILL");
+  await until(() => processGone(pid, started) ? true : undefined);
+  assert.equal(await postReport(providerSocket, { input: "after supervisor death" }, "/v1/messages"), 0);
+});
+
 test("Codex can resume an existing fixture session only after host attestation", runnerOptions, async (t) => {
-  const { state, repo, identity, restarted, request } = await runnerFixture(t, codexFixture, { dropFirst: false });
+  const { state, repo, executable, identity, restarted, request } = await runnerFixture(t, codexFixture, { dropFirst: false });
   const launchKey = "fixture:prior-codex";
   const reference = cliRunReference(identity, launchKey);
   const parent = { launchKey, reference };
-  const session = randomUUID();
+  const resumedKey = "fixture:resume-codex";
+  const draft = prepareCodexProvisioning(executable, {
+    reference: cliRunReference(identity, resumedKey), key: resumedKey,
+    command: cliCommand({ ...profile, speed: "standard", permissionMode: "workspace-write" }, "Fixture", false),
+  }, join(state, "fixture-native-config"));
+  const provisioned = await provisionCodexSession(draft, state, AbortSignal.timeout(8000));
+  assert.ok(provisioned);
+  const { session } = provisioned.launch;
   const tree = join(state, "trees", reference);
   mkdirSync(dirname(tree), { mode: 0o700 });
   await makeWorktree(tree, repo, resolveBase(repo, "main"), undefined, new AbortController().signal);
-  writeFileSync(join(state, "fixture-codex-session"), session, { mode: 0o600 });
   const scratch = join(tree, "scratch");
-  writeFileSync(join(scratch, "codex-session"), session, { mode: 0o600 });
   const journal = new DatabaseSync(join(state, "journal.db"));
   try {
     journal.prepare("INSERT INTO runs (reference,launch_key,project,tree,read_only) VALUES (?,?,?,?,0)")
@@ -241,12 +326,14 @@ test("Codex can resume an existing fixture session only after host attestation",
   } finally {
     journal.close();
   }
-  const resumed = await restarted.start({ ...request("fixture:resume-codex"), worktree: undefined, resume: parent });
+  const resumed = await restarted.start({ ...request(resumedKey), worktree: undefined, resume: parent });
   const observed = join(scratch, "observed.json");
   const effective = JSON.parse(await until(() => existsSync(observed) ? readFileSync(observed, "utf8") : undefined));
   assert.equal(effective.session, session);
   assert.equal(effective.resumed, true);
   assert.equal(effective.isolationFlags, true);
+  assert.equal(effective.cwd, "/work");
+  assert.equal(effective.homeWrite, false);
   assert.equal((await restarted.cancel(resumed)).workerProcess, "stopped");
 });
 
@@ -504,7 +591,7 @@ test("startup and finalization survive journal contention and cancel an unverifi
   }
 });
 
-test("the built-in runner leaves provider evidence unknown without a trusted verifier", runnerOptions, async (t) => {
+test("the built-in runner withholds a launch when native profile evidence is unavailable", runnerOptions, async (t) => {
   const { state, host, transport, restarted, request, identity } =
     await runnerFixture(t, profiles[0], { dropFirst: false, trustedFixture: false });
   const input = request("fixture:untrusted-worker", "Forge stdout");

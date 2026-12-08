@@ -113,26 +113,61 @@ executable file descriptor and passes that descriptor to Bubblewrap for the
 read-only bind. Operators must replace provider executables atomically when
 upgrading them. Worker output cannot supply evidence. Bubblewrap reports
 namespace readiness on a separate descriptor and the supervisor checks the namespace owner's identity before
-recording acceptance. That readiness signal describes the sandbox, not the
-CLI's effective settings. The stock runner has no native verifier for Claude
-Code or Codex. Required settings stay unknown and real launches are withheld.
-The fake-provider fixture supplies a verifier outside the sandbox.
+recording acceptance. The readiness signal describes the sandbox. Required
+native evidence that is unavailable stays unknown and withholds dispatch.
 
-- **Claude Code.** A native verifier must attest the resolved model, effort,
-  effective Fast mode and permission mode for the sealed invocation. It must
-  also establish the UUID selected by `--session-id` for a new session or
-  `--resume` for a saved session. The documented headless init event omits effort.
-- **Codex.** A native verifier must attest the resolved profile, model,
-  reasoning effort, service tier and sandbox mode for the sealed invocation.
-  It must establish that the exact UUID supplied to `exec resume` selects the
-  intended existing session. A fresh Codex start returns the permanent
-  refusal `codex-session-provisioner-required`. Native provisioning of a new
-  Codex session remains open. Codex CLI 0.174.0's JSON startup events omit the
-  profile.
+### Offline native verification and isolation
 
-Both verifiers must keep native session state separate from the read-only
-configuration and return no attestation for unknown required settings.
+The host supervisor owns the checker input and evidence channel. Bubblewrap
+gives the pinned CLI a separate network-denied namespace with private procfs,
+a read-only sealed config and a fresh home or runner-owned native store.
+The checker receives neither prompts nor login state. It limits output and
+time, rejects duplicate or conflicting replies and rechecks the seal.
+
+| CLI | Verified offline | Unverified or dependent on runtime |
+| --- | --- | --- |
+| Claude Code 2.1.339 | The diagnostic SDK `initialize` reports current permission mode, Fast mode and the selected fresh UUID. | The SDK reply omits the selected model and effort. Stock supervision skips the diagnostic and withholds launch. Saved session lookup needs a trusted store. |
+| Codex 0.174.0 | Local app-server `config/read` and `thread/resume` agree on model, effort, service tier and sandbox mode. The checker translates the sealed effort override into the native resume config. `thread/read` and `thread/resume` select the exact same stored UUID. | The actual `exec resume` worker with the isolated native store, absent worker procfs, and subscription authentication still needs verification. Service acceptance and billing require provider access. |
+
+The offline Codex provisioner uses `thread/start` and `thread/name/set` to
+persist an empty session without a model turn. It records the run and turn
+IDs, UUID, canonical store path, device, inode and contents digest in a
+supervisor-owned slot outside worker mounts. The retained store allows one
+rollout and an empty `config.toml` mount point. Codex may write
+`skills/.system`, SQLite files, an installation ID, and an empty read-only
+config stub during probes. Probe directories are disposable. A second
+app-server reads and resumes the UUID from a private copy before the
+provisioner returns the sealed `exec resume` invocation and attestation.
+
+The offline worker fixture resumes the exact rollout from a read-only bind.
+Its working directory is `/work`, with `CODEX_HOME` at `/cli-home`. Stock
+SSH dispatch still withholds native launches and returns
+`codex-session-provisioner-required` for fresh Codex starts. A writable store
+handoff, continued history verification, and native worker resume remain open.
+Bubblewrap mounts config and store by path after the seal check. A same-user
+host process could replace them in that interval. This trial accepts that
+host-side check-to-bind race.
 [Bubblewrap source](https://github.com/containers/bubblewrap/blob/v0.11.1/bubblewrap.c), [Codex CLI options](https://github.com/openai/codex/blob/main/codex-rs/exec/src/cli.rs).
+
+The worker network namespace has no external routes. In the fixture, the
+supervisor opens a per-turn Unix socket for a fixed POST route at one host
+loopback port. It injects a synthetic bearer held on the host, discards
+upstream response headers and body, and rejects redirects, Connect tunnels,
+upgrades and arbitrary destinations. It accepts JSON bodies up to 4 KiB and
+one in-flight submission. Same-turn tools can send up to four 2 KiB `input`
+strings to the configured receiver. The socket closes at turn end. Stock
+workers get no provider socket. Both relays use direct outbound connections
+independent of inherited proxy settings. Real egress needs a provider-compatible transport and a
+managed forwarder with hostname, TLS and route policy. Host firewall owner
+rules alone cannot distinguish the CLI and its tools when both share a UID.
+
+Keep real subscription login state and refresh on the host. Read-only
+credential mounts would still expose the credentials to same-user tools.
+A provider-supported broker would need to present only a scoped operation
+to the worker, preserve the fresh per-turn home and handle refresh and
+revocation on the host. Subscription resume still needs validation of
+`account_scoped`, the `vscode` source, and the `offline-verifier` originator
+on provisioned session metadata.
 
 Failure to open the relay or confirm a stop after dispatch acceptance leaves
 the original launch unresolved. The app reconciles that key before allowing
@@ -238,10 +273,7 @@ new session through native CLI arguments and resuming it later. The Codex
 fixture tests refusal of a fresh start and resume of pre-seeded, host-attested
 fixture state.
 
-The sandbox currently allows no provider network endpoints or subscription
-state. A provider-backed trial needs a restricted network path and a way to
-use the existing subscription from within the sandbox. It also needs the
-native verifiers and session support described above. The pinned CLIs have
-not been verified with the read-only home and absent procfs. A
-second-person batch also needs an approved publication path
-and reachability to the isolated app over HTTPS.
+A provider-backed trial needs the restricted network and subscription
+mechanisms above, the missing Claude evidence, and proof that the Codex
+worker reuses the provisioned session. A second-person batch also needs an
+approved publication path and reachability to the isolated app over HTTPS.

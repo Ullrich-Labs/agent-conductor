@@ -22,7 +22,9 @@ if (import.meta.main) {
     else if (mode === "exchange") {
       const reply = await exchange(config, await readMessage(process.stdin), fileURLToPath(import.meta.url), path);
       process.stdout.write(JSON.stringify(reply));
-    } else if (mode === "supervise") await supervise(config, await readMessage(process.stdin) as WorkerJob);
+    } else if (mode === "supervise") {
+      await supervise(config, await readMessage(process.stdin) as WorkerJob);
+    }
     else throw new Error("Invalid runner command.");
   } catch {
     // Requests, subprocess output, paths and credentials belong on private channels only.

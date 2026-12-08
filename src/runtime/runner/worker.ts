@@ -8,11 +8,15 @@ import { readJson, RequestError } from "../../auth/http.ts";
 import { cliRecord } from "../cli-config.ts";
 import { verifiedCliProfile, type CliCommand } from "../cli-ssh.ts";
 import { REPORT_PATH } from "../reports.ts";
+import { fakeProviderRelay, type FakeProviderAccess } from "./fake-provider-relay.ts";
 import { makeWorktree } from "./git.ts";
 import { digest, findRun, findTurn, locked, openJournal, retryBusy, revision, type RunnerConfig } from "./journal.ts";
 import { controlPath, readMessage } from "./wire.ts";
 import { processStart, SYSTEM_MOUNTS } from "./platform.ts";
-import { launchSeal, prepareLaunch, type LaunchVerifier, type TrustedLaunch } from "./launch.ts";
+import { bindProvisionedCodex, launchSeal, prepareLaunch, type LaunchVerifier, type TrustedLaunch } from "./launch.ts";
+import { nativeLaunchVerifier } from "./native.ts";
+import { readNativeStore } from "./native-store.ts";
+import { clearRelayProxyEnvironment, postDirect } from "./relay-http.ts";
 
 export interface WorkerJob {
   readonly reference: string;
@@ -69,14 +73,18 @@ function workerArgs(launch: TrustedLaunch, readOnly: boolean, tree: string, rela
     "--ro-bind", realpathSync(process.execPath), "/runtime/node", "--ro-bind-fd", String(PROVIDER_FD), "/runtime/provider",
     readOnly ? "--ro-bind" : "--bind", join(tree, "checkout"), "/work",
     "--bind", join(tree, "scratch"), "/scratch", "--ro-bind", relayDir, "/relay",
-    "--ro-bind", launch.home, "/cli-home", "--remount-ro", "/",
+    ...(launch.nativeStore
+      ? ["--ro-bind", launch.nativeStore.path, "/cli-home", "--ro-bind", join(launch.home, "config.toml"), "/cli-home/config.toml"]
+      : ["--ro-bind", launch.home, "/cli-home"]),
+    "--remount-ro", "/",
     ...Object.entries(launch.environment).flatMap(([key, value]) => ["--setenv", key, value]),
-    "--chdir", "/cli-home", "--", "/runtime/provider", ...launch.args,
+    "--chdir", launch.nativeStore ? "/work" : "/cli-home", "--", "/runtime/provider", ...launch.args,
   ];
 }
 
 export async function supervise(config: RunnerConfig, job: WorkerJob,
-  options: { sandbox?: string; verifyLaunch?: LaunchVerifier } = {}): Promise<void> {
+  options: { sandbox?: string; verifyLaunch?: LaunchVerifier; fakeProvider?: FakeProviderAccess; offlineCodexFixture?: true } = {}): Promise<void> {
+  clearRelayProxyEnvironment();
   const { sandbox = "/usr/bin/bwrap", verifyLaunch } = options;
   const { journal, boot, namespace } = openJournal(config);
   journal.exec("PRAGMA busy_timeout = 0");
@@ -160,13 +168,8 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
     try {
       const body = await readJson(req);
       if (!canReport()) return void res.writeHead(410).end();
-      const reply = await fetch(capability.url, {
-        method: "POST", redirect: "error", signal: AbortSignal.any([active.signal, AbortSignal.timeout(2500)]),
-        headers: { authorization: "Bearer " + capability.token, "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      await reply.body?.cancel();
-      res.writeHead(reply.status).end();
+      const status = await postDirect(capability.url, body, capability.token, AbortSignal.any([active.signal, AbortSignal.timeout(2500)]));
+      res.writeHead(status).end();
     } catch (error) {
       res.writeHead(error instanceof RequestError ? error.status : 502).end();
     } finally {
@@ -179,6 +182,7 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
 
   let exitCode: number | null = null;
   let confirmedStopped = true;
+  let provider: ReturnType<typeof fakeProviderRelay> | undefined;
   try {
     await listen(controlServer, controlSocket);
     const startupBy = performance.now() + config.startupTimeoutMs;
@@ -186,9 +190,15 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
       active.abort();
       worker?.kill("SIGTERM");
     }, config.startupTimeoutMs);
-    const launch = prepareLaunch(config.executable, job, launchHome);
-    const attestation = verifyLaunch && await Promise.race([
-      verifyLaunch(launch, active.signal),
+    let launch = prepareLaunch(config.executable, job, launchHome);
+    let verify = verifyLaunch;
+    if (launch.provider === "codex") {
+      if (!options.offlineCodexFixture) return;
+      launch = bindProvisionedCodex(launch, readNativeStore(config.state, launch, launch.session));
+      verify = nativeLaunchVerifier(config.state);
+    }
+    const attestation = verify && await Promise.race([
+      verify(launch, active.signal),
       new Promise<undefined>((resolve) => active.signal.addEventListener("abort", () => resolve(undefined), { once: true })),
     ]);
     if (!attestation || attestation.session !== launch.session || attestation.seal !== launch.seal ||
@@ -200,6 +210,10 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
     mkdirSync(relayDir, { mode: 0o700 });
     writeFileSync(join(relayDir, "agent-report"), REPORT_CLIENT, { mode: 0o500 });
     await listen(relay, join(relayDir, "report.sock"));
+    if (options.fakeProvider) {
+      provider = fakeProviderRelay(options.fakeProvider, active.signal, canReport);
+      await listen(provider, join(relayDir, "provider.sock"));
+    }
 
     const allowed = await retryBusy(() => locked(journal, () => {
       if (active.signal.aborted || findRun(journal, reference)?.cancelled) return false;
@@ -270,6 +284,8 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
     active.abort();
     reporting = undefined;
     try {
+      provider?.close();
+      provider?.closeAllConnections();
       relay.close();
       relay.closeAllConnections();
       if (confirmedStopped) {
