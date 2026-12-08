@@ -1,8 +1,8 @@
-// Brand and screen navigation shared by the Now and Settings screens.
+// Brand and navigation shared by the signed-in screens.
 
 import { escapeHtml as h } from "./format.ts";
 
-type ScreenName = "now" | "settings";
+type ScreenName = "now" | "insights" | "settings";
 
 export function renderBrand(brand: string): string {
   return `<div class="brand"><i aria-hidden="true"></i><span>${h(brand)}</span></div>`;
@@ -15,7 +15,7 @@ export function renderNav(current: ScreenName, needs: number | null): string {
     ? ` <span class="count">${needs}<span class="vh"> ${needs === 1 ? "entry needs" : "entries need"} you</span></span>` : "";
   return `<nav class="nav" aria-label="Screens">
     <a href="${current === "now" ? "#now" : "/"}"${here("now")}>Now${count}</a>
-    <span class="off" aria-disabled="true" title="Not in this slice">Insights</span>
+    <a href="/insights"${here("insights")}>Insights</a>
     <a href="${current === "settings" ? "#connections" : "/settings"}"${here("settings")}>Settings</a>
   </nav>`;
 }

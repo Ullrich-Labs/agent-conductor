@@ -3,7 +3,8 @@ const login = document.getElementById("login-name") as HTMLInputElement;
 const passwordInput = document.getElementById("login-password") as HTMLInputElement;
 const submit = document.getElementById("sign-in-submit") as HTMLButtonElement;
 const error = document.getElementById("sign-in-error")!;
-const destination = new URLSearchParams(location.search).get("next") === "/settings" ? "/settings" : "/";
+const next = new URLSearchParams(location.search).get("next");
+const destination = next === "/settings" || next === "/insights" ? next : "/";
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();

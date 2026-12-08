@@ -33,6 +33,7 @@ interface BrowserAsset {
 }
 
 const SIGN_IN_ASSETS = new Set(["/app/web/sign-in.js", "/static/styles.css"]);
+const SCREEN_PATHS = new Set(["/", "/insights", "/settings"]);
 
 export interface BearerPost {
   readonly path: string;
@@ -216,15 +217,16 @@ export function createAuthenticatedHandler(db: Db, options: HttpOptions, app: Ap
       const asset = options.asset?.(path);
       if (asset) {
         if (path === "/sign-in" && session) {
-          return redirect(res, url.searchParams.get("next") === "/settings" ? "/settings" : "/");
+          const next = url.searchParams.get("next") ?? "/";
+          return redirect(res, SCREEN_PATHS.has(next) ? next : "/");
         }
         return sendAsset(res, method, asset);
       }
     }
     if (!signIn && !session) {
-      if (safe && (path === "/" || path === "/settings") && options.asset?.("/sign-in") &&
+      if (safe && SCREEN_PATHS.has(path) && options.asset?.("/sign-in") &&
         acceptsHtml(req.headers.accept)) {
-        return redirect(res, path === "/settings" ? "/sign-in?next=/settings" : "/sign-in");
+        return redirect(res, path === "/" ? "/sign-in" : `/sign-in?next=${path}`);
       }
       return noBody(res, 401);
     }

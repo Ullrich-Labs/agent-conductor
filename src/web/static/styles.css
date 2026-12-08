@@ -1,4 +1,4 @@
-/* The Now screen, the card drawer and the Settings screens. Look follows docs/design/ui-draft.html. */
+/* The app screens and card drawer. Look follows docs/design/ui-draft.html. */
 :root {
   --bg: #0e1217;
   --fg: #e6e9ee;
@@ -55,9 +55,8 @@ a { color: var(--accent); }
 .brand { font-weight: 650; font-size: 15px; display: flex; align-items: center; gap: 8px; }
 .brand i { width: 18px; height: 18px; border-radius: 6px; background: var(--accent); display: inline-block; }
 .nav { display: flex; gap: 2px; background: var(--muted); padding: 3px; border-radius: 9px; }
-.nav a, .nav .off { padding: 5px 14px; border-radius: 7px; color: var(--dim); font-weight: 550; text-decoration: none; }
+.nav a { padding: 5px 14px; border-radius: 7px; color: var(--dim); font-weight: 550; text-decoration: none; }
 .nav a[aria-current="page"] { background: var(--card); color: var(--fg); box-shadow: 0 0 0 1px var(--line); }
-.nav .off { opacity: .55; cursor: not-allowed; }
 .nav .count { margin-left: 6px; background: var(--bad); color: #fff; border-radius: 999px; font-size: 10.5px; padding: 0 6px; font-weight: 650; }
 .batch { flex: 1; min-width: 220px; display: flex; align-items: center; gap: 10px; color: var(--dim); flex-wrap: wrap; }
 .batch b { color: var(--fg); font-weight: 600; }
@@ -72,7 +71,7 @@ a { color: var(--accent); }
 .screen { padding-top: 14px; }
 .panel { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); }
 .ph { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 10px 12px 6px; }
-.ph h2 { font-size: 12px; font-weight: 650; }
+.ph :is(h2, h3) { font-size: 12px; font-weight: 650; }
 .ph span { color: var(--dim); font-size: 11.5px; }
 .btn { border: 1px solid var(--line); background: var(--card); border-radius: 7px; padding: 5px 11px; font-weight: 550; white-space: nowrap; color: var(--fg); text-decoration: none; display: inline-block; }
 .btn.pri { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -173,6 +172,27 @@ a { color: var(--accent); }
 .sev { font-size: 10.5px; font-weight: 700; text-transform: uppercase; }
 .sev.blocker, .sev.major { color: var(--bad); } .sev.minor { color: var(--warn); } .sev.nit { color: var(--dim); }
 .deps { display: grid; gap: 3px; }
+
+/* ---------- insights ---------- */
+.insights { display: grid; gap: 18px; }
+.insight-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.insight-title h1 { font-size: 20px; margin-right: auto; }
+.insight-section { display: grid; gap: 8px; min-width: 0; }
+.insight-section > h2 { font-size: 15px; }
+.insight-section > h2 span { margin-left: 6px; color: var(--dim); font-size: 12px; font-weight: 400; }
+.insight-stats, .insight-times { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); }
+.insight-stats, .insight-rows, .insights dd { margin: 0; }
+.insight-stats > div { padding: 10px 12px; }
+.insight-stats dd { font-size: 22px; font-weight: 650; }
+.insight-stats dd small { display: block; font-weight: 400; }
+.insight-rows { padding: 0 12px 8px; }
+.insight-rows > div { display: flex; justify-content: space-between; gap: 8px; padding: 5px 0; border-top: 1px solid var(--line); }
+.insight-empty { padding: 10px 12px; color: var(--dim); }
+.insight-table { overflow-x: auto; }
+.insight-table table { width: 100%; min-width: 780px; border-collapse: collapse; text-align: left; }
+.insight-table th, .insight-table td { padding: 8px 12px; vertical-align: top; }
+.insight-table tbody tr { border-top: 1px solid var(--line); }
+.insight-table small { display: block; font-weight: 400; color: var(--dim); }
 
 /* ---------- settings ---------- */
 .set { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }

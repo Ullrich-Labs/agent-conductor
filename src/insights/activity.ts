@@ -1,0 +1,71 @@
+import { CLOSED_CARD_STAGES, type FindingSeverity, type RunKind, type WaitingOn } from "../db/enums.ts";
+import type { OwnerActionRow } from "../db/people.ts";
+import type { ReviewFindingRow, RunRow } from "../db/runs.ts";
+import type { StageIntervalRow } from "../db/work.ts";
+
+interface ActivityWindow {
+  from: number;
+  until: number;
+}
+
+interface ActivityFacts {
+  /** Each array contains unique rows for the same scope. */
+  intervals: readonly Pick<StageIntervalRow, "card_id" | "stage" | "waiting_on" | "entered_at" | "left_at">[];
+  runs: readonly Pick<RunRow, "kind" | "started_at" | "ended_at">[];
+  findings: readonly Pick<ReviewFindingRow, "severity" | "created_at">[];
+  ownerActions: readonly Pick<OwnerActionRow, "needs_owner_id" | "at">[];
+}
+
+/**
+ * Summarize recorded activity in [from, until) for Insights and the weekly report.
+ * The caller supplies the scope and never ends the window after its data snapshot.
+ * Durations are summed across cards and can exceed the window length.
+ */
+export function summarizeActivity(window: ActivityWindow, facts: ActivityFacts) {
+  const { from, until } = window;
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(until) || from >= until) {
+    throw new RangeError("Activity requires a nonempty window in epoch milliseconds.");
+  }
+
+  const withinWindow = (at: number) => from <= at && at < until;
+  const overlapMs = (start: number, end: number | null) =>
+    Math.max(0, Math.min(end ?? until, until) - Math.max(start, from));
+
+  const timedCards = new Set<number>();
+  const cardTimeMs: Record<WaitingOn, number> = {
+    agent: 0, slot: 0, dependency: 0, owner: 0, gate: 0, merge: 0, nothing: 0,
+  };
+  for (const interval of facts.intervals) {
+    if (CLOSED_CARD_STAGES.includes(interval.stage)) continue;
+    const duration = overlapMs(interval.entered_at, interval.left_at);
+    if (duration === 0) continue;
+    timedCards.add(interval.card_id);
+    cardTimeMs[interval.waiting_on] += duration;
+  }
+
+  // Run time starts when dispatch was sent. It can overlap card time and includes runtime startup.
+  const runTimeMs: Record<RunKind, number> = {
+    work: 0, review: 0, fix: 0, gate: 0, merge: 0, triage: 0,
+  };
+  let timedRuns = 0;
+  let fixAttemptsStarted = 0;
+  for (const run of facts.runs) {
+    if (run.started_at === null) continue;
+    const duration = overlapMs(run.started_at, run.ended_at);
+    runTimeMs[run.kind] += duration;
+    if (duration > 0) timedRuns++;
+    if (run.kind === "fix" && withinWindow(run.started_at)) fixAttemptsStarted++;
+  }
+
+  const reviewFindings: Record<FindingSeverity, number> = { blocker: 0, major: 0, minor: 0, nit: 0 };
+  for (const finding of facts.findings) {
+    if (withinWindow(finding.created_at)) reviewFindings[finding.severity]++;
+  }
+
+  let ownerDecisions = 0;
+  for (const action of facts.ownerActions) {
+    if (action.needs_owner_id !== null && withinWindow(action.at)) ownerDecisions++;
+  }
+
+  return { timedCards: timedCards.size, cardTimeMs, timedRuns, runTimeMs, fixAttemptsStarted, reviewFindings, ownerDecisions };
+}

@@ -6,6 +6,7 @@ import {
 } from "../db/index.ts";
 import { updateCardTaskPullRequest } from "../db/task-source.ts";
 import type { Change } from "../engine/index.ts";
+import { recordBatchForecast } from "../insights/batch-data.ts";
 
 /** Apply the core's changes within the caller's transaction. Shared by the loop and HTTP commands. */
 export function writeEngineChanges(db: Db, changes: readonly Change[], at: number, actor: string): void {
@@ -109,7 +110,10 @@ export function writeEngineChanges(db: Db, changes: readonly Change[], at: numbe
         enqueueOutbox(db, { ...change, run_id: runId }, change.at);
         break;
       }
-      case "batch_state": setBatchState(db, change.batch_id, change.to, change.at); break;
+      case "batch_state":
+        setBatchState(db, change.batch_id, change.to, change.at);
+        if (change.from === "draft" && change.to === "running") recordBatchForecast(db, change.batch_id);
+        break;
       case "member_add": addCardToBatch(db, change, change.at); break;
       case "member_state": setBatchCardState(db, change.member_id, change.to); break;
     }

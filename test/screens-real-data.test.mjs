@@ -112,7 +112,8 @@ test("production screens render SQLite snapshots and live changes from the compi
   const { createConfiguredApp } = await compiled.load("index.js");
   const { loadAssets } = await compiled.load("server/assets.js");
   const {
-    addSlot, getHost, getNeedsOwner, insertCard, insertHost, insertProject, openDatabase, updateCardDetails,
+    addFinding, addSlot, getHost, getNeedsOwner, insertBatch, insertCard, insertHost, insertProject,
+    openDatabase, reserveRun, setBatchState, setCardStage, transitionRun, updateCardDetails,
   } = await compiled.load("db/index.js");
   const { bootstrapAdmin } = await compiled.load("auth/index.js");
   const now = Date.UTC(2026, 1, 2, 12);
@@ -224,6 +225,159 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.doesNotMatch(page.root.html, /data-act="decide" data-need="404"/);
   });
 
+  await t.test("Insights uses its signed-in page and reports an empty installation honestly", async (ctx) => {
+    const { app, db } = openApp(ctx, "insights-empty");
+    const viewer = session(db, "fixture-insights-viewer", "viewer", now);
+    const request = (path, options) => dispatch(app.handler, path, { ...viewer, ...options });
+    const guest = await dispatch(app.handler, "/insights", { headers: { accept: "text/html" } });
+    assert.equal(guest.statusCode, 302);
+    assert.equal(guest.headers.get("location"), "/sign-in?next=/insights");
+    assert.equal((await dispatch(app.handler, "/api/insights")).statusCode, 401);
+    assert.equal((await dispatch(app.handler, "/app/web/insights-main.js")).statusCode, 401);
+    const document = await request("/insights");
+    assert.equal(document.statusCode, 200);
+    assert.match(document.chunks.join(""), /<script type="module" src="\/app\/web\/insights-main.js"/);
+    assert.equal((await request("/app/web/insights-main.js")).statusCode, 200);
+    const page = mountBrowser(ctx, browserOptions(request));
+    await compiled.load("web/insights-main.js");
+    await page.settled();
+    assert.deepEqual(page.requests, ["/api/insights"]);
+    assert.match(page.root.html, /href="\/insights" aria-current="page">Insights/);
+    assert.match(page.root.html, /0 cards with measured time/);
+    assert.match(page.root.html, /Not enough data · 0 completed batches/);
+  });
+
+  await t.test("Insights keeps the forecast issued at start and scores it after the batch finishes", async (ctx) => {
+    const minute = 60_000;
+    let at = now;
+    const { app, db } = openApp(ctx, "insights-activity", { now: () => at });
+    const operator = session(db, "fixture-insights-operator", "operator", now);
+    const request = (path, options) => dispatch(app.handler, path, { ...operator, ...options });
+    const project = insertProject(db, { name: "Forecast project", repo: "example/forecast" }, now - 90 * minute);
+    const other = insertProject(db, { name: "Other project", repo: "example/other" }, now - 90 * minute);
+    function pastBatch(project_id, name, minutesAgo, duration, state = "done") {
+      const started = now - minutesAgo * minute;
+      const batch = insertBatch(db, { project_id, name }, started);
+      setBatchState(db, batch, "running", started);
+      if (state !== "running") setBatchState(db, batch, state, started + duration * minute);
+      return batch;
+    }
+    const ids = app.write(() => {
+      pastBatch(project, "Earliest batch", 80, 4);
+      const thin = pastBatch(project, "Thin history", 70, 6);
+      pastBatch(project, "Third batch", 60, 8);
+      pastBatch(other, "Unrelated batch", 50, 1);
+      const retrospective = pastBatch(project, "Historical batch", 45, 9);
+      const stopped = pastBatch(project, "Stopped batch", 40, 2, "stopped");
+      const open = pastBatch(project, "Still running", 30, 0, "running");
+      const batch = insertBatch(db, { project_id: project, name: "New <batch>" }, now - minute);
+      const card = insertCard(db, {
+        project_id: project, source_key: "42", title: "Measure activity", url: "https://github.com/example/forecast/issues/42",
+      }, now - minute, "fixture");
+      return { batch, card, thin, retrospective, stopped, open };
+    });
+    const command = (body) => request(`/api/batches/${ids.batch}/command`, { method: "POST", body });
+    assert.equal((await command({ command: "add", cardId: ids.card })).statusCode, 202);
+    assert.equal((await command({ command: "start" })).statusCode, 202);
+
+    async function snapshot() {
+      const response = await request("/api/insights");
+      assert.equal(response.statusCode, 200);
+      return response.json();
+    }
+    const started = (await snapshot()).batches.find((row) => row.id === ids.batch);
+    assert.equal(started.source, "recorded");
+    assert.equal(started.sampleSize, 4);
+    assert.equal(started.forecast.typicalFinishAt, now + 7 * minute);
+    assert.equal(started.forecast.historicalP80FinishAt, now + 9 * minute);
+    assert.equal(started.actualFinishAt, null);
+    assert.equal(started.score, null);
+
+    app.write(() => pastBatch(project, "Late-arriving history", 25, 2));
+    at = now + minute;
+    assert.equal((await command({ command: "pause" })).statusCode, 202);
+    at = now + 2 * minute;
+    assert.equal((await command({ command: "resume" })).statusCode, 202);
+    at = now + 9 * minute;
+    assert.equal((await command({ command: "remove", cardId: ids.card })).statusCode, 202);
+    at = now + 8 * minute;
+    const beforeFinish = (await snapshot()).batches.find((row) => row.id === ids.batch);
+    assert.equal(beforeFinish.actualFinishAt, null);
+    assert.equal(beforeFinish.score, null);
+    at = now + 9 * minute;
+    app.write(() => {
+      const review = reserveRun(db, { card_id: ids.card, kind: "review", deadline_at: now + 30 * minute }, now + minute);
+      transitionRun(db, review.id, "starting", now + 2 * minute, "fixture");
+      transitionRun(db, review.id, "failed", now + 5 * minute, "fixture");
+      addFinding(db, { run_id: review.id, severity: "major", title: "Fixture finding" }, now + 5 * minute);
+      setCardStage(db, ids.card, { stage: "review", waiting_on: "agent", at: now + 2 * minute, actor: "fixture" });
+      setCardStage(db, ids.card, { stage: "fix", waiting_on: "slot", at: now + 5 * minute, actor: "fixture" });
+    });
+    const completed = await snapshot();
+    const batch = completed.batches.find((row) => row.id === ids.batch);
+    assert.deepEqual(batch.forecast, started.forecast);
+    assert.equal(batch.sampleSize, 4);
+    assert.equal(batch.actualFinishAt, now + 9 * minute);
+    assert.deepEqual(batch.score, { errorMs: 2 * minute, absoluteErrorMs: 2 * minute, finishedWithinHistoricalP80: true });
+    const thin = completed.batches.find((row) => row.id === ids.thin);
+    assert.equal(thin.source, "historical");
+    assert.equal(thin.sampleSize, 1);
+    assert.equal(thin.forecast, null);
+    assert.equal(thin.score, null);
+    const historical = completed.batches.find((row) => row.id === ids.retrospective);
+    assert.equal(historical.source, "historical");
+    assert.equal(historical.forecast.typicalFinishAt, now - 39 * minute);
+    assert.equal(historical.actualFinishAt, now - 36 * minute);
+    assert.equal(historical.score, null);
+    const stopped = completed.batches.find((row) => row.id === ids.stopped);
+    assert.equal(stopped.actualFinishAt, null);
+    assert.equal(stopped.score, null);
+    const open = completed.batches.find((row) => row.id === ids.open);
+    assert.equal(open.sampleSize, 4);
+    assert.equal(open.actualFinishAt, null);
+    assert.equal(open.score, null);
+    assert.equal(completed.activity.timedCards, 1);
+    assert.equal(completed.activity.cardTimeMs.agent, 3 * minute);
+    assert.equal(completed.activity.timedRuns, 1);
+    assert.equal(completed.activity.runTimeMs.review, 3 * minute);
+    assert.equal(completed.activity.reviewFindings.major, 1);
+    assert.equal(completed.activity.ownerDecisions, 0);
+
+    const page = mountBrowser(ctx, browserOptions(request));
+    await compiled.load("web/insights-main.js", "?measured");
+    await page.settled();
+    assert.match(page.root.html, /New &lt;batch&gt;/);
+    assert.match(page.root.html, /Recorded at start/);
+    assert.match(page.root.html, /2 min late/);
+    assert.match(page.root.html, /4 completed batches/);
+    assert.match(page.root.html, /1 completed batch <small>3 needed/);
+    assert.match(page.root.html, /Unknown · awaiting finish/);
+    const historicalRow = page.root.html.match(/<tr>\s*<th scope="row">Historical batch.*?<\/tr>/s)?.[0] ?? "";
+    assert.match(historicalRow, /<td>Unknown\s*<small>Historical estimate<\/small><\/td>/);
+    const stoppedRow = page.root.html.match(/<tr>\s*<th scope="row">Stopped batch.*?<\/tr>/s)?.[0] ?? "";
+    assert.match(stoppedRow, /Forecast project · stopped/);
+    assert.match(stoppedRow, /<td>Unknown<\/td>\s*<td>Unknown\s*<small>Historical estimate<\/small><\/td>/);
+    assert.match(page.root.html, /<h3>Card time by wait reason<\/h3>/);
+    assert.match(page.root.html, /<h3>Run time since dispatch<\/h3>/);
+    assert.doesNotMatch(page.root.html, /<table aria-labelledby="forecasts-title">/);
+    assert.match(page.root.html, /<dt>Review<\/dt><dd>3 min<\/dd>/);
+  });
+
+  await t.test("Insights applies the snapshot cutoff before limiting the recent batches", async (ctx) => {
+    const { app, db, request } = application(ctx, "insights-cutoff");
+    app.write(() => {
+      const project_id = insertProject(db, { name: "Cutoff project", repo: "example/cutoff" }, now);
+      for (let offset = 0; offset <= 21; offset++) {
+        const at = now + offset;
+        const batch = insertBatch(db, { project_id, name: offset === 0 ? "Visible batch" : "Future batch" }, at);
+        setBatchState(db, batch, "running", at);
+      }
+    });
+    const response = await request("/api/insights");
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.json().batches.map((batch) => batch.name), ["Visible batch"]);
+  });
+
   await t.test("the public sign-in page posts to the auth endpoint and returns to Settings", async (ctx) => {
     const { renderPage } = await compiled.load("web/view.js");
     const { renderSettingsPage } = await compiled.load("web/settings-view.js");
@@ -303,6 +457,7 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.equal((await request("/settings", { cookie })).statusCode, 200);
     for (const [target, destination] of [
       [path, "/settings"],
+      ["/sign-in?next=/insights", "/insights"],
       ["/sign-in?next=/", "/"],
       ["/sign-in", "/"],
       ["/sign-in?next=/unknown", "/"],
@@ -382,13 +537,13 @@ test("production screens render SQLite snapshots and live changes from the compi
   await t.test("production ignores legacy selectors and refuses sample routes even with stale build files", async (ctx) => {
     writeStaleSamples(compiled.out);
     const { request } = application(ctx, "boundary");
-    for (const path of ["/", "/settings"]) {
+    for (const path of ["/", "/settings", "/insights"]) {
       const page = await request(path);
       assert.equal(page.statusCode, 200);
       assert.deepEqual((await request(path + "?scenario=edges")).chunks, page.chunks);
       assert.doesNotMatch(page.chunks.join(""), /app-sample-scenarios|Sample data/);
     }
-    for (const path of ["/api/now", "/api/settings"]) {
+    for (const path of ["/api/now", "/api/settings", "/api/insights"]) {
       const response = await request(path);
       assert.equal(response.statusCode, 200);
       assert.deepEqual((await request(path + "?scenario=edges")).json(), response.json());

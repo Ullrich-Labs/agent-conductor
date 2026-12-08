@@ -29,7 +29,7 @@ import { sql as blockedEntryDependencies } from "../src/db/migrations/0006-block
 import { rawFixture } from "./support/db.ts";
 
 const TABLES = [
-  "audit", "batch", "batch_card", "card", "card_dependency", "core_wait", "engine_loop_owner", "event", "gate_attempt", "gate_review",
+  "audit", "batch", "batch_card", "batch_forecast", "card", "card_dependency", "core_wait", "engine_loop_owner", "event", "gate_attempt", "gate_review",
   "host", "host_slot", "merge_intent", "merge_observation", "needs_owner",
   "outbox", "owner_action", "project", "queue_public_correlation", "review_finding", "run", "run_observation",
   "run_transition", "schema_migration", "secret",
@@ -88,6 +88,7 @@ test("a fresh database is created by the migrations alone", (t) => {
     { version: 20, name: "rest-merge-evidence", applied_at: 1000 },
     { version: 21, name: "wait-deadlines", applied_at: 1000 },
     { version: 22, name: "queue-public-correlation", applied_at: 1000 },
+    { version: 23, name: "batch-forecast", applied_at: 1000 },
   ]);
   assert.match(getInstallationId(db), /^[0-9a-f]{32}$/);
   assert.equal((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
@@ -184,6 +185,7 @@ test("agent reports upgrade a database with the main branch's blocked dependency
     { version: 20, name: "rest-merge-evidence", applied_at: 2 },
     { version: 21, name: "wait-deadlines", applied_at: 2 },
     { version: 22, name: "queue-public-correlation", applied_at: 2 },
+    { version: 23, name: "batch-forecast", applied_at: 2 },
   ]);
   assert.equal(getRun(upgraded, 1)?.result, JSON.stringify({ summary: "Existing result" }));
   assert.equal(getRun(upgraded, 1)?.report_applied_at, null);
@@ -261,6 +263,7 @@ test("gate and merge upgrades review publication without changing queued artifac
     { version: 20, name: "rest-merge-evidence", applied_at: 2 },
     { version: 21, name: "wait-deadlines", applied_at: 2 },
     { version: 22, name: "queue-public-correlation", applied_at: 2 },
+    { version: 23, name: "batch-forecast", applied_at: 2 },
   ]);
   assert.deepEqual(rows(upgraded, "SELECT * FROM outbox ORDER BY id"), publications);
   healthy(upgraded);

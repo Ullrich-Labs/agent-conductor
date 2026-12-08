@@ -10,6 +10,7 @@ import type { Choices } from "../settings/contract.ts";
 import { readPolicy } from "./board-rows.ts";
 import { CommandRefusal } from "./command-error.ts";
 import { BEAT_MS } from "./feed.ts";
+import { readInsights } from "./insights-data.ts";
 import { createLiveData } from "./live-data.ts";
 import { batchCommand, cardCommand, decide } from "./now-commands.ts";
 import type { AgentLink } from "./now-view.ts";
@@ -91,6 +92,10 @@ export function createApp(db: Db, options: AppOptions) {
     if (path === "/api/now" || path === "/api/settings") {
       if (!get) return end(res, 405);
       return sendJson(res, 200, path === "/api/now" ? live.nowSnapshot(context.viewer) : live.settingsSnapshot(context.viewer));
+    }
+    if (path === "/api/insights") {
+      if (!get) return end(res, 405);
+      return sendJson(res, 200, readInsights(db, now(), timezone));
     }
 
     if (path === "/api/now/stream" || path === "/api/settings/stream") {

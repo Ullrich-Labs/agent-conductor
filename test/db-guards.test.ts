@@ -25,6 +25,8 @@ function twoRowsEach(db: Db = rawFixture()): Db {
     INSERT INTO run (id, card_id, kind, attempt, launch_key, state, ended_at, created_at)
       VALUES (2, 2, 'work', 1, 'key-2', 'failed', 1, 0);
     INSERT INTO slot_lease (id, host_slot_id, run_id, acquired_at, released_at) VALUES (2, 2, 2, 0, 1);
+    INSERT INTO batch (id, project_id, name, state, started_at, created_at) VALUES (8, 2, 'forecast batch', 'running', 0, 0);
+    INSERT INTO batch_forecast (id, batch_id, issued_at, sample_size) VALUES (1, 1, 0, 0), (2, 8, 0, 0);
     INSERT INTO card_dependency (id, card_id, depends_on_card_id, created_at) VALUES (1, 1, 2, 0), (2, 2, 1, 0);
     INSERT INTO batch_card (id, batch_id, card_id, project_id, position, created_at) VALUES (1, 1, 1, 1, 0, 0), (2, 1, 2, 1, 1, 0);
     INSERT INTO run_transition (id, run_id, from_state, to_state, at, cause) VALUES (1, 1, NULL, 'reserved', 0, 'x'), (2, 2, NULL, 'reserved', 0, 'x');
@@ -146,6 +148,7 @@ test("REPLACE on a unique index other than the id is refused (needs recursive tr
     ["card", "INSERT OR REPLACE INTO card (project_id, source_key, title, url, stage_since, created_at) VALUES (1, '1', 'x', 'u', 0, 0)"],
     // Rules 9 and 10: take card 1's position in batch 1.
     ["batch_card", "INSERT OR REPLACE INTO batch_card (batch_id, card_id, project_id, position, created_at) VALUES (1, 2, 1, 0, 0)"],
+    ["batch_forecast", "INSERT OR REPLACE INTO batch_forecast (batch_id, issued_at, sample_size) VALUES (1, 0, 0)"],
     // Rule 15: record the same outside action again.
     ["outbox", "INSERT OR REPLACE INTO outbox (kind, dedupe_key, payload, created_at) VALUES ('alert', 'key-1', '{}', 0)"],
     ["queue_public_correlation", "INSERT OR REPLACE INTO queue_public_correlation (repository_id, operation, intent_digest, public_id) SELECT repository_id, operation, intent_digest, 'public-c' FROM queue_public_correlation WHERE id = 1"],

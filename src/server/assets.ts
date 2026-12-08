@@ -3,7 +3,7 @@ import { escapeHtml } from "../web/format.ts";
 
 const browserModules = [
   "card-link", "now/apply", "now/contract", "settings/apply", "settings/contract",
-  "web/chrome", "web/client", "web/format", "web/main", "web/posts",
+  "web/chrome", "web/client", "web/format", "web/insights-main", "web/main", "web/posts",
   "web/settings-main", "web/settings-view", "web/sign-in", "web/transport", "web/view",
 ];
 
@@ -20,7 +20,9 @@ export function loadAssets(root: URL) {
   const signIn = read("src/web/static/sign-in.html").toString("utf8").replace("%APP_TITLE%", () => `${name} · Sign in`);
   files.set("/sign-in", { type: "text/html; charset=utf-8", body: signIn });
   for (const [path, screen, module, description] of [
-    ["/", "Now", "main", "The Now screen"], ["/settings", "Settings", "settings-main", "Settings"],
+    ["/", "Now", "main", "The Now screen"],
+    ["/insights", "Insights", "insights-main", "Insights"],
+    ["/settings", "Settings", "settings-main", "Settings"],
   ]) {
     const body = template.replace("%APP_NAME%", () => name).replace("%APP_TITLE%", () => `${name} · ${screen}`)
       .replace("%APP_SCRIPT%", `/app/web/${module}.js`).replace("%APP_SCREEN%", description);
