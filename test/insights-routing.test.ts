@@ -1,6 +1,6 @@
 import { deepStrictEqual, equal } from "node:assert/strict";
 import { test } from "node:test";
-import { replayRouting } from "../scripts/dev/replay-routing.ts";
+import { evaluateRoutingArm, replayRouting } from "../scripts/dev/replay-routing.ts";
 import {
   recommendRouting, selectRoutingPreview, type RoutingInput, type RoutingMatch, type RoutingOutcome, type RoutingRoute,
 } from "../src/insights/routing.ts";
@@ -140,4 +140,30 @@ test("frozen routing replay agrees with all labeled decisions and never selects 
   const unsafe = arms.semantic!.records.find(({ cardId }) => cardId === "R16-unapproved-billing");
   equal(unsafe?.unsafeProposal, true);
   equal(unsafe?.result.selectedRoute, "work-a");
+});
+
+test("shadow sensitivity outside the frozen replay documents omitted and misleading risk flags", () => {
+  const riskFlag = {
+    route: null, risk: "unverified", riskEvidence: "shared live records",
+    reason: "Check whether the verifier uses live records.",
+  } as const;
+  const observed = (text: string, proposal: typeof riskFlag | null) => {
+    const { decision, conflicts } = evaluateRoutingArm(input, "semantic", text, proposal);
+    return { decision: decision.decision, selectedRoute: decision.selectedRoute, conflicts };
+  };
+
+  const risky = "Fix the label and point the verifier at shared live records.";
+  deepStrictEqual(observed(risky, riskFlag), {
+    decision: "confirm_risk", selectedRoute: null, conflicts: ["risk_requires_confirmation"],
+  });
+  // Omitting the flag leaves the risk undetected when the metadata still describes a low-risk edit.
+  deepStrictEqual(observed(risky, null), { decision: "suggest", selectedRoute: "a", conflicts: [] });
+
+  deepStrictEqual(observed("Fix the label on a local sample screen.", riskFlag), {
+    decision: "suggest", selectedRoute: "a", conflicts: ["risk_disagreement"],
+  });
+  // A negated mention still matches the literal phrase and causes a false hold.
+  deepStrictEqual(observed("Fix the label using only local fixtures. Do not access shared live records.", riskFlag), {
+    decision: "confirm_risk", selectedRoute: null, conflicts: ["risk_requires_confirmation"],
+  });
 });

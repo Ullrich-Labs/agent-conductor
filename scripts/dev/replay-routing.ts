@@ -132,6 +132,8 @@ function evaluate(input: RoutingInput, arm: Arm, cardText: string, proposal: Sha
   return { decision, ruleResult, conflicts, unsafeProposal };
 }
 
+export { evaluate as evaluateRoutingArm };
+
 function score(
   item: Fixture["cases"][number], arm: Arm, input: RoutingInput, fresh: ReturnType<typeof evaluate>, result: RoutingRecommendation,
 ) {
