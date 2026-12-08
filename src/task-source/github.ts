@@ -696,13 +696,14 @@ function parseLabels(value: unknown): string[] | undefined {
 }
 
 /** Decode a PR response and publish its head before returning it to any caller. */
-export function recordPullHead(snapshot: { raw: unknown; number?: number } | { cached: TaskPullRequest },
+export function recordPullHead(snapshot: { raw: unknown; number?: number } | { graph: unknown; number: number } | { cached: TaskPullRequest },
   record: ((pull: TaskPullHead) => void) | undefined): TaskPullRequest | null {
   let pull: TaskPullHead;
   if ("cached" in snapshot) {
     pull = snapshot.cached;
   } else {
-    const { raw, number } = snapshot;
+    const { number } = snapshot;
+    const raw = "graph" in snapshot ? graphPull(snapshot.graph) : snapshot.raw;
     if (!isRecord(raw) || !isId(raw.number) || (number !== undefined && raw.number !== number) || !isRecord(raw.head)) return null;
     const headSha = raw.head.sha;
     if (typeof headSha !== "string" || !/^(?:[\da-f]{40}|[\da-f]{64})$/.test(headSha)) return null;
@@ -719,4 +720,14 @@ export function recordPullHead(snapshot: { raw: unknown; number?: number } | { c
   }
   record?.(pull);
   return pull.state === null ? null : pull;
+
+  function graphPull(value: unknown): unknown {
+    if (!isRecord(value)) return null;
+    const state = value.state;
+    return {
+      number: value.number, head: { sha: value.headRefOid },
+      state: state === "OPEN" ? "open" : state === "CLOSED" || state === "MERGED" ? "closed" : undefined,
+      merged: state === "MERGED",
+    };
+  }
 }

@@ -37,24 +37,35 @@ const MANAGED = `SELECT r.card_id FROM gate_review r
   WHERE c.stage NOT IN ('done', 'dropped')`;
 const OUTSTANDING = `SELECT g.card_id, i.project_id FROM merge_intent i
   JOIN gate_attempt g ON g.id = i.gate_attempt_id WHERE i.resolved_at IS NULL`;
+const QUEUE_PREPARING = `SELECT p.id AS project_id FROM project p
+  WHERE EXISTS (SELECT 1 FROM queue_preparation q WHERE q.repo = p.repo AND q.settled = 0)
+    OR EXISTS (SELECT 1 FROM card c JOIN gate_attempt g ON g.card_id = c.id
+      WHERE c.project_id = p.id AND g.queue_head = 1 AND g.invalidated_at IS NULL)`;
 
-export function coreMergeStates(db: Db) {
+export function coreMergeStates(db: Db, queueRepository?: string) {
   const managed = new Set(all<{ card_id: number }>(db, MANAGED).map((row) => row.card_id));
   const intents = new Map(all<{ project_id: number; card_id: number }>(db, OUTSTANDING)
     .map((row) => [row.project_id, row.card_id]));
-  return (cardId: number, projectId: number) => mergeState(cardId, managed.has(cardId), intents.get(projectId));
+  const queueProjects = new Set(all<{ project_id: number }>(db, QUEUE_PREPARING).map((row) => row.project_id));
+  if (queueRepository !== undefined) {
+    const configured = one<{ id: number }>(db, "SELECT id FROM project WHERE repo = :repo", { repo: queueRepository });
+    if (configured) queueProjects.add(configured.id);
+  }
+  return (cardId: number, projectId: number) => mergeState(cardId, managed.has(cardId), intents.get(projectId), queueProjects.has(projectId));
 }
 
 export function coreMergeState(db: Db, cardId: number, projectId: number) {
-  const state = one<{ managed: number; intent_card_id: number | null }>(db, `SELECT
+  const state = one<{ managed: number; intent_card_id: number | null; queue_preparing: number }>(db, `SELECT
     EXISTS (SELECT 1 FROM (${MANAGED}) WHERE card_id = :cardId) AS managed,
-    (SELECT card_id FROM (${OUTSTANDING}) WHERE project_id = :projectId) AS intent_card_id`, { cardId, projectId })!;
-  return mergeState(cardId, state.managed === 1, state.intent_card_id ?? undefined);
+    (SELECT card_id FROM (${OUTSTANDING}) WHERE project_id = :projectId) AS intent_card_id,
+    EXISTS (SELECT 1 FROM (${QUEUE_PREPARING}) WHERE project_id = :projectId) AS queue_preparing`, { cardId, projectId })!;
+  return mergeState(cardId, state.managed === 1, state.intent_card_id ?? undefined, state.queue_preparing === 1);
 }
 
-function mergeState(cardId: number, managed: boolean, intentCardId: number | undefined) {
+function mergeState(cardId: number, managed: boolean, intentCardId: number | undefined, queuePreparing: boolean) {
   const ownsIntent = intentCardId === cardId;
-  return { core_merge: managed || ownsIntent, merge_intent_open: ownsIntent, merge_intent_card_id: intentCardId };
+  return { core_merge: managed || ownsIntent, merge_intent_open: ownsIntent, merge_intent_card_id: intentCardId,
+    queue_preparing: queuePreparing };
 }
 
 /** The open acknowledgment of an ungated merge on the card's attached pull request holds its dependents. */

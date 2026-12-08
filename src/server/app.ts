@@ -66,10 +66,12 @@ export function createApp(db: Db, options: AppOptions) {
   const startup = new AbortController();
   let starting: Promise<void> | undefined;
   const settingsPolicy = (projectId?: number) => projectPolicy(db, readPolicy(db), projectId);
+  const corePipeline = engineOptions &&
+    (engineOptions.corePipeline ?? (keyStore && options.githubCorePipeline?.(storedGitHubBearer(keyStore), db)));
   const loop = engineOptions && new EngineLoop({
     ...engineOptions, db, notifier, clock: engineOptions.clock ?? { ...systemClock, now },
     policy: engineOptions.policy ?? ((_id, projectId) => settingsPolicy(projectId)),
-    corePipeline: engineOptions.corePipeline ?? (keyStore && options.githubCorePipeline?.(storedGitHubBearer(keyStore), db)),
+    corePipeline,
     taskSource: engineOptions.taskSource ?? (keyStore && storedTaskSource(db, keyStore, options.taskSourceFetch)),
     reviewPublication: engineOptions.reviewPublication ?? (githubReviewPublication ? {
       get reviewer() {
@@ -81,6 +83,7 @@ export function createApp(db: Db, options: AppOptions) {
   const live = createLiveData(db, {
     now, timezone, choices, agentLink: options.agentLink, githubReviewPublication, policyFor, alertAvailability,
     isCliServer: options.settingsChecks?.cliServer?.configured,
+    queueRepository: corePipeline?.github.queueRepository,
   });
   function write<T>(fn: () => Synchronous<T>, correlation?: string | (() => string | undefined)): Synchronous<T> {
     const result = live.write<T>(fn, correlation);

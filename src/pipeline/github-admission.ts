@@ -14,6 +14,7 @@ import {
 interface RepositoryOptions {
   /** Pin the application project slug to an owner-approved GitHub repository ID. */
   repositoryIds: ReadonlyMap<string, number>;
+  strictPullIdentity?: boolean;
 }
 
 type Options = RepositoryOptions & GitHubHttpOptions;
@@ -29,20 +30,22 @@ const UNKNOWN = { state: "unknown" } as const;
 const UNAVAILABLE = { state: "unavailable" } as const;
 const ABSENT = { state: "absent" } as const;
 
-function object(value: unknown): Json {
+export function object(value: unknown): Json {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 }
-function sha(value: unknown): string | undefined {
+export function sha(value: unknown): string | undefined {
   return typeof value === "string" && validGitHubSha(value) ? value : undefined;
 }
 
-class GitHubRepository {
+export class GitHubRepository {
   readonly #http: GitHubHttp;
   readonly #ids: ReadonlyMap<string, number>;
+  readonly #strictPullIdentity: boolean;
 
   constructor(http: GitHubHttp, options: RepositoryOptions) {
     this.#http = http;
     this.#ids = new Map(options.repositoryIds);
+    this.#strictPullIdentity = options.strictPullIdentity === true;
   }
 
   id(repo: string): number {
@@ -71,6 +74,9 @@ class GitHubRepository {
   async #pull(repo: string, pr: number, signal: AbortSignal, observeHead?: ObservePullHead): Promise<PullRead> {
     const { status, data } = await this.request(this.path(repo, pr), { signal });
     if (status !== 200) return { state: UNAVAILABLE };
+    const base = object(data.base);
+    const bound = object(base.repo).id === this.id(repo);
+    if (this.#strictPullIdentity && !bound) return { state: UNAVAILABLE };
     let observed: PullHeadObservation | undefined;
     const pull = recordPullHead({ raw: data, number: pr }, ({ headSha, state }) => {
       if (validGitHubSha(headSha)) {
@@ -80,9 +86,8 @@ class GitHubRepository {
     });
     if (!observed) return { state: UNAVAILABLE };
     const unavailable = { state: { ...UNAVAILABLE, observed_head: observed } };
-    const base = object(data.base);
     // A head witness survives an incomplete or conflicting repository identity.
-    if (object(base.repo).id !== this.id(repo)) {
+    if (!bound) {
       const head = { pr_number: pr, head_sha: observed.head_sha };
       observeHead?.(head);
       return { state: { ...UNAVAILABLE, observed_head: head } };
@@ -233,7 +238,7 @@ export interface MergeQueueChecks {
   proveAbsent?(repositoryId: number, candidate: MergeCandidate, publicId: string, signal: AbortSignal): Promise<boolean>;
 }
 
-const ENQUEUE = `mutation QueuePull($pull: ID!, $head: GitObjectID!, $key: String!) {
+export const ENQUEUE = `mutation QueuePull($pull: ID!, $head: GitObjectID!, $key: String!) {
   enqueuePullRequest(input: { pullRequestId: $pull, expectedHeadOid: $head, clientMutationId: $key }) {
     clientMutationId
     mergeQueueEntry { id }

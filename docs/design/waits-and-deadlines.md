@@ -38,11 +38,12 @@ A card selected for execution has a deadline wherever progress depends on anothe
 | Work report waiting for the PR and commit | 10 min from accepted report, including ancestry retries | `pr_not_observed` | Check publication, rerun, hold, or adopt an observed head |
 | Fix report waiting for the new head | 10 min from accepted report, including ancestry retries | `fix_not_published` | Check publication, rerun with a known head, hold, or adopt an observed head |
 | Candidate preparation, missing admission ports or GitHub unavailable | 10 min from the candidate wait | `gate_failed` or `merge_wait` | Retry the gate or check GitHub. Restore ports when indicated |
+| Queue head check publication, PR readiness, enqueue or group appearance | One 10 min wait after the head gate passes. A restart preserves the deadline and enqueue claim | `merge_wait` on the front card | Inspect the required checks and queue entry, then Check GitHub again. Resolve an ambiguous enqueue before attempting another |
 | Full gate executing | 45 min per attempt. An interrupted attempt fails at restart | `gate_failed` | Retry the gate, hold, or drop |
 | Superseded gate runner cleaning up | 10 min from cancellation | `gate_failed` | Retry after cleanup. Settlement clears the cleanup wait |
 | Gate failed or automatic replacements exhausted | Immediate on failure or when the third supersession exhausts the allowance | `gate_failed` | Retry the gate, hold, or drop |
 | Merge train front without a progress path | 10 min from detection | `train_stalled` | Check the train, hold, or drop |
-| Merge train follower with a passing gate | Inherits the deadline or existing entry of the card or intent ahead of it | Entry on the blocker | Act on the blocker. Now shows its card |
+| Merge train follower with a passing gate or waiting for production queue preparation | Inherits the deadline or existing entry of the card or intent ahead of it | Entry on the blocker | Act on the blocker. Now shows its card |
 | Merge intent pending delivery or preflight | 10 min from intent creation, shared with confirmation | `merge_wait` | Check GitHub again |
 | Merge in flight, accepted, or awaiting definitive confirmation | Same intent deadline, including lost response and restart | `merge_wait` | Check GitHub again |
 | Merge transport retries exhausted after definitive absence | Immediate after three qualifying failures | `merge_wait` | Check again to request a fresh review, hold, or drop |

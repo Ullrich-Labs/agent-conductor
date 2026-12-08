@@ -2,6 +2,7 @@ import * as db from "../db/index.ts";
 import { applyPullObservation, capturePullObservation } from "../db/task-source.ts";
 import { eligibleMerge } from "../db/migrations/0019-gate-and-merge.ts";
 import { approvedHeadChanged, coreDeadlines, currentGate, expiredCoreWaits } from "../db/gate.ts";
+import { eligibleQueueHead, queueFront } from "../db/production-queue.ts";
 import {
   gateOutcome, hasReportedMerge, sameCandidate, sameTarget, validGitHubSha, validTarget,
   type GateAttempt, type GateResult, type MergeCandidate, type MergeResult, type MergeTarget, type PullHeadObservation, type PullRequestState,
@@ -55,6 +56,7 @@ const ACTION = `SELECT g.*, i.outbox_id, i.batch_id, i.project_id, o.state AS de
 
 const WAIT_REASON = {
   candidate: "GitHub has not provided a candidate for the current pull request and target.",
+  queue: "GitHub queue preparation is blocked. Inspect the required checks and queue entry in GitHub, then check again.",
   delivery: "The gated candidate is waiting for GitHub to accept its merge request.",
   confirmation: "GitHub has not confirmed the outcome of the merge request.",
   ports: "GitHub admission ports are unavailable. Restore them before checking this merge.",
@@ -148,6 +150,16 @@ export class GateMergeLoop {
       WHERE card_id = :cardId AND cause = :cause AND deadline_at IS NOT NULL`, { cardId, cause }) !== 0;
   }
 
+  #candidateWaitReason(cardId: number): string {
+    if (currentGate(this.#db, cardId)?.queue_head !== 1) return WAIT_REASON.candidate;
+    const blocking = db.one<{ pr_number: number }>(this.#db, `SELECT q.pr_number FROM card c
+      JOIN project p ON p.id = c.project_id JOIN queue_preparation q ON q.repo = p.repo AND q.settled = 0
+      WHERE c.id = :cardId`, { cardId });
+    return blocking
+      ? `GitHub queue preparation is waiting for pull request #${blocking.pr_number}. Inspect that pull request and its queue entry, then check again.`
+      : WAIT_REASON.queue;
+  }
+
   #expire(at: number): void {
     for (const attempt of db.all<GateAttempt>(this.#db, `SELECT * FROM gate_attempt
       WHERE invalidated_at IS NULL AND state = 'running' AND deadline_at <= :at`, { at })) {
@@ -162,7 +174,8 @@ export class GateMergeLoop {
           this.#fact(card_id, { state: "failed", reason: WAIT_REASON.runner }, at);
         } else {
           const action = db.one<Action>(this.#db, ACTION + " AND g.card_id = :card_id", { card_id });
-          const reason = !this.#options.ports ? WAIT_REASON.ports : cause === "candidate" ? WAIT_REASON.candidate
+          const reason = !this.#options.ports ? WAIT_REASON.ports
+            : cause === "candidate" ? this.#candidateWaitReason(card_id)
             : action?.delivery_state === "pending" ? WAIT_REASON.delivery : WAIT_REASON.confirmation;
           this.#fact(card_id, { state: "waiting", reason }, at);
         }
@@ -213,7 +226,8 @@ export class GateMergeLoop {
             if (job.cleanupBy !== undefined && job.cleanupBy <= at) {
               this.#fact(card!.id, { state: "failed", reason: WAIT_REASON.cleanup }, at);
             }
-          } else if (!gate || (!ports && gate.state === "passed")) {
+          } else if ((!gate || (!ports && gate.state === "passed")) &&
+              (!ports?.github.prepareQueue || this.#isQueueFront(card!.id))) {
             this.#wait(card!.id, "candidate", at);
           }
         }
@@ -322,9 +336,42 @@ export class GateMergeLoop {
     const started = this.#write((at) => {
       const card = db.getCard(this.#db, before.id);
       if (card?.pr_number !== pr) return;
-      return this.#observe(card, pr, state, sequence, review, at);
+      return this.#observe(card, pr, state, sequence, review, at, ports.github.prepareQueue !== undefined);
     });
     if (started !== undefined) this.#runGate(ports.runner, repo, started);
+    else if (state.state === "open" && ports.github.prepareQueue) {
+      await this.#prepareQueue(before, repo, state.target, ports, review);
+    }
+  }
+
+  #isQueueFront(cardId: number): boolean {
+    return db.one(this.#db, `SELECT 1 FROM (${queueFront}) WHERE card_id = :cardId`, { cardId }) !== undefined;
+  }
+
+  #preparedHead(cardId: number): GateAttempt | undefined {
+    return db.one<GateAttempt>(this.#db, `SELECT * FROM (${eligibleQueueHead}) WHERE card_id = :cardId`, { cardId });
+  }
+
+  async #prepareQueue(card: CardInfo, repo: string, target: MergeTarget, ports: CorePipelinePorts,
+    review: number | undefined): Promise<void> {
+    const attempt = this.#preparedHead(card.id);
+    if (!attempt || !sameTarget(attempt, target) || !ports.github.prepareQueue) return;
+    const sequence = capturePullObservation(this.#db, card.project_id);
+    const candidate = await this.#options.call((signal) => ports.github.prepareQueue!(repo, attempt, signal, () => {
+      if (signal.aborted) return false;
+      this.#options.assertOwner();
+      return this.#preparedHead(card.id)?.id === attempt.id && db.one(this.#db,
+        "SELECT 1 FROM core_wait WHERE card_id = :id AND cause = 'candidate' AND deadline_at > :at",
+        { id: card.id, at: this.#now }) !== undefined;
+    }, this.#observeHeadEarly(card.id, target.pr_number, sequence, review, signal))).catch(() => null);
+    if (!candidate || !sameTarget(candidate, attempt) || !validGitHubSha(candidate.candidate_sha) ||
+        candidate.candidate_sha === attempt.head_sha) return;
+    const started = this.#write((at) => {
+      if (this.#preparedHead(card.id)?.id !== attempt.id) return;
+      db.run(this.#db, "UPDATE gate_attempt SET invalidated_at = :at WHERE id = :id", { id: attempt.id, at });
+      return this.#observeOpen(card.id, { state: "open", target, candidate_sha: candidate.candidate_sha }, at);
+    });
+    if (started) this.#runGate(ports.runner, repo, started);
   }
 
   #awaitsAdmissionObservation(card: Pick<CardInfo, "id" | "stage" | "pr_number" | "head_sha" | "task_pull_request">): boolean {
@@ -341,7 +388,7 @@ export class GateMergeLoop {
   }
 
   #observe(card: db.CardRow, pr: number, state: PullRequestState, sequence: number,
-    review: number | undefined, at: number): GateAttempt | undefined {
+    review: number | undefined, at: number, queue: boolean): GateAttempt | undefined {
     if (card.stage === "done" || card.stage === "dropped") return;
     const reportedMerge = hasReportedMerge(card);
     if (!reportedMerge && card.stage !== "gate" && card.stage !== "merge" && !this.#awaitsAdmissionObservation(card)) return;
@@ -360,21 +407,30 @@ export class GateMergeLoop {
       if (validTarget(state.target)) {
         // A newer confirmation at the same head leaves this candidate usable for the same approval.
         return matches && review !== undefined && review === this.#reviewRun(cardId)
-          ? this.#observeOpen(cardId, state, at) : undefined;
+          ? this.#observeOpen(cardId, state, at, queue) : undefined;
       }
     }
     if (state.state === "unavailable") this.#recordObservedHead(cardId, pr, state.observed_head, sequence, review, at);
     if (card.hold === "none" && currentGate(this.#db, cardId)?.state === "passed") this.#wait(cardId, "candidate", at);
   }
 
-  #observeOpen(cardId: number, state: Extract<PullRequestState, { state: "open" }>, at: number): GateAttempt | undefined {
-    const { target, candidate_sha } = state;
+  #observeOpen(cardId: number, state: Extract<PullRequestState, { state: "open" }>, at: number,
+    queue = false): GateAttempt | undefined {
+    const { target } = state;
     const attempt = currentGate(this.#db, cardId);
+    if (queue && !this.#isQueueFront(cardId)) return;
+    const headGate = queue && (attempt ? attempt.queue_head === 1 || !sameTarget(attempt, target)
+      : state.candidate_sha === null || state.candidate_sha === target.head_sha || !this.#passedQueueHead(cardId, target));
+    const candidate_sha = headGate ? target.head_sha : state.candidate_sha;
     const candidate = candidate_sha !== null && validGitHubSha(candidate_sha) ? { ...target, candidate_sha } : undefined;
     if (attempt && (!sameTarget(attempt, target) || (candidate && !sameCandidate(attempt, candidate)))) {
       this.#invalidate(cardId, at);
     }
     const current = currentGate(this.#db, cardId);
+    if (headGate && current?.state === "passed") {
+      this.#wait(cardId, "candidate", at);
+      return;
+    }
     if (!candidate) {
       if (current?.state !== "running" && current?.state !== "failed") this.#wait(cardId, "candidate", at);
       return;
@@ -386,34 +442,49 @@ export class GateMergeLoop {
       this.#fact(cardId, { state: "candidate_ready" }, at);
     }
     if (current?.state === "passed") {
-      this.#reserveMerge(current, at);
+      if (current.queue_head !== 1) this.#reserveMerge(current, at);
       return;
     }
     if (current) return;
     const card = db.getCard(this.#db, cardId);
     if (card?.stage !== "gate" || card.hold !== "none") return;
-    if (this.#gateRestartsExhausted(cardId)) {
+    if (this.#gateRestartsExhausted(cardId, Number(headGate))) {
       this.#fact(cardId, { state: "failed", reason: "The gate candidate changed too often. Retry the full gate on the current commits." }, at);
       return;
     }
     if (this.#gateJobs.has(cardId)) return;
     return db.one<GateAttempt>(this.#db, `INSERT INTO gate_attempt
-      (card_id, review_run_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, started_at, deadline_at)
-      SELECT r.card_id, r.review_run_id, :pr_number, :head_sha, :target_branch, :base_sha, :candidate_sha, :at, :deadline
+      (card_id, review_run_id, pr_number, head_sha, target_branch, base_sha, candidate_sha, started_at, deadline_at, queue_head)
+      SELECT r.card_id, r.review_run_id, :pr_number, :head_sha, :target_branch, :base_sha, :candidate_sha, :at, :deadline, :headGate
       FROM gate_review r JOIN card c ON c.id = r.card_id
       JOIN batch_card m ON m.card_id = c.id AND m.state IN ('queued', 'active')
       JOIN batch b ON b.id = m.batch_id AND b.state = 'running'
       JOIN project p ON p.id = c.project_id AND p.enabled = 1
       WHERE r.card_id = :cardId AND r.invalidated_at IS NULL AND c.stage = 'gate' AND c.hold = 'none'
         AND r.pr_number = :pr_number AND r.head_sha = :head_sha
-      RETURNING *`, { ...candidate, cardId, at, deadline: at + this.#gateMs });
+      RETURNING *`, { ...candidate, cardId, at, deadline: at + this.#gateMs, headGate: Number(headGate) });
   }
 
-  #gateRestartsExhausted(cardId: number): boolean {
-    const { count } = db.one<{ count: number }>(this.#db, `SELECT count(*) AS count FROM gate_attempt g
-      WHERE g.card_id = :cardId
-        AND g.id > coalesce((SELECT gate_restart_after_id FROM core_wait WHERE card_id = :cardId), 0)`,
-    { cardId })!;
+  #passedQueueHead(cardId: number, { pr_number, head_sha, target_branch, base_sha }: MergeTarget): boolean {
+    return db.one(this.#db, `SELECT 1 FROM gate_attempt g
+      JOIN gate_review r ON r.review_run_id = g.review_run_id AND r.card_id = g.card_id AND r.invalidated_at IS NULL
+      WHERE g.card_id = :cardId AND g.queue_head = 1 AND g.state = 'passed' AND g.pr_number = :pr_number
+        AND g.head_sha = :head_sha AND g.target_branch = :target_branch AND g.base_sha = :base_sha`,
+    { cardId, pr_number, head_sha, target_branch, base_sha }) !== undefined;
+  }
+
+  #gateRestartsExhausted(cardId: number, headGate: number): boolean {
+    // A head gate's normal handoff to the group gate is not an automatic restart.
+    const { count } = db.one<{ count: number }>(this.#db, `WITH attempts AS (
+        SELECT id, queue_head, 0 AS proposed FROM gate_attempt
+        WHERE card_id = :cardId
+          AND id > coalesce((SELECT gate_restart_after_id FROM core_wait WHERE card_id = :cardId), 0)
+        UNION ALL SELECT NULL, :headGate, 1
+      ), sequence AS (
+        SELECT queue_head, lag(queue_head) OVER (ORDER BY proposed, id) AS previous FROM attempts
+      )
+      SELECT count(*) AS count FROM sequence WHERE previous IS NOT NULL AND (previous = 0 OR queue_head = 1)`,
+    { cardId, headGate })!;
     return count > MAX_GATE_RESTARTS;
   }
 
@@ -546,6 +617,7 @@ export class GateMergeLoop {
       WHERE id = :id`, { id: attempt.id, at, state: passed ? "passed" : "failed",
       failure: passed ? null : outcome === "timed_out" ? "timed_out" : "failed" });
     if (passed) this.#wait(attempt.card_id, "candidate", at);
+    if (passed && attempt.queue_head === 1) return;
     this.#fact(attempt.card_id, passed ? { state: "passed" } : { state: "failed", reason: outcome === "timed_out"
       ? WAIT_REASON.timeout
       : outcome === "interrupted" ? "The coordinator restarted before the full gate finished. Retry the interrupted gate."

@@ -54,6 +54,15 @@ function withGateRows(db: Db): Db {
   const head = "1".repeat(40);
   const base = "2".repeat(40);
   const candidate = "3".repeat(40);
+  db.exec(`
+    INSERT INTO queue_public_correlation (repository_id, operation, intent_digest, public_id) VALUES
+      (2, 'enqueue', '${"a".repeat(64)}', 'public-c'), (2, 'check', '${"a".repeat(64)}', 'public-d');
+    INSERT INTO queue_preparation (repo, repository_id, app_id, installation_id, check_name, pull_id, pr_number,
+      head_sha, base_sha, target_branch, public_id) VALUES
+      ('example/first', 1, 1, 1, 'Gate', 'pull-a', 1, '${head}', '${base}', 'main', 'public-a'),
+      ('example/second', 2, 1, 1, 'Gate', 'pull-b', 1, '${head}', '${base}', 'main', 'public-c');
+    INSERT INTO queue_check_dispatch (public_id) VALUES ('public-b'), ('public-d');
+  `);
   for (const card of [1, 2]) {
     const workRun = card === 1 ? 1 : 8;
     if (card === 2) db.exec(`INSERT INTO run (id, card_id, kind, attempt, launch_key, state, deadline_at, created_at)
