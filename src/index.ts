@@ -15,6 +15,7 @@ import { callPort } from "./loop/call.ts";
 import { isReportRole } from "./runtime/report-schema.ts";
 import { createApp, type AppOptions } from "./server/app.ts";
 import { loadAssets } from "./server/assets.ts";
+import { configuredNtfy } from "./server/ntfy.ts";
 import { SHUTDOWN_TIMEOUT_MS, stopServing } from "./server/shutdown.ts";
 import { createSettingsChecks, type SettingsChecks } from "./server/settings-checks.ts";
 
@@ -28,7 +29,7 @@ interface CliSshOptions {
   inventory: unknown;
   transport: CliSshTransport;
 }
-type ConfiguredOptions = Omit<AppOptions, "bearerPost" | "masterKeys" | "settingsChecks"> & TransportModule & { cliSsh?: CliSshOptions };
+type ConfiguredOptions = Omit<AppOptions, "bearerPost" | "masterKeys" | "settingsChecks" | "ntfy"> & TransportModule & { cliSsh?: CliSshOptions };
 
 export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   env: NodeJS.ProcessEnv = process.env, fetcher: typeof fetch = fetch) {
@@ -71,6 +72,8 @@ export function createConfiguredApp(db: Db, options: ConfiguredOptions,
   const app = createApp(db, {
     ...appOptions, engine: engine && { ...engine, reporting }, masterKeys, bearerPost: reports?.route,
     githubReviewPublication: env.APP_GITHUB_REVIEW_PUBLICATION === "1",
+    ntfy: configuredNtfy(env.APP_OWNER_ALERT_NTFY_TOPIC_URL, options.origins[0]!, fetcher, options.engine?.clock?.now ?? options.now,
+      env.APP_OWNER_ALERT_NTFY_AUTHORITATIVE_CACHE === "1"),
     settingsChecks: { ...createSettingsChecks(env, fetcher, settingsHealthFetch), pairing: bridge?.pairing, cliServer: cli?.settings },
     taskSourceFetch: fetcher,
   });

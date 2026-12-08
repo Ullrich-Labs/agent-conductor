@@ -11,6 +11,7 @@ import { readBoardRows } from "./board-rows.ts";
 import { createFeed } from "./feed.ts";
 import { dayStartAt, readNow, type AgentLink, type PublishedState } from "./now-view.ts";
 import { readSettings } from "./settings-view.ts";
+import type { AlertAvailability } from "./owner-alert-health.ts";
 
 export function createLiveData(db: Db, options: {
   now: () => number;
@@ -19,6 +20,7 @@ export function createLiveData(db: Db, options: {
   agentLink?: AgentLink;
   githubReviewPublication?: boolean;
   isCliServer?: (name: string) => boolean;
+  alertAvailability?: AlertAvailability;
   policyFor: (projectId?: number) => Policy;
 }) {
   type Publication = PublishedState & { blockedReportRelays: ReadonlySet<number> };
@@ -33,7 +35,7 @@ export function createLiveData(db: Db, options: {
   }
 
   function readServerSettings(rows: ReturnType<typeof readBoardRows>, state: Publication) {
-    return readSettings(db, rows, timezone, options.choices, state.blockedReportRelays, options.githubReviewPublication, options.isCliServer);
+    return readSettings(db, rows, timezone, options.choices, state.blockedReportRelays, options.githubReviewPublication, options.isCliServer, options.alertAvailability);
   }
 
   function read(state: Publication) {

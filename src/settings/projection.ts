@@ -20,6 +20,9 @@ export interface ConnectionFact {
   setupLine: string;
   /** An outcome for a superseded key may be shown, but cannot establish connectivity. */
   staleTest?: boolean;
+  ownerAlerts?: ConnectionView["ownerAlerts"];
+  alertTestBlocked?: string | null;
+  alertEnableBlocked?: string | null;
 }
 
 export interface ProjectFact {
@@ -78,13 +81,18 @@ export function connectionState(c: ConnectionFact): ConnectionView["state"] {
 }
 
 function connectionView(c: ConnectionFact): ConnectionView {
-  const state = connectionState(c);
+  const deliveryFailed = Boolean(c.ownerAlerts && (c.ownerAlerts.failed || c.ownerAlerts.unconfirmed ||
+    c.ownerAlerts.retrying || c.ownerAlerts.overdue));
+  const state = deliveryFailed ? "failing" : connectionState(c);
   const line = state === "not_set_up" ? c.setupLine
     : state === "untested" ? ((c.test?.state === "running" ? c.lastFinished : c.test) ? "The key was replaced after the last test. Run a test." : "Not tested yet. Run a test.")
       : state === "failing" ? "The latest test failed. Fix the cause, then test again." : c.okLine;
   return {
     id: c.id, kind: c.kind, name: c.name, state, line, keys: c.keys.map((k) => ({ ...k })), test: c.test && { ...c.test },
-    commands: [testCommand(c.test, state === "not_set_up" ? "Add the key first." : null), command("key.replace")],
+    commands: [testCommand(c.test, c.alertTestBlocked ?? (c.keys.some((k) => !k.set) ? "Add the key first." : null)),
+      command("key.replace", c.alertTestBlocked ?? null),
+      ...(c.ownerAlerts ? [command("alerts.set_enabled", c.alertEnableBlocked ?? null)] : [])],
+    ...(c.ownerAlerts && { ownerAlerts: c.ownerAlerts }),
   };
 }
 
@@ -174,6 +182,13 @@ export function personalizeCommand(c: CommandView, role: Role): CommandView {
 const withCommands = <T extends { commands: CommandView[] }>(x: T, role: Role): T =>
   ({ ...x, commands: x.commands.map((c) => personalizeCommand(c, role)) });
 
+function personalizeConnection(connection: ConnectionView, role: Role): ConnectionView {
+  const result = withCommands(connection, role);
+  if (connection.kind !== "owner_alert" || role !== "operator") return result;
+  return { ...result, commands: result.commands.map((c) => c.command === "test"
+    ? { ...c, enabled: false, disabledText: ROLE_DENIED.operator } : c) };
+}
+
 function personalizeCreate(create: SettingsSnapshot["create"], role: Role): SettingsSnapshot["create"] {
   return { project: personalizeCommand(create.project, role), server: personalizeCommand(create.server, role) };
 }
@@ -181,7 +196,7 @@ function personalizeCreate(create: SettingsSnapshot["create"], role: Role): Sett
 export function personalizeOps(ops: readonly SettingsOp[], role: Role): SettingsOp[] {
   return ops.map((op) => {
     switch (op.op) {
-      case "connection.put": return { ...op, connection: withCommands(op.connection, role) };
+      case "connection.put": return { ...op, connection: personalizeConnection(op.connection, role) };
       case "project.put": return { ...op, project: withCommands(op.project, role) };
       case "server.put": return { ...op, server: withCommands(op.server, role) };
       case "create.put": return { ...op, create: personalizeCreate(op.create, role) };
@@ -193,7 +208,7 @@ export function personalizeOps(ops: readonly SettingsOp[], role: Role): Settings
 export function personalizeSnapshot(s: SettingsSnapshot, role: Role): SettingsSnapshot {
   return {
     ...s,
-    connections: s.connections.map((c) => withCommands(c, role)),
+    connections: s.connections.map((c) => personalizeConnection(c, role)),
     projects: s.projects.map((p) => withCommands(p, role)),
     servers: s.servers.map((x) => withCommands(x, role)),
     create: personalizeCreate(s.create, role),

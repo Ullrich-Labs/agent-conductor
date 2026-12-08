@@ -31,7 +31,8 @@ export interface CreateCommands { project: CommandView; server: CommandView }
 export interface ChecklistItem { id: string; text: string; done: boolean }
 
 export type CommandName =
-  | "test" | "key.replace" | "project.add" | "project.edit" | "server.add" | "server.edit" | "server.set_enabled" | "server.pair";
+  | "test" | "key.replace" | "project.add" | "project.edit" | "server.add" | "server.edit" | "server.set_enabled" | "server.pair"
+  | "alerts.set_enabled";
 
 export interface CommandView {
   command: CommandName;
@@ -55,13 +56,27 @@ export interface Choices {
 
 export interface ConnectionView {
   id: string;
-  kind: "github" | "agent_runtime";
+  kind: "github" | "agent_runtime" | "owner_alert";
   name: string;
   state: "not_set_up" | "untested" | "connected" | "failing";
   line: string;
   keys: KeyView[];
   test: TestView | null;
   commands: CommandView[];
+  ownerAlerts?: OwnerAlertHealth;
+}
+
+export interface OwnerAlertHealth {
+  enabled: boolean;
+  pending: number;
+  sent: number;
+  failed: number;
+  unconfirmed: number;
+  retrying: number;
+  overdue: number;
+  acknowledged: number;
+  lastSentAt: Ms | null;
+  text: string;
 }
 
 export interface KeyView {
@@ -141,6 +156,7 @@ export type SettingsCommand = { commandId?: string } & (
   | { command: "server.add"; name: string; slots: Record<SlotRole, number> }
   | { command: "server.edit"; id: Id; slots: Record<SlotRole, number> }
   | { command: "server.set_enabled"; id: Id; enabled: boolean }
+  | { command: "alerts.set_enabled"; enabled: boolean }
   | { command: "server.pair"; id: Id });
 
 /** The body of a 400, 403, 409 or 422 answer (section 4.2). */
@@ -150,7 +166,7 @@ export interface CommandError { error: string; field: string | null }
 export const ROLE_COMMANDS: Record<Role, ReadonlySet<CommandName>> = {
   viewer: new Set(),
   operator: new Set(["test", "server.set_enabled", "server.pair"]),
-  admin: new Set(["test", "key.replace", "project.add", "project.edit", "server.add", "server.edit", "server.set_enabled", "server.pair"]),
+  admin: new Set(["test", "key.replace", "project.add", "project.edit", "server.add", "server.edit", "server.set_enabled", "server.pair", "alerts.set_enabled"]),
 };
 
 export const ROLE_DENIED: Record<Exclude<Role, "admin">, string> = {

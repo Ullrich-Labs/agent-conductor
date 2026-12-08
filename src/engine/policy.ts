@@ -28,7 +28,7 @@ export function defaultPolicy(installationId: string): Policy {
 
 /** Option ids per entry kind, recommended first (now-screen-data.md section 4.3). */
 export const NEED_OPTIONS: Readonly<Record<NeedKind, readonly string[]>> = {
-  wait_overdue: ["dismiss", "acknowledge", "add_to_new_batch", "start_batch", "resume_batch", "release_hold", "change_settings", "view_issue", "view_dependency", "view_pull_request", "view_batches", "retry_delivery", "check_delivery", "confirm_delivery", "skip_delivery"],
+  wait_overdue: ["dismiss", "acknowledge", "add_to_new_batch", "start_batch", "resume_batch", "release_hold", "change_settings", "view_issue", "view_dependency", "view_pull_request", "view_batches", "retry_delivery", "check_delivery", "confirm_delivery", "skip_delivery", "retry_alert_possible_duplicate"],
   gate_failed: ["retry_gate", "hold", "drop"],
   merge_wait: ["check_merge", "hold", "drop"],
   merge_conflict: ["acknowledge", "check_merge", "drop"],

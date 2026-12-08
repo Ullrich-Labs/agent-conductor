@@ -1,6 +1,6 @@
 import type { createKeyStore, KeyProbe } from "../auth/index.ts";
 import { getHost, getProject, getSecretRevision, moveOutbox, one, run, type Db, type Synchronous } from "../db/index.ts";
-import { CONNECTIONS, GITHUB_REVIEWER_CONNECTION, type TestOutcome, type TestRequest, type TestRow } from "./settings-data.ts";
+import { CONNECTIONS, GITHUB_REVIEWER_CONNECTION, NTFY_CONNECTION, type TestOutcome, type TestRequest, type TestRow } from "./settings-data.ts";
 import type { SettingsChecks } from "./settings-checks.ts";
 
 export function createSettingsWorker(db: Db, options: {
@@ -31,6 +31,10 @@ export function createSettingsWorker(db: Db, options: {
     } else if (target === "connection" && id === GITHUB_REVIEWER_CONNECTION.id) {
       name = GITHUB_REVIEWER_CONNECTION.secretName;
       check = checks.githubReviewer;
+    } else if (target === "connection" && id === NTFY_CONNECTION.id) {
+      if (!checks.ntfy || request.alertDestination !== checks.ntfy.destination) return "alert_destination_changed";
+      name = checks.ntfy.secretName;
+      check = checks.ntfy.probe;
     } else if (target === "connection" && id === "runtime.t3code") {
       name = CONNECTIONS[1].secretName;
       if (!checks.runtime) return "runtime_not_connected";
@@ -88,6 +92,8 @@ export function createSettingsWorker(db: Db, options: {
           outcome = "pairing_failed";
           verifiedIdentity = await pair(job, request);
           if (verifiedIdentity !== undefined) outcome = "passed";
+        } else if (request.target === "connection" && request.id === NTFY_CONNECTION.id && job.state !== "pending") {
+          outcome = "test_interrupted";
         } else {
           outcome = await check(request);
         }

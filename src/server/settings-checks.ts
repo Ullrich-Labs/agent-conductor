@@ -1,11 +1,13 @@
 import type { KeyProbe } from "../auth/index.ts";
 import { probeT3CodeHealth } from "../runtime/index.ts";
 import { GitHubTaskSource } from "../task-source/index.ts";
+import type { NtfyChannel } from "./ntfy.ts";
 import type { TestOutcome } from "./settings-data.ts";
 
 export interface SettingsChecks {
   github: KeyProbe;
   githubReviewer?: KeyProbe;
+  ntfy?: NtfyChannel;
   project: (repo: string) => KeyProbe;
   runtime?: KeyProbe;
   server?: (name: string) => KeyProbe;

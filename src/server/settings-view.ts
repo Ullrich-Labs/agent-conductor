@@ -3,7 +3,8 @@ import { compareBatches } from "../now/apply.ts";
 import { AUDIT_LIMIT, PROJECT_TEST_PASSED, type AuditEntry, type Choices, type SettingsSnapshot, type SlotCounts } from "../settings/contract.ts";
 import { assembleNeutral } from "../settings/projection.ts";
 import type { readBoardRows } from "./board-rows.ts";
-import { CONNECTIONS, GITHUB_REVIEWER_CONNECTION, projectRules, readSettingsTests, testView, type TestRequest } from "./settings-data.ts";
+import { CONNECTIONS, GITHUB_REVIEWER_CONNECTION, NTFY_CONNECTION, projectRules, readSettingsTests, testView, type TestRequest } from "./settings-data.ts";
+import { NO_ALERTS, readOwnerAlertHealth } from "./owner-alert-health.ts";
 
 const AUDIT_ACTIONS = new Map([
   ["secret.set", "Replaced key"], ["secret.rotate", "Rotated key encryption"], ["setting.set", "Changed a setting"],
@@ -42,6 +43,7 @@ export function readSettings(
   blockedReportRelays?: ReadonlySet<number>,
   githubReviewPublication = false,
   isCliServer?: (name: string) => boolean,
+  alertAvailability = NO_ALERTS,
 ): SettingsSnapshot {
   const relayWarningHosts = new Set(blockedReportRelays?.size
     ? listOpenRuns(db).filter((run) => blockedReportRelays.has(run.id)).map((run) => run.host_id) : []);
@@ -55,6 +57,7 @@ export function readSettings(
     ...rows.hosts.map((h) => [`host:${h.id}`, h.name] as const),
     ...Array.from(userNames, ([id, name]) => [`user:${id}`, name] as const),
     ...CONNECTIONS.map((c) => [`secret:${c.secretName}`, `${c.name} ${c.label.toLowerCase()}`] as const),
+    ...(alertAvailability.channel ? [[`secret:${alertAvailability.channel.secretName}`, NTFY_CONNECTION.name] as const] : []),
   ]);
   const counts = new Map<number, SlotCounts>();
   for (const slot of rows.schedulerSlots) {
@@ -66,10 +69,14 @@ export function readSettings(
   return assembleNeutral({
     boot: "", seq: 0, now: 0, timezone,
     connections: CONNECTIONS.filter((c) => githubReviewPublication || c.id !== GITHUB_REVIEWER_CONNECTION.id).map((c) => {
-      const keyInfo = secrets.get(c.secretName);
-      const history = tests("connection", c.id);
+      const ownerAlerts = c.id === NTFY_CONNECTION.id;
+      const channel = ownerAlerts ? alertAvailability.channel : undefined;
+      const secretName = ownerAlerts ? channel?.secretName : c.secretName;
+      const keyInfo = secretName === undefined ? undefined : secrets.get(secretName);
+      const history = ownerAlerts && !channel ? undefined : tests("connection", c.id, channel?.destination);
       const checkedKey = history?.finished ? (JSON.parse(history.finished.payload) as TestRequest).keyRevision : null;
-      const success = c.id === GITHUB_REVIEWER_CONNECTION.id ? c.okLine : undefined;
+      const success = c.id === GITHUB_REVIEWER_CONNECTION.id || ownerAlerts ? c.okLine : undefined;
+      const health = ownerAlerts ? readOwnerAlertHealth(db, alertAvailability.enabled()) : undefined;
       return {
         ...c,
         keys: [{
@@ -78,6 +85,12 @@ export function readSettings(
         }],
         test: testView(history?.latest, success), lastFinished: testView(history?.finished, success),
         staleTest: checkedKey !== null && checkedKey !== keyInfo?.replacement_revision,
+        ...(health && {
+          ownerAlerts: channel ? health : { ...health, text: `${health.text} Set the HTTPS URL of a private ntfy topic in server configuration.` },
+          alertTestBlocked: alertAvailability.canTest ? null : "Configure a private ntfy topic to set up owner alerts.",
+          alertEnableBlocked: !alertAvailability.canEnable ? "Configure ntfy, the key store and the engine to turn on delivery."
+            : !keyInfo && !alertAvailability.enabled() ? "Add the access token first." : null,
+        }),
       };
     }),
     projects: rows.projects.map((p) => {

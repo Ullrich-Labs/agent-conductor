@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +24,10 @@ import { readNow } from "../src/server/now-view.ts";
 import { DEFAULT_CHOICES, projectPolicy, projectRulesKey } from "../src/server/settings-data.ts";
 import { readSettings } from "../src/server/settings-view.ts";
 import { dispatch, ORIGIN, session } from "./support/server-http.ts";
+import { createConfiguredApp } from "../src/index.ts";
+import type { InsightsSnapshot } from "../src/insights/contract.ts";
+import type { NowSnapshot } from "../src/now/contract.ts";
+import type { SettingsSnapshot } from "../src/settings/contract.ts";
 
 const SHA1 = "1".repeat(40);
 const SHA2 = "2".repeat(40);
@@ -172,6 +176,717 @@ function setup(conn: db.Db, clock: FakeClock, runtime: AgentRuntime, options: Pa
 async function drain() {
   for (let step = 0; step < 100; step++) await Promise.resolve();
 }
+
+test("an open Needs you entry gets one aging alert and an acknowledged entry stays quiet", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  const { first, card } = fixture(conn, clock);
+  const second = card(2);
+  const calls: { card: number | null; title: string; key: string }[] = [];
+  const { loop } = setup(conn, clock, new FakeRuntime(), { notifier: {
+    send: async ({ kind, title, card_id }, key) => {
+      if (kind === "task_issue_access") calls.push({ card: card_id, title, key });
+      return sent(undefined);
+    },
+    lookup: async () => ({ state: "unclear" }),
+  } });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  for (const card_id of [first, second]) {
+    loop.accept({ type: "TaskIssueAccessChanged", card_id, status: "needs_owner", reason: "not_found",
+      observations: 3, first_seen_at: clock.now() });
+  }
+  loop.start();
+  await drain();
+  assert.deepEqual(calls.map(({ title }) => title), ["Needs you", "Needs you"]);
+  const entry = db.listOpenNeedsOwner(conn).find(({ kind, card_id }) => kind === "task_issue_access" && card_id === second)!;
+  const admin = session(conn, "owner", "admin", clock.now());
+  db.transaction(conn, () => decide(conn, entry.id, { optionId: "acknowledge" }, admin.id, clock.now(), loop.policyFor));
+  clock.advance(29);
+  await drain();
+  assert.equal(calls.length, 2);
+  clock.advance(1);
+  await drain();
+  assert.deepEqual(calls.slice(2).map(({ card, title }) => [card, title]), [[first, "Still needs you"]]);
+  assert.equal(new Set(calls.map(({ key }) => key)).size, 3);
+  clock.advance(300);
+  await drain();
+  assert.equal(calls.length, 3);
+});
+
+test("owner alert retries use the same key and wait for bounded backoff", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  const { first } = fixture(conn, clock);
+  const attempts: { key: string; at: number }[] = [];
+  const { loop } = setup(conn, clock, new FakeRuntime(), {
+    notifier: {
+      send: async ({ kind }, key) => {
+        if (kind !== "task_issue_access") return sent(undefined);
+        attempts.push({ key, at: clock.now() });
+        return attempts.length < 3 ? { state: "refused", error_class: "transient" } : sent(undefined);
+      },
+      lookup: async () => { assert.fail("A definitive refusal needs no lookup"); },
+    },
+  });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  const fact = { type: "TaskIssueAccessChanged", card_id: first, status: "needs_owner", reason: "forbidden",
+    observations: 3, first_seen_at: clock.now() } as const;
+  loop.accept(fact);
+  loop.accept(fact);
+  loop.start();
+  await drain();
+  assert.deepEqual(attempts.map(({ at }) => at), [1_000]);
+  clock.advance(9);
+  await drain();
+  assert.equal(attempts.length, 1);
+  clock.advance(1);
+  await drain();
+  clock.advance(19);
+  await drain();
+  assert.deepEqual(attempts.map(({ at }) => at), [1_000, 1_010]);
+  clock.advance(1);
+  await drain();
+  assert.deepEqual(attempts.map(({ at }) => at), [1_000, 1_010, 1_030]);
+  assert.equal(new Set(attempts.map(({ key }) => key)).size, 1);
+});
+
+test("restart looks up an interrupted owner alert without sending a duplicate", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "owner-alert-"));
+  const file = join(directory, "app.db");
+  const clock = new FakeClock();
+  let conn = db.openDatabase(file);
+  const { first } = fixture(conn, clock);
+  const receipts = new Set<string>();
+  const operations: string[] = [];
+  const channel: Notifier = {
+    async send(_alert, key) {
+      operations.push(`send:${key}`);
+      receipts.add(key);
+      return sent(undefined);
+    },
+    async lookup(key) {
+      operations.push(`lookup:${key}`);
+      return receipts.has(key) ? { state: "found", value: undefined } : { state: "not_found" };
+    },
+  };
+  let { loop } = setup(conn, clock, new FakeRuntime(), { notifier: channel, checkpoint(step, row) {
+    if (step === "delivery_returned" && row.kind === "alert") {
+      void loop.stop();
+      throw new Error("Interrupted after publish, before recording the receipt");
+    }
+  } });
+  t.after(async () => { await loop.stop(); conn.close(); rmSync(directory, { recursive: true, force: true }); });
+  loop.accept({ type: "TaskIssueAccessChanged", card_id: first, status: "needs_owner", reason: "not_found",
+    observations: 3, first_seen_at: clock.now() });
+  loop.start();
+  await drain();
+  await loop.stop();
+  assert.equal(receipts.size, 1);
+  const [key] = receipts;
+  assert.equal(db.getOutboxByKey(conn, key!)?.state, "sending");
+  conn.close();
+  conn = db.openDatabase(file);
+  ({ loop } = setup(conn, clock, new FakeRuntime(), { notifier: channel }));
+  loop.start();
+  await drain();
+  assert.deepEqual(operations, [`send:${key}`, `lookup:${key}`]);
+  assert.equal(db.getOutboxByKey(conn, key!)?.state, "sent");
+});
+
+test("Settings opts in to ntfy and broken delivery is visible on Settings, Insights and Now", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  const { batchId, first } = fixture(conn, clock);
+  const admin = session(conn, "owner", "admin", clock.now());
+  const operator = session(conn, "operator", "operator", clock.now());
+  const secretValue = randomBytes(24).toString("hex");
+  const endpoint = new URL("/private-test", ORIGIN);
+  endpoint.protocol = "https:";
+  const topic = endpoint.href;
+  const messages: { title: string | null; click: string | null; body: string }[] = [];
+  const cached: object[] = [];
+  let transportFailure = false;
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("authorization"), `Bearer ${secretValue}`);
+    assert.equal(init?.redirect, "error");
+    if (init?.method === "POST") {
+      assert.equal(url.href, topic);
+      const title = headers.get("title");
+      const body = String(init.body);
+      messages.push({ title, click: headers.get("click"), body });
+      if (transportFailure) return new Response("Private provider diagnostic", { status: 403 });
+      const message = { event: "message", id: "synthetic-receipt", tags: [headers.get("tags")] };
+      cached.push(message);
+      return Response.json(message);
+    }
+    assert.equal(url.pathname, "/private-test/json");
+    assert.equal(url.searchParams.get("poll"), "1");
+    assert.match(url.searchParams.get("tags") ?? "", /^[a-f0-9]{64}$/);
+    return new Response(cached.map((message) => JSON.stringify(message)).join("\n"));
+  };
+  const app = createConfiguredApp(conn, {
+    origins: [ORIGIN], now: clock.now, engine: {
+      clock, runtime: new FakeRuntime(),
+      taskSource: { readChanges: async () => emptyTasks(), findComment: async () => null,
+        postComment: async () => {}, setLabel: async () => {}, setState: async () => {} },
+      policy: (id) => ({ ...defaultPolicy(id), deadlines: { ...defaultPolicy(id).deadlines, unknown: 30 } }),
+    },
+  }, {
+    APP_SECRET_KEYS: JSON.stringify({ 1: randomBytes(32).toString("base64") }),
+    APP_SECRET_KEY_VERSION: "1",
+    APP_OWNER_ALERT_NTFY_TOPIC_URL: topic,
+  }, fetcher);
+  t.after(async () => { await app.close(); conn.close(); });
+  const settings = async () => (await dispatch(app.handler, "/api/settings", admin)).json<SettingsSnapshot>();
+  const insights = async () => (await dispatch(app.handler, "/api/insights", admin)).json<InsightsSnapshot>();
+  const now = async () => (await dispatch(app.handler, "/api/now", admin)).json<NowSnapshot>();
+  const command = (body: unknown, actor = admin) =>
+    dispatch(app.handler, "/api/settings/command", { ...actor, method: "POST", body });
+  const alertSettings = async () => (await settings()).connections.find(({ kind }) => kind === "owner_alert")!;
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await alertSettings()).ownerAlerts?.enabled, false);
+  assert.equal((await insights()).ownerAlerts.pending, 1);
+  assert.equal(messages.length, 0);
+
+  const id = "owner_alerts.ntfy";
+  const key = { command: "key.replace", connectionId: id, key: "token", value: secretValue };
+  const testChannel = { command: "test", target: "connection", id };
+  assert.equal((await command(key)).statusCode, 202);
+  assert.equal((await command(testChannel, operator)).statusCode, 403);
+  assert.equal((await command(testChannel)).statusCode, 202);
+  await drain();
+  assert.equal((await alertSettings()).test?.state, "passed");
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]?.title, "Owner alert test");
+  assert.ok(!JSON.stringify(await settings()).includes(secretValue));
+
+  transportFailure = true;
+  assert.equal((await command({ command: "alerts.set_enabled", enabled: true })).statusCode, 202);
+  await drain();
+  assert.equal((await alertSettings()).state, "failing");
+  assert.equal((await insights()).ownerAlerts.failed, 1);
+  const failedAlert = (await now()).needs.find(({ summary }) => summary.includes("owner notification"))!;
+  assert.equal(failedAlert.options.find(({ id }) => id === "retry_delivery")?.label, "Retry delivery");
+  assert.ok(!failedAlert.options.some(({ id }) => id === "retry_alert_possible_duplicate"));
+  assert.deepEqual(messages[1], { title: "Needs you", click: `${ORIGIN}/#needs-you`, body: `Batch #${batchId}` });
+  assert.equal(messages.length, 2, "alert delivery failures never send another alert");
+  assert.ok(!JSON.stringify(await insights()).includes("Private provider diagnostic"));
+  const original = (await now()).needs.find(({ summary }) => summary.includes("waiting to be started"))!;
+  assert.equal((await dispatch(app.handler, `/api/needs/${original.id}/decide`, {
+    ...admin, method: "POST", body: { optionId: "acknowledge" },
+  })).statusCode, 202);
+  await drain();
+  assert.equal((await insights()).ownerAlerts.acknowledged, 1);
+  assert.equal((await insights()).ownerAlerts.failed, 0);
+  assert.equal((await command(testChannel)).statusCode, 202);
+  await drain();
+  assert.equal((await alertSettings()).test?.text, "The endpoint rejected the credentials.");
+  assert.equal(messages.length, 3, "the failed test sends no follow-up alert");
+  assert.equal((await now()).cards.find(({ id: cardId }) => cardId === first)?.title, "Task 1");
+});
+
+function ntfyAppFixture(t: TestContext, conn: db.Db, clock: FakeClock, fetcher: typeof fetch,
+  options: { productionDeadlines?: boolean; authoritativeCache?: boolean } = {}) {
+  const id = "owner_alerts.ntfy";
+  const admin = session(conn, "owner", "admin", clock.now());
+  const master = randomBytes(32).toString("base64");
+  const endpoint = new URL("/private-topic", ORIGIN);
+  endpoint.protocol = "https:";
+  const endpointUrl = endpoint.href;
+  let app: ReturnType<typeof createConfiguredApp> | undefined;
+  t.after(async () => { await app?.close(); conn.close(); });
+  return {
+    endpoint: endpointUrl,
+    async start(destination = endpointUrl) {
+      await app?.close();
+      app = createConfiguredApp(conn, { origins: [ORIGIN], now: clock.now, engine: {
+        clock, runtime: new FakeRuntime(), safetyIntervalMs: 100_000, retryBaseMs: 10, maxLookupAttempts: 1,
+        policy: (installation) => {
+          const policy = defaultPolicy(installation);
+          return options.productionDeadlines ? policy : { ...policy, deadlines: { ...policy.deadlines, unknown: 30 } };
+        },
+        taskSource: { readChanges: async () => emptyTasks(), findComment: async () => null,
+          postComment: async () => {}, setLabel: async () => {}, setState: async () => {} },
+      } }, { APP_SECRET_KEYS: JSON.stringify({ 1: master }), APP_SECRET_KEY_VERSION: "1",
+        APP_OWNER_ALERT_NTFY_TOPIC_URL: destination,
+        APP_OWNER_ALERT_NTFY_AUTHORITATIVE_CACHE: options.authoritativeCache ? "1" : undefined }, fetcher);
+      await app.start();
+      await drain();
+    },
+    stop: () => app?.close(),
+    setKey: (value: string) => dispatch(app!.handler, "/api/settings/command", { ...admin, method: "POST",
+      body: { command: "key.replace", connectionId: id, key: "token", value } }),
+    enable: () => dispatch(app!.handler, "/api/settings/command", { ...admin, method: "POST",
+      body: { command: "alerts.set_enabled", enabled: true } }),
+    async settings() {
+      const result = (await dispatch(app!.handler, "/api/settings", admin)).json<SettingsSnapshot>();
+      return result.connections.find(({ kind }) => kind === "owner_alert")!;
+    },
+    async now() {
+      return (await dispatch(app!.handler, "/api/now", admin)).json<NowSnapshot>();
+    },
+    decide: (needId: number, optionId: string) => dispatch(app!.handler, `/api/needs/${needId}/decide`, {
+      ...admin, method: "POST", body: { optionId },
+    }),
+  };
+}
+
+test("ntfy recovers from a pre-send outage, then reconciles a lost reply after restart", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  let down = true;
+  const received: { event: string; id: string; tags: string[] }[] = [];
+  const lookups: string[] = [];
+  const app = ntfyAppFixture(t, conn, clock, async (input, init) => {
+    if (down) throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
+    if (init?.method === "POST") {
+      received.push({ event: "message", id: "accepted", tags: [new Headers(init.headers).get("tags")!] });
+      throw new TypeError("lost response", { cause: { code: "ECONNRESET" } });
+    }
+    const tag = new URL(String(input)).searchParams.get("tags")!;
+    lookups.push(tag);
+    return new Response(received.filter(({ tags }) => tags.includes(tag)).map((message) => JSON.stringify(message)).join("\n"));
+  });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  assert.equal((await app.settings()).ownerAlerts?.retrying, 1);
+  assert.equal((await app.settings()).ownerAlerts?.unconfirmed, 0);
+  down = false;
+  clock.advance(5_000);
+  await drain();
+  assert.equal(received.length, 1);
+  assert.equal((await app.settings()).ownerAlerts?.unconfirmed, 1);
+  await app.stop();
+  await app.start();
+  clock.advance(5_000);
+  await drain();
+  assert.deepEqual(lookups, received[0]?.tags);
+  assert.equal(received.length, 1);
+  assert.equal((await app.settings()).ownerAlerts?.sent, 1);
+});
+
+test("ntfy checks the cache after a gateway error before it can publish again", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  const operations: string[] = [];
+  const cached: object[] = [];
+  const app = ntfyAppFixture(t, conn, clock, async (_input, init) => {
+    if (init?.method === "POST") {
+      operations.push("publish");
+      cached.push({ event: "message", id: "accepted", tags: [new Headers(init.headers).get("tags")] });
+      return new Response(null, { status: 502 });
+    }
+    operations.push("lookup");
+    return new Response(cached.map((message) => JSON.stringify(message)).join("\n"));
+  });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  clock.advance(5_000);
+  await drain();
+  assert.deepEqual(operations, ["publish", "lookup"]);
+  assert.equal((await app.settings()).ownerAlerts?.sent, 1);
+});
+
+test("ntfy recovers a timed-out publish through failed lookups without reposting", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  const receipts: object[] = [];
+  let lookups = 0;
+  const app = ntfyAppFixture(t, conn, clock, async (_input, init) => {
+    if (init?.method === "POST") {
+      receipts.push({ event: "message", id: "accepted", tags: [new Headers(init.headers).get("tags")] });
+      return new Promise(() => {});
+    }
+    lookups++;
+    if (lookups === 1) return new Promise(() => {});
+    if (lookups === 2) return new Response(null, { status: 503 });
+    if (lookups === 3) return new Response(null, { status: 429, headers: { "Retry-After": "30" } });
+    return new Response(receipts.map((message) => JSON.stringify(message)).join("\n"));
+  });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  clock.advance(30_000);
+  await drain();
+  clock.advance(30_000);
+  await drain();
+  assert.equal(lookups, 1);
+  assert.equal((await app.settings()).ownerAlerts?.unconfirmed, 1);
+  for (let i = 0; i < 3; i++) {
+    clock.advance(300_000);
+    await drain();
+  }
+  assert.equal(lookups, 4);
+  assert.equal(receipts.length, 1);
+  assert.equal((await app.settings()).ownerAlerts?.sent, 1);
+});
+
+test("ntfy lookup failure recovery expires after 24 hours even during a destination pause", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  let lookups = 0;
+  const app = ntfyAppFixture(t, conn, clock, async (_input, init) => {
+    if (init?.method === "POST") return new Response(null, { status: 504 });
+    lookups++;
+    return new Response(null, { status: 429, headers: { "Retry-After": "3600" } });
+  });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  clock.advance(5_000);
+  await drain();
+  clock.advance(24 * 60 * 60_000 - 15_000);
+  await drain();
+  assert.equal(lookups, 2);
+  assert.equal((await app.settings()).ownerAlerts?.unconfirmed, 1);
+  clock.advance(10_000);
+  await drain();
+  assert.equal(lookups, 2);
+  assert.equal((await app.settings()).ownerAlerts?.failed, 1);
+});
+
+test("an owner's retry releases an existing ntfy rate-limit pause", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  let sends = 0;
+  const app = ntfyAppFixture(t, conn, clock, async (_input, init) => {
+    sends++;
+    if (sends === 1) return new Response(null, { status: 429, headers: { "Retry-After": "1000000000" } });
+    return Response.json({ event: "message", id: "accepted", tags: [new Headers(init?.headers).get("tags")] });
+  });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  clock.advance(5_000);
+  await drain();
+  const wait = (await app.now()).needs.find(({ summary }) => summary.includes("notification could not be delivered"))!;
+  assert.equal(wait.options.find(({ id }) => id === "retry_delivery")?.label, "Retry delivery");
+  assert.equal((await app.decide(wait.id, "retry_delivery")).statusCode, 202);
+  await drain();
+  assert.equal(sends, 2);
+  assert.equal((await app.settings()).ownerAlerts?.sent, 1);
+});
+
+test("an unreadable ntfy token fails before any request and offers plain retry", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  let sends = 0;
+  const app = ntfyAppFixture(t, conn, clock, async () => {
+    sends++;
+    return new Response(null, { status: 500 });
+  });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  db.run(conn, "UPDATE secret SET key_version = 2");
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  assert.equal(sends, 0);
+  const health = (await app.settings()).ownerAlerts;
+  assert.equal(health?.failed, 1);
+  assert.match(health?.text ?? "", /token unreadable/i);
+  const wait = (await app.now()).needs.find(({ summary }) => /token unreadable/i.test(summary))!;
+  assert.equal(wait.options.find(({ id }) => id === "retry_delivery")?.label, "Retry delivery");
+  assert.ok(!wait.options.some(({ id }) => id === "retry_alert_possible_duplicate"));
+});
+
+test("an authoritative ntfy cache miss permits a retry after the request settles", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  const operations: string[] = [];
+  const app = ntfyAppFixture(t, conn, clock, async (_input, init) => {
+    if (init?.method !== "POST") {
+      operations.push("lookup");
+      return new Response("");
+    }
+    operations.push("publish");
+    if (operations.length === 1) return new Response(null, { status: 504 });
+    return Response.json({ event: "message", id: "accepted", tags: [new Headers(init.headers).get("tags")] });
+  }, { authoritativeCache: true });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  clock.advance(5_000);
+  await drain();
+  assert.deepEqual(operations, ["publish", "lookup"]);
+  clock.advance(54_999);
+  await drain();
+  assert.deepEqual(operations, ["publish", "lookup"]);
+  clock.advance(1);
+  await drain();
+  assert.deepEqual(operations, ["publish", "lookup", "lookup"]);
+  clock.advance(10);
+  await drain();
+  assert.deepEqual(operations, ["publish", "lookup", "lookup", "publish"]);
+  assert.equal((await app.settings()).ownerAlerts?.sent, 1);
+});
+
+test("ntfy continues paced recovery after four pre-send refusals", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  let down = true;
+  let connects = 0;
+  let published = 0;
+  const app = ntfyAppFixture(t, conn, clock, async (_input, init) => {
+    connects++;
+    if (down) throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
+    published++;
+    return Response.json({ event: "message", id: "accepted", tags: [new Headers(init?.headers).get("tags")] });
+  });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  for (let i = 0; i < 3; i++) {
+    clock.advance(5_000);
+    await drain();
+  }
+  assert.equal(connects, 4);
+  assert.equal((await app.settings()).ownerAlerts?.retrying, 1);
+  await app.stop();
+  await app.start();
+  down = false;
+  clock.advance(299_999);
+  await drain();
+  assert.equal(connects, 4);
+  clock.advance(1);
+  await drain();
+  assert.equal(connects, 5);
+  assert.equal(published, 1);
+  assert.equal((await app.settings()).ownerAlerts?.sent, 1);
+});
+
+test("an exhausted ntfy pre-send recovery ends after 24 hours with plain retry", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  let connects = 0;
+  const app = ntfyAppFixture(t, conn, clock, async () => {
+    connects++;
+    throw new TypeError("fetch failed", { cause: { code: "ENOTFOUND" } });
+  });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  for (let i = 0; i < 3; i++) {
+    clock.advance(5_000);
+    await drain();
+  }
+  assert.equal(connects, 4);
+  clock.advance(24 * 60 * 60_000);
+  await drain();
+  assert.equal(connects, 4);
+  assert.equal((await app.settings()).ownerAlerts?.failed, 1);
+  const wait = (await app.now()).needs.find(({ summary }) => summary.includes("notification could not be delivered"))!;
+  assert.equal(wait.options.find(({ id }) => id === "retry_delivery")?.label, "Retry delivery");
+  assert.ok(!wait.options.some(({ id }) => id === "retry_alert_possible_duplicate"));
+});
+
+test("a healthy ntfy backlog above the ten-minute pacing capacity has no delivery warnings", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  const { batchId, card } = fixture(conn, clock);
+  const project_id = db.getBatch(conn, batchId)!.project_id;
+  for (let i = 2; i <= 123; i++) {
+    const batch = db.insertBatch(conn, { project_id, name: `Batch ${i}` }, clock.now());
+    db.addCardToBatch(conn, { batch_id: batch, card_id: card(i), position: 0 }, clock.now());
+  }
+  let published = 0;
+  const app = ntfyAppFixture(t, conn, clock, async (_input, init) => {
+    if (new Headers(init?.headers).get("title") === "Needs you") published++;
+    return Response.json({ event: "message", id: "accepted", tags: [new Headers(init?.headers).get("tags")] });
+  }, { productionDeadlines: true });
+  await app.start();
+  clock.advance(600_000);
+  await drain();
+  assert.equal((await app.settings()).ownerAlerts?.pending, 123);
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  for (let i = 0; i < 120; i++) {
+    clock.advance(5_000);
+    await drain();
+  }
+  assert.equal(published, 121);
+  assert.ok(!(await app.now()).needs.some(({ summary }) => summary.includes("notification could not be delivered")));
+  for (let i = 0; i < 2; i++) {
+    clock.advance(5_000);
+    await drain();
+  }
+  assert.equal(published, 123);
+  assert.equal((await app.settings()).ownerAlerts?.overdue, 0);
+});
+
+test("a cache miss offers explicit owner retry and never automatically republishes", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  const sends: string[] = [];
+  let lookupCount = 0;
+  let finishLookup!: (response: Response) => void;
+  const app = ntfyAppFixture(t, conn, clock, async (_input, init) => {
+    if (init?.method !== "POST") {
+      if (lookupCount++ === 0) return new Response("");
+      return new Promise((resolve) => { finishLookup = resolve; });
+    }
+    const tag = new Headers(init.headers).get("tags")!;
+    sends.push(tag);
+    if (sends.length === 1) throw new TypeError("lost response", { cause: { code: "ECONNRESET" } });
+    return Response.json({ event: "message", id: "accepted", tags: [tag] });
+  });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  clock.advance(5_000);
+  await drain();
+  const wait = (await app.now()).needs.find(({ summary }) => summary.includes("could not be confirmed"))!;
+  const retry = wait.options.find(({ id }) => id === "retry_alert_possible_duplicate")!;
+  assert.equal(retry.label, "Retry alert (may send twice)");
+  assert.equal(retry.recommended, false);
+  assert.equal(sends.length, 1);
+  assert.equal((await app.decide(wait.id, "check_delivery")).statusCode, 202);
+  await drain();
+  clock.advance(30);
+  await drain();
+  const secondWait = (await app.now()).needs.find(({ summary }) => summary.includes("could not be confirmed"))!;
+  assert.equal((await app.decide(secondWait.id, retry.id)).statusCode, 202);
+  finishLookup(new Response(null, { status: 429, headers: { "Retry-After": "30" } }));
+  await drain();
+  clock.advance(29_999);
+  await drain();
+  assert.equal(sends.length, 1, "a rate limit still holds the lane after an owner decision during lookup");
+  clock.advance(1);
+  await drain();
+  assert.deepEqual(sends, [sends[0], sends[0]]);
+  assert.equal((await app.settings()).ownerAlerts?.sent, 1);
+});
+
+test("ntfy paces opt-in backlog and holds the alert lane through a persisted Retry-After", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  const { batchId, card } = fixture(conn, clock);
+  const other = db.insertBatch(conn, { project_id: db.getBatch(conn, batchId)!.project_id, name: "Second batch" }, clock.now());
+  db.addCardToBatch(conn, { batch_id: other, card_id: card(2), position: 0 }, clock.now());
+  const posts: { at: number; tag: string }[] = [];
+  const app = ntfyAppFixture(t, conn, clock, async (_input, init) => {
+    assert.equal(init?.method, "POST");
+    const tag = new Headers(init?.headers).get("tags")!;
+    posts.push({ at: clock.now(), tag });
+    if (posts.length === 1) return new Response(null, { status: 429, headers: { "Retry-After": "30" } });
+    return Response.json({ event: "message", id: "accepted", tags: [tag] });
+  });
+  await app.start();
+  clock.advance(30);
+  await drain();
+  clock.advance(50_000);
+  await drain();
+  assert.equal((await app.setKey("fixture")).statusCode, 202);
+  const enablingAt = clock.now();
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  assert.equal(posts.length, 1);
+  assert.equal((await app.settings()).ownerAlerts?.overdue, 0, "old queue age does not carry into opt-in");
+  const firstAction = db.listOutboxInState(conn, "pending").find(({ last_error }) => last_error === "alert_rate_limited")!;
+  assert.equal(firstAction.attempts, 0);
+  await app.stop();
+  clock.advance(-100);
+  await app.start();
+  clock.advance(30_099);
+  await drain();
+  assert.equal(posts.length, 1, "the entire lane waits through restart and a backward clock jump");
+  clock.advance(1);
+  await drain();
+  assert.deepEqual(posts.map(({ at }) => at), [enablingAt, enablingAt + 30_000]);
+  assert.equal(posts[1]?.tag, posts[0]?.tag);
+  clock.advance(4_999);
+  await drain();
+  assert.equal(posts.length, 2);
+  clock.advance(1);
+  await drain();
+  assert.equal(posts[2]?.at, enablingAt + 35_000);
+  assert.notEqual(posts[2]?.tag, posts[0]?.tag);
+});
+
+test("changing the ntfy server or topic requires its own credential and opt-in", async (t) => {
+  const conn = db.openDatabase(":memory:");
+  const clock = new FakeClock();
+  fixture(conn, clock);
+  const calls: { url: string; auth: string | null }[] = [];
+  const app = ntfyAppFixture(t, conn, clock, async (input, init) => {
+    const headers = new Headers(init?.headers);
+    calls.push({ url: String(input), auth: headers.get("authorization") });
+    return Response.json({ event: "message", id: "accepted", tags: [headers.get("tags")] });
+  });
+  await app.start();
+  assert.equal((await app.setKey("bad\u0085token")).statusCode, 422);
+  assert.equal((await app.setKey("bad\u2603token")).statusCode, 422);
+  assert.equal((await app.setKey("original")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  clock.advance(30);
+  await drain();
+  assert.deepEqual(calls, [{ url: app.endpoint, auth: "Bearer original" }]);
+  clock.advance(30);
+  await drain();
+  const topicChange = new URL("/new-topic", app.endpoint);
+  const originChange = new URL(app.endpoint);
+  originChange.port = "4318";
+  for (const destination of [topicChange.href, originChange.href]) {
+    await app.start(destination);
+    const connection = await app.settings();
+    assert.equal(connection.keys[0]?.set, false);
+    assert.equal(connection.ownerAlerts?.enabled, false);
+    assert.equal((await app.enable()).statusCode, 409);
+  }
+  await app.start("");
+  assert.match((await app.settings()).ownerAlerts?.text ?? "", /HTTPS URL/);
+  assert.equal(calls.length, 1, "the old credential goes only to its original destination");
+  await app.start(originChange.href);
+  assert.equal((await app.setKey("new-destination")).statusCode, 202);
+  assert.equal((await app.enable()).statusCode, 202);
+  await drain();
+  assert.deepEqual(calls[1], { url: originChange.href, auth: "Bearer new-destination" });
+});
 
 function startBatch(loop: EngineLoop, batchId: number) {
   assert.equal(loop.accept({ type: "BatchCommand", batch_id: batchId, command: "start" }).reason, "applied");
@@ -1278,13 +1993,10 @@ test("a reserved run that expires before the sender can take it is never deliver
   const conn = db.openDatabase(":memory:", { now: clock.now });
   const { batchId, first } = fixture(conn, clock);
   const runtime = new FakeRuntime();
-  const notifier: Notifier = {
-    send: () => new Promise((resolve) => { unblock = resolve; }),
-    lookup: async () => ({ state: "not_found" }),
-  };
-  let unblock!: (result: Delivery) => void;
-  const { loop, errors } = setup(conn, clock, runtime, { notifier });
-  enqueueTestAlert(conn, batchId, clock.now());
+  let unblock!: () => void;
+  const { loop, errors, taskSource } = setup(conn, clock, runtime);
+  taskSource.postComment = () => new Promise((resolve) => { unblock = resolve; });
+  loop.enqueueStatus(first, "blocking", { kind: "comment", body: "Still working" });
   startBatch(loop, batchId);
   await drain();
   const reserved = db.getOpenRun(conn, first)!;
@@ -1293,7 +2005,7 @@ test("a reserved run that expires before the sender can take it is never deliver
   clock.advance(30);
   await drain();
   assert.equal(db.getRun(conn, reserved.id)?.error_class, "not_sent");
-  unblock(sent(undefined));
+  unblock();
   await drain();
   const retried = running(conn, first);
   assert.notEqual(retried.id, reserved.id);
@@ -1364,7 +2076,9 @@ test("hung port calls time out, and shutdown aborts calls that ignore the signal
   startBatch(loop, batchId);
   await drain();
   const run = db.getOpenRun(conn, first)!;
-  enqueueTestAlert(conn, batchId, clock.now());
+  const batch = db.getBatch(conn, batchId)!;
+  const otherBatch = db.insertBatch(conn, { project_id: batch.project_id, name: "Other batch" }, clock.now());
+  enqueueTestAlert(conn, otherBatch, clock.now());
   loop.wake();
   clock.advance(5);
   await drain();
@@ -3279,8 +3993,8 @@ test("retrying a failed delivery starts a fresh interval before another entry or
       const fail = async () => { sends++; throw new GitHubRequestError(403); };
       taskSource.postComment = fail;
       taskSource.setLabel = fail;
-      notifier.send = async ({ need_id }) => {
-        notifications.push(need_id);
+      notifier.send = async ({ need_id, title }) => {
+        if (title === "Needs you") notifications.push(need_id);
         if (need_id !== targetNeed) return sent(undefined);
         sends++;
         return { state: "refused", error_class: "permanent" };

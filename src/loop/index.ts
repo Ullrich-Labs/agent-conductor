@@ -13,6 +13,9 @@ import { callPort, type PortCall } from "./call.ts";
 import { GateMergeLoop } from "./gate-merge.ts";
 import { applyFact, applyTaskFact } from "./facts.ts";
 import { enqueueTaskStatus, Outbox, type Checkpoint, type OutboxOptions, type TaskStatus } from "./outbox.ts";
+import {
+  alertLaneReadyAt, alertsEnabledSince, monitorAlertAging, monitorAlertLookupRecovery, openAlertedNeed, retirePendingAlerts,
+} from "./owner-alerts.ts";
 import type { Clock, CorePipelinePorts, Notifier, TaskSource } from "./ports.ts";
 import { observedStatus, RunRuntime, type RuntimeProvider } from "./runtime.ts";
 import { buildSchedule, trackedBatchDependencyWaits } from "./view.ts";
@@ -26,7 +29,7 @@ export class LoopLeaseBusy extends Error {
   constructor() { super("This database already has a running engine loop"); }
 }
 
-const LANES = ["cancel", "delivery"] as const;
+const LANES = ["cancel", "delivery", "alert"] as const;
 const MAX_REPORT_ATTEMPTS = 4;
 
 class LoopLeaseLost extends Error {
@@ -81,7 +84,7 @@ export class EngineLoop {
   #scheduleRetryAt = 0;
   #failedDeadlines = new Map<number, { deadline: number; retryAt: number }>();
   #lanes: Record<db.OutboxLane, { pending?: Promise<void>; retryAt: number }> = {
-    cancel: { retryAt: 0 }, delivery: { retryAt: 0 },
+    cancel: { retryAt: 0 }, delivery: { retryAt: 0 }, alert: { retryAt: 0 },
   };
   #active = false;
   #queued = false;
@@ -113,6 +116,7 @@ export class EngineLoop {
       ...options,
       call: this.#call,
       runtime: this.#runtime,
+      wake: () => this.wake(),
       triageEnabled: (projectId) => this.policyFor(projectId).gate_triage === true,
       consumeReport: (run, at, ref) => this.#consumeReport(run, at, ref),
       assertOwner: () => this.#assertOwner(),
@@ -269,6 +273,8 @@ export class EngineLoop {
     const at = this.#clock.now();
     try {
       this.#heartbeat(at);
+      const enabledSince = alertsEnabledSince(this.#options.notifier);
+      let nextAlert = Infinity;
       if (at >= this.#scheduleRetryAt) {
         try {
           const { views, result, pipelineBatches } = this.#schedule(at);
@@ -276,9 +282,14 @@ export class EngineLoop {
           db.transaction(this.#db, () => {
             this.#assertOwner();
             monitorSchedule(this.#db, at, views, result, this.policyFor);
-            monitorOutbox(this.#db, at, this.policyFor, this.#options.notifier !== undefined);
             monitorIntegrations(this.#db, at);
             monitorSettingsWaits(this.#db, at);
+            retirePendingAlerts(this.#db);
+            if (enabledSince !== null) {
+              nextAlert = monitorAlertAging(this.#db, at, this.policyFor);
+              if (this.#lanes.alert.pending === undefined) nextAlert = Math.min(nextAlert, monitorAlertLookupRecovery(this.#db, at));
+            }
+            monitorOutbox(this.#db, at, this.policyFor, enabledSince);
           });
           this.#scheduleRetryAt = 0;
         } catch (error) {
@@ -297,7 +308,10 @@ export class EngineLoop {
           });
       }
 
-      for (const lane of LANES) this.#startSender(lane, at);
+      const alertReadyAt = alertLaneReadyAt(this.#db, this.#options.notifier);
+      for (const lane of LANES) {
+        if (lane !== "alert" || (enabledSince !== null && alertReadyAt <= at)) this.#startSender(lane, at);
+      }
       const open = db.listOpenRuns(this.#db);
       const publication = db.listPublicationDeadlines(this.#db);
       const openIds = new Set([...open.map((run) => run.id), ...publication.map((wait) => wait.run_id)]);
@@ -307,14 +321,16 @@ export class EngineLoop {
         ...publication.map((wait) => this.#deadlineRetryAt(wait.run_id, wait.deadline_at)),
       );
       const nextSend = Math.min(...LANES.map((lane) => {
+        if (lane === "alert" && enabledSince === null) return Infinity;
         const { pending, retryAt } = this.#lanes[lane];
         if (pending !== undefined) return Infinity;
         const nextAction = db.nextOutboxTime(this.#db, at, lane, this.#options.reviewPublication !== undefined);
-        return Math.max(retryAt, nextAction ?? (retryAt || Infinity));
+        return Math.max(retryAt, nextAction ?? (retryAt || Infinity), lane === "alert" ? alertReadyAt : 0);
       }));
       const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
       const nextReport = Math.min(...this.#reportRetries.values());
-      const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport, nextWaitDeadline(this.#db)), nextSafety, nextSend, this.#renewAt, this.#scheduleRetryAt || this.#pipeline.nextWake());
+      const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport, nextWaitDeadline(this.#db), nextAlert),
+        nextSafety, nextSend, this.#renewAt, this.#scheduleRetryAt || this.#pipeline.nextWake());
       if (this.#active && Number.isFinite(next)) this.#arm(next);
     } catch (error) {
       this.#reportError(error);
@@ -613,11 +629,8 @@ export class EngineLoop {
       data: { host_id: host.id, warning } });
     const reason = warning === "identity_changed" ? `${host.name} answered with a different runtime identity.`
       : `${host.name} could not find multiple known threads. Worker termination is unconfirmed.`;
-    const id = db.openNeedsOwner(this.#db, { card_id: run.card_id, run_id: run.id, kind: "host_unhealthy", reason,
+    openAlertedNeed(this.#db, { card_id: run.card_id, run_id: run.id, kind: "host_unhealthy", reason,
       cause_event_id: cause, options: ["change_settings"] }, at);
-    const marker = db.alertDedupeKey(id);
-    db.enqueueOutbox(this.#db, { kind: "alert", dedupe_key: marker, payload: { needs_owner_id: id },
-      card_id: run.card_id }, at);
   }
 
   async #checkIntegration(key: string, reason: string, timeout: number, read: () => Promise<boolean>): Promise<void> {

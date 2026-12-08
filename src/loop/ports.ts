@@ -22,14 +22,28 @@ export interface Alert {
   card_id: number | null;
   batch_id: number | null;
   kind: string;
-  reason: string;
+  title: string;
+  card_name: string | null;
+  path: string;
 }
 
 export interface Notifier {
-  send(alert: Alert, key: string, signal?: AbortSignal): Promise<Delivery>;
+  enabledSince?(): number | null;
+  destination?: string;
+  minPublishIntervalMs?: number;
+  send(alert: Alert, key: string, signal?: AbortSignal): Promise<AlertDelivery>;
   /** Look up this exact alert. Absence must mean the previous request cannot still deliver it. */
-  lookup(key: string, signal?: AbortSignal): Promise<Lookup>;
+  lookup(key: string, signal?: AbortSignal, attempt?: AlertAttempt): Promise<AlertLookup>;
 }
+
+export type AlertAttempt = { at: number; destination: string | null };
+export type AlertPreSendRefusal = { state: "refused"; error_class: "transient"; beforeSend: true };
+export type AlertLookupDeferred = { state: "deferred"; reason: "alert_cache_settling"; until: number };
+export type AlertRateLimit = { state: "rate_limited"; retryAt: number };
+export type AlertLookupUnavailable = { state: "unavailable" };
+export type AlertDelivery = Delivery | AlertPreSendRefusal | AlertRateLimit |
+  { state: "refused"; error_class: "permanent"; detail: "alert_token_unreadable" };
+export type AlertLookup = Lookup | AlertRateLimit | AlertLookupDeferred | AlertLookupUnavailable;
 
 import type { GateAttempt, GateResult, MergeCandidate, MergeResult, PullHeadObservation, PullRequestState } from "../engine/gate.ts";
 

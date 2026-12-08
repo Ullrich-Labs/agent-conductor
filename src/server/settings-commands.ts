@@ -2,13 +2,16 @@ import { randomUUID } from "node:crypto";
 import type { createKeyStore, RequestContext } from "../auth/index.ts";
 import {
   addHostWithSlots, editHostSlots, editProject, enqueueOutbox, getHost, getOutbox, getProject, getSecretRevision, getSettingValue, insertProject,
-  listActiveSlots, listHosts, listOpenLeases, listProjects, moveOutbox, recordAudit, recordEvent, run, setHostEnabled,
+  listActiveSlots, listHosts, listOpenLeases, listProjects, moveOutbox, recordAudit, recordEvent, run, setHostEnabled, setSetting,
   setHostRuntimeHealth, writeSettingValue, type Db,
 } from "../db/index.ts";
 import { SLOT_ROLES, ROLE_COMMANDS, ROLE_DENIED, type Choices, type CommandName, type RulesDefaults, type SlotRole } from "../settings/contract.ts";
 import { projectName } from "../settings/projection.ts";
 import { CommandRefusal, isId, refuse } from "./command-error.ts";
-import { CONNECTIONS, projectRulesKey, readSettingsTests, TEST_TIMEOUT_MS, type TestOutcome, type TestRequest } from "./settings-data.ts";
+import { CONNECTIONS, NTFY_CONNECTION, projectRulesKey, readSettingsTests, TEST_TIMEOUT_MS, type TestOutcome, type TestRequest } from "./settings-data.ts";
+import { OWNER_ALERTS_ENABLED } from "../loop/owner-alerts.ts";
+import { validNtfyToken } from "./ntfy.ts";
+import { NO_ALERTS, type AlertAvailability } from "./owner-alert-health.ts";
 
 type Body = Record<string, unknown>;
 const COMMAND_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -98,13 +101,14 @@ function availableProjectName(repo: string, used: ReadonlySet<string>): string {
   return `${repo} (${suffix})`;
 }
 
-function startTest(db: Db, body: Body, at: number, commandId: string | undefined, pairing?: TestRequest["pairing"]): void {
+function startTest(db: Db, body: Body, at: number, commandId: string | undefined,
+  pairing?: TestRequest["pairing"], alertChannel?: AlertAvailability["channel"]): void {
   const { target, id } = body;
   let keyRevision: number | null = null;
   if (target === "connection") {
     const connection = CONNECTIONS.find((c) => c.id === id);
     if (!connection) refuse(400, "No connection with that id.");
-    const revision = getSecretRevision(db, connection.secretName);
+    const revision = getSecretRevision(db, alertChannel?.secretName ?? connection.secretName);
     if (revision === undefined) refuse(409, "Add the key first.");
     keyRevision = revision;
   } else if (target === "project") {
@@ -114,9 +118,11 @@ function startTest(db: Db, body: Body, at: number, commandId: string | undefined
   } else {
     refuse(400, "Choose a target to test.", "target");
   }
-  const latest = readSettingsTests(db)(target, id as string | number)?.latest;
+  const latest = readSettingsTests(db)(target, id as string | number, alertChannel?.destination)?.latest;
   if (latest && latest.sent_at === null) refuse(409, "A test is running.");
-  const request: TestRequest = { target, id: id as string | number, keyRevision, commandId, ...(pairing && { pairing }) };
+  const request: TestRequest = { target, id: id as string | number, keyRevision, commandId, ...(pairing && { pairing }),
+    ...(alertChannel && { notify: false, alertDestination: alertChannel.destination }),
+  };
   enqueueOutbox(db, { kind: "settings_test", dedupe_key: `settings-test:${randomUUID()}`, payload: request }, at);
 }
 
@@ -139,7 +145,7 @@ export function settingsCommand(db: Db, context: RequestContext, body: Body, cur
   projects: { id: number; rules: RulesDefaults }[];
 }, choices: Choices, keyStore: ReturnType<typeof createKeyStore> | undefined, at: number,
 commandId: string | undefined, hostChanged?: (id: number, enabled: boolean) => void,
-pairing?: { scope(hostId: number): string | undefined; issuer: string }): CommandRefusal | void {
+pairing?: { scope(hostId: number): string | undefined; issuer: string }, alertAvailability = NO_ALERTS): CommandRefusal | void {
   const actor = context.require("viewer");
   const name = body.command as CommandName;
   if (typeof name !== "string" || !COMMAND_NAMES.has(name)) refuse(400, "Unknown command.");
@@ -148,7 +154,30 @@ pairing?: { scope(hostId: number): string | undefined; issuer: string }): Comman
   }
   const by = actor.userId;
   switch (name) {
-    case "test": startTest(db, body, at, commandId); return;
+    case "test":
+      if (body.target === "connection" && body.id === NTFY_CONNECTION.id) {
+        context.require("admin");
+        if (!alertAvailability.canTest || !alertAvailability.channel) refuse(409, "Configure the private ntfy topic first.");
+        startTest(db, body, at, commandId, undefined, alertAvailability.channel);
+        return;
+      }
+      startTest(db, body, at, commandId);
+      return;
+    case "alerts.set_enabled": {
+      const on = enabled(body);
+      const channel = alertAvailability.channel;
+      if (!alertAvailability.canEnable || !channel) refuse(409, "Configure ntfy, the key store and the engine first.");
+      if (on === alertAvailability.enabled()) refuse(409, NOTHING);
+      if (on && getSecretRevision(db, channel.secretName) === undefined) refuse(409, "Add the access token first.");
+      setSetting(db, OWNER_ALERTS_ENABLED, on ? channel.destination : null, at, by);
+      if (on) {
+        // Give earlier definitive refusals a fresh delivery window on opt-in.
+        run(db, `UPDATE outbox SET state = 'pending', attempts = 0, next_attempt_at = :at, last_error = NULL,
+            payload = json_remove(payload, '$.recoveryStartedAt')
+          WHERE kind = 'alert' AND state = 'failed' AND last_error IN ('permanent', 'alert_refused', 'alert_unreachable', 'alert_token_unreadable')`, { at });
+      }
+      return;
+    }
     case "server.pair": {
       const host = isId(body.id) ? getHost(db, body.id) : undefined;
       if (!host) refuse(400, "No server with that id.");
@@ -163,13 +192,20 @@ pairing?: { scope(hostId: number): string | undefined; issuer: string }): Comman
     case "key.replace": {
       const connection = CONNECTIONS.find((c) => c.id === body.connectionId && body.key === "token");
       if (!connection) refuse(400, "No such key.");
+      const alertChannel = connection.id === NTFY_CONNECTION.id ? alertAvailability.channel : undefined;
+      if (connection.id === NTFY_CONNECTION.id && !alertChannel) refuse(409, "Configure the private ntfy topic first.");
       const value = string(body, "value");
       if (!value.length || [...value].length > 4000 || /[\r\n\u2028\u2029]/u.test(value)) {
         refuse(422, "The key must be one line of 1 to 4,000 characters.", "value");
       }
+      if (alertChannel && !validNtfyToken(value)) {
+        refuse(422, "Enter a Latin-1 access token without control characters or surrounding whitespace.", "value");
+      }
       if (commandId === value) refuse(400, "Choose a separate command id.", "commandId");
       if (!keyStore) refuse(409, "Configure the master key before replacing a key.");
-      if (keyStore.replace(context, connection.secretName, value) !== "stored") throw new Error("Configured key could not be stored.");
+      if (keyStore.replace(context, alertChannel?.secretName ?? connection.secretName, value) !== "stored") {
+        throw new Error("Configured key could not be stored.");
+      }
       return;
     }
     case "project.add": {

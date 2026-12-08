@@ -16,6 +16,9 @@ export type KeyTest = (key: Uint8Array) => boolean | Promise<boolean>;
 export type KeyProbe = (key: Uint8Array) => CheckOutcome | Promise<CheckOutcome>;
 type KeyTestResult = "passed" | "failed" | "unset" | "unknown" | "busy";
 
+/** The stored credential could not be decrypted and its consumer was never called. */
+export class StoredKeyUnreadable extends Error {}
+
 /** Load the versioned master key ring from the startup environment. */
 export function loadMasterKeys(env: NodeJS.ProcessEnv = process.env): MasterKeys {
   const current = Number(env.APP_SECRET_KEY_VERSION);
@@ -86,7 +89,12 @@ export function createKeyStore(db: Db, master: MasterKeys, tests: ReadonlyMap<st
     if (!tests.has(name)) return;
     const row = readSecretForUse(db, name);
     if (row === undefined) return;
-    const plaintext = decrypt(row);
+    let plaintext: Buffer;
+    try {
+      plaintext = decrypt(row);
+    } catch {
+      throw new StoredKeyUnreadable("Key unavailable.");
+    }
     try {
       return use(plaintext);
     } finally {

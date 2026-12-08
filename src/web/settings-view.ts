@@ -38,6 +38,7 @@ export function formKey(form: Form): string {
 export const pendingKey = {
   test: (target: string, id: string | number) => `test:${target}:${id}`,
   enable: (id: number) => `enable:${id}`,
+  alerts: "owner-alerts-enable",
   form: formKey,
 };
 
@@ -270,16 +271,21 @@ function renderConnection(m: SettingsModel, s: SettingsSnapshot, c: ConnectionVi
     return button(m, replace, label, { act: "open", form: formKey(form) }, null, `${label} for ${c.name}`);
   }).join("");
   const testKey = pendingKey.test("connection", c.id);
+  const alerts = c.ownerAlerts;
+  const toggleAlerts = alerts && button(m, cmd(c.commands, "alerts.set_enabled"),
+    alerts.enabled ? "Turn off delivery" : "Turn on delivery",
+    { act: "alerts-enable", enabled: String(!alerts.enabled) }, pendingKey.alerts);
   const forms = c.keys.filter((k) => isOpen(m, { kind: "key", connectionId: c.id, key: k.name })).map((k) => keyForm(m, c, k)).join("");
   return `<li class="conn" data-connection="${attr(c.id)}">
   <div class="main">
     <div class="n"><span class="clip">${h(c.name)}</span> ${badge(CONNECTION_STATE[c.state])}</div>
-    ${clipped(c.line)}
+    ${clipped(alerts?.text ?? c.line)}
+    ${alerts?.lastSentAt != null ? `<div class="d">Last delivery ${dateTime(alerts.lastSentAt, tz)}</div>` : ""}
     <div class="d">${keys}</div>
     ${testLine(m, tz, c.test)}
   </div>
-  <div class="acts">${button(m, cmd(c.commands, "test"), "Test", { act: "test", target: "connection", id: c.id }, testKey, `Test ${c.name}`)}${keyButtons}</div>
-  ${failedText(m, testKey)}${reasons(s, c.commands)}
+  <div class="acts">${button(m, cmd(c.commands, "test"), "Test", { act: "test", target: "connection", id: c.id }, testKey, `Test ${c.name}`)}${keyButtons}${toggleAlerts || ""}</div>
+  ${failedText(m, testKey)}${alerts ? failedText(m, pendingKey.alerts) : ""}${reasons(s, c.commands)}
   ${forms}
 </li>`;
 }

@@ -10,9 +10,13 @@ import { GitHubCredentialUnavailable, GitHubRateLimitError, GitHubRequestError, 
 import type { ApprovalPublication, PullRequestReviewer } from "../task-source/source.ts";
 import { RuntimeError, type RuntimeRun, type RuntimeStart } from "../runtime/runtime.ts";
 import { observedStatus, runtimeHandle, type RunRuntime } from "./runtime.ts";
+import {
+  ALERT_RECOVERY_INTERVAL_MS, alertRecoveryEndsAt, alertsEnabledSince, lastAlertAttempt, pauseAlertLane,
+  recordAlertAttempt, startAlertLookupRecovery,
+} from "./owner-alerts.ts";
 import { reviewSummary } from "./review-publication.ts";
 import type {
-  Clock, Delivery, Lookup, Notifier, TaskSource,
+  AlertDelivery, AlertLookupUnavailable, AlertRateLimit, Clock, Delivery, Lookup, Notifier, TaskSource,
 } from "./ports.ts";
 
 export type Checkpoint =
@@ -24,6 +28,7 @@ export interface OutboxOptions {
   call: PortCall;
   assertOwner(): void;
   runtime: RunRuntime;
+  wake(): void;
   triageEnabled(projectId: number): boolean;
   notifier?: Notifier;
   taskSource?: TaskSource;
@@ -53,11 +58,12 @@ export type TaskStatus =
   | { kind: "comment"; body: string }
   | { kind: "label"; label: string; present: boolean };
 
-type DeliveryResult = (Delivery<string | void> & { detail?: string })
+type DeliveryResult = (Delivery<string | void> & { detail?: string }) | (AlertDelivery & { detail?: string })
   | (Extract<ApprovalPublication, { state: "skipped" }> & { observationSequence?: number })
-  | { state: "deferred"; reason: string; until?: number };
+  | { state: "deferred"; reason: string; until?: number }
+  | { state: "cancelled" };
 type Refusal = Extract<Delivery<string | void>, { state: "refused" }>["error_class"];
-type LookupResult = Lookup<RuntimeRun | void> | { state: "not_found"; refusal: Refusal }
+type LookupResult = Lookup<RuntimeRun | void> | AlertLookupUnavailable | AlertRateLimit | { state: "not_found"; refusal: Refusal }
   | { state: "deferred"; reason: string; until?: number };
 
 function isReviewPublication(kind: db.OutboxKind): boolean {
@@ -197,7 +203,7 @@ function isStart(action: Action): action is StartAction {
 }
 
 function stillNeeded(run: db.RunRow | undefined, action: Action): boolean {
-  if (action.kind === "alert" && action.need.kind === "task_issue_access") {
+  if (action.kind === "alert") {
     return action.need.resolved_at === null && action.need.acknowledged_at === null;
   }
   if (isStart(action)) return run?.state === "reserved";
@@ -306,9 +312,13 @@ export class Outbox {
       })) return;
       const run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
       const action = readAction(conn, row, run);
-      if (action === null || attempts > this.#options.maxAttempts) {
+      const recoveringAlert = action?.kind === "alert" &&
+        (current.last_error === "alert_unreachable" || current.last_error === "alert_rate_limited" || current.last_error === "alert_disabled") &&
+        at <= alertRecoveryEndsAt(current);
+      if (action === null || (attempts > this.#options.maxAttempts && !recoveringAlert)) {
         db.moveOutbox(conn, row.id, "sending", "failed", {
-          attempts: current.attempts, last_error: action === null ? "unsupported_action" : "attempts_used",
+          attempts: current.attempts, last_error: action === null ? "unsupported_action"
+            : current.last_error === "alert_unreachable" ? current.last_error : "attempts_used",
         });
         if (action?.kind === "cancel" && stillNeeded(run, action)) this.#escalate(row, "cancel", at);
         return;
@@ -352,13 +362,23 @@ export class Outbox {
       if (unclear) {
         db.moveOutbox(conn, row.id, "sending", "unknown", { next_attempt_at: at, last_error: "delivery_unclear" });
       } else if (result.state === "refused") {
+        const reason = "beforeSend" in result ? "alert_unreachable"
+          : claim.action.kind === "alert" && result.error_class === "permanent" ? "alert_refused" : result.error_class;
         this.#retry(row, "sending", at, claim.attempts, isStart(claim.action) || result.error_class !== "transient",
-          result.detail ?? result.error_class);
+          result.detail ?? reason);
+      } else if (result.state === "rate_limited") {
+        const until = this.#deferredUntil(at, result.retryAt);
+        pauseAlertLane(conn, this.#options.notifier!, until, at, "provider");
+        db.moveOutbox(conn, row.id, "sending", "pending", {
+          attempts: claim.attempts - 1, next_attempt_at: until, last_error: "alert_rate_limited",
+        });
       } else if (result.state === "deferred") {
         db.moveOutbox(conn, row.id, "sending", "pending", {
           attempts: claim.attempts - 1, next_attempt_at: this.#deferredUntil(at, result.until),
           last_error: result.reason,
         });
+      } else if (result.state === "cancelled") {
+        db.moveOutbox(conn, row.id, "sending", "cancelled", { attempts: claim.attempts - 1 });
       } else if (result.state === "skipped" && claim.action.kind === "review_approval") {
         const { pull, observationSequence } = result;
         const card = this.#currentApprovalCard(claim.action);
@@ -417,9 +437,26 @@ export class Outbox {
           await runtime.cancel(action.run);
           break;
         case "alert": {
-          if (notifier === undefined) return { state: "refused", error_class: "permanent" };
-          const { id: need_id, card_id, batch_id, kind, reason } = action.need;
-          return await call((signal) => notifier.send({ need_id, card_id, batch_id, kind, reason }, marker, signal));
+          return await call((signal): Promise<DeliveryResult> => {
+            const current = db.getNeedsOwner(this.#options.db, action.need.id);
+            if (!current || !stillNeeded(undefined, { ...action, need: current })) return Promise.resolve({ state: "cancelled" });
+            if (!notifier || alertsEnabledSince(notifier) === null) return Promise.resolve({ state: "deferred", reason: "alert_disabled" });
+            const at = this.#options.clock.now();
+            const recorded = this.#write(() => {
+              if (!recordAlertAttempt(this.#options.db, row.id, at, notifier.destination)) return false;
+              if (notifier.minPublishIntervalMs) pauseAlertLane(this.#options.db, notifier, at + notifier.minPublishIntervalMs, at);
+              return true;
+            });
+            if (!recorded) return Promise.resolve({ state: "cancelled" });
+            this.#options.wake();
+            const { id: need_id, card_id, batch_id, kind } = current;
+            return notifier.send({
+              need_id, card_id, batch_id, kind,
+              title: marker.endsWith(":aging") ? "Still needs you" : "Needs you",
+              card_name: card_id === null ? null : `Card #${card_id}`,
+              path: "/#needs-you",
+            }, marker, signal);
+          });
         }
         case "comment":
           if (taskSource === undefined) return { state: "refused", error_class: "permanent" };
@@ -499,6 +536,13 @@ export class Outbox {
       const at = clock.now();
       const current = db.getOutbox(conn, row.id);
       if (current?.state !== "unknown" || (current.next_attempt_at ?? at) > at) return;
+      if (current.kind === "alert" && (current.last_error === "alert_lookup_unavailable" || current.last_error === "alert_rate_limited")) {
+        const end = alertRecoveryEndsAt(current);
+        if (Number.isFinite(end) && at >= end) {
+          db.moveOutbox(conn, row.id, "unknown", "failed", { next_attempt_at: null, last_error: "lookup_unclear" });
+          return;
+        }
+      }
       const run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
       if (run !== undefined && startsRun(row, run) && db.settleClosedStart(conn, run, at)) return;
       const action = readAction(conn, current, run);
@@ -525,6 +569,14 @@ export class Outbox {
     const found = lookup.state === "found" ? lookup.value ?? undefined : undefined;
     this.#write(() => {
       const at = clock.now();
+      if (lookup.state === "rate_limited") {
+        const until = this.#deferredUntil(at, lookup.retryAt);
+        // The limit still applies if the owner settled or retried this item during lookup.
+        pauseAlertLane(conn, this.#options.notifier!, until, at, "provider");
+        const current = db.getOutbox(conn, row.id);
+        if (current?.state === "unknown") this.#retryAlertLookup(current, at, until);
+        return;
+      }
       let run = row.run_id === null ? undefined : db.getRun(conn, row.run_id);
       if (run !== undefined && run.report_id !== null && run.report_applied_at === null) {
         if (!consumeReport(run, at, found?.handle.reference)) {
@@ -569,6 +621,10 @@ export class Outbox {
         db.moveOutbox(conn, row.id, "unknown", "cancelled", { next_attempt_at: null });
         return;
       }
+      if (lookup.state === "unavailable") {
+        this.#retryAlertLookup(current, at);
+        return;
+      }
       if (lookup.state === "unclear" || (start && run?.state === "running")) {
         this.#deferLookup(current, action, at);
         return;
@@ -576,6 +632,16 @@ export class Outbox {
       const refusal = "refusal" in lookup ? lookup.refusal : undefined;
       if (start) apply({ type: "LookupNotFound", run_id: run!.id, refusal }, at);
       this.#retry(current, "unknown", at, current.attempts, start, refusal ?? "not_found");
+    });
+  }
+
+  #retryAlertLookup(row: db.OutboxRow, at: number, providerUntil?: number): void {
+    const { db: conn } = this.#options;
+    const end = startAlertLookupRecovery(conn, row, at);
+    const next = at < end ? Math.min(end, Math.max(at + ALERT_RECOVERY_INTERVAL_MS, providerUntil ?? at)) : null;
+    db.moveOutbox(conn, row.id, "unknown", next === null ? "failed" : "unknown", {
+      next_attempt_at: next,
+      last_error: next === null ? "lookup_unclear" : providerUntil === undefined ? "alert_lookup_unavailable" : "alert_rate_limited",
     });
   }
 
@@ -628,7 +694,8 @@ export class Outbox {
     const { call, runtime, notifier, taskSource, reviewPublication } = this.#options;
     const marker = row.dedupe_key;
     try {
-      if (action.kind === "alert") return notifier === undefined ? { state: "unclear" } : await call((signal) => notifier.lookup(marker, signal));
+      if (action.kind === "alert") return notifier === undefined ? { state: "unavailable" }
+        : await call((signal) => notifier.lookup(marker, signal, lastAlertAttempt(row)));
       if (action.kind === "comment" || action.kind === "review_summary") {
         if (!taskSource) return action.kind === "comment" ? { state: "unclear" }
           : { state: "deferred", reason: "github_connection_missing" };
@@ -656,6 +723,7 @@ export class Outbox {
       }
       return await runtime.wasSent(action.run, marker) ? { state: "found", value: undefined } : { state: "not_found" };
     } catch (error) {
+      if (action.kind === "alert") return { state: "unavailable" };
       if (isStart(action) && error instanceof RuntimeError && error.retainedStartRefusal) {
         return { state: "not_found", refusal: runtimeRefusal(error) };
       }
@@ -672,13 +740,18 @@ export class Outbox {
     row: db.OutboxRow, from: "sending" | "unknown", at: number, attempts: number, final: boolean, reason: string,
   ): void {
     const { db: conn, maxAttempts, retryBaseMs, safetyIntervalMs } = this.#options;
-    const retry = !final && attempts < maxAttempts;
+    let retryAt: number | null = null;
     const delay = Math.min(safetyIntervalMs, retryBaseMs * 2 ** Math.max(0, attempts - 1));
-    db.moveOutbox(conn, row.id, from, retry ? "pending" : "failed", {
-      next_attempt_at: retry ? at + delay : null, last_error: reason,
+    if (!final && attempts < maxAttempts) retryAt = at + delay;
+    else if (!final && reason === "alert_unreachable" && row.kind === "alert") {
+      const end = alertRecoveryEndsAt(db.getOutbox(conn, row.id) ?? row);
+      if (at < end) retryAt = Math.min(at + ALERT_RECOVERY_INTERVAL_MS, end);
+    }
+    db.moveOutbox(conn, row.id, from, retryAt === null ? "failed" : "pending", {
+      next_attempt_at: retryAt, last_error: reason,
     });
-    if (!retry && row.kind === "cancel") this.#escalate(row, "cancel", at);
-    if (!retry && row.kind === "send" && row.dedupe_key.startsWith("nudge:") && row.run_id !== null) {
+    if (retryAt === null && row.kind === "cancel") this.#escalate(row, "cancel", at);
+    if (retryAt === null && row.kind === "send" && row.dedupe_key.startsWith("nudge:") && row.run_id !== null) {
       this.#options.apply({ type: "ReminderRefused", run_id: row.run_id, outbox_id: row.id,
         reason: final ? "refused" : "attempts_exhausted" }, at);
     }

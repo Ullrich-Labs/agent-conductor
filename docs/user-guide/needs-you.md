@@ -6,6 +6,20 @@ check it. **Hold the card** pauses new work on that card. To resume, use
 **Release hold** on the card once its open entries are settled. The usual
 attempt and fix-round limits still apply.
 
+## Owner alerts
+
+**Settings → Connections** shows whether owner alert delivery is on and lets
+an admin test a configured ntfy topic. The test sends a sample notification.
+Alerts link back to the signed-in board. If an entry stays open after its first
+alert, the app sends one reminder after the usual wait interval. Acknowledging
+or settling the entry stops its reminders.
+
+Check **Insights** or **Settings** for queued, failed and unconfirmed alerts.
+An overdue or failed delivery also opens an entry on **Now**. Use **Check
+delivery** for an unconfirmed send. Use **Retry delivery** when the app knows
+the previous send failed. **Retry alert (may send twice)** sends an unconfirmed
+alert again. Use it when you accept that the original might still arrive.
+
 ## Starts and stops
 
 ### Past its deadline

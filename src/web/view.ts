@@ -150,7 +150,7 @@ export function liveText(m: ViewModel): string {
 }
 
 function renderNow(m: ViewModel, s: NowSnapshot): string {
-  const needs = s.needs.length === 0 ? "" : `<section class="needs" aria-label="Needs you">${s.needs.map((n) => renderNeed(m, s, n, "board")).join("")}</section>`;
+  const needs = s.needs.length === 0 ? "" : `<section id="needs-you" class="needs" aria-label="Needs you">${s.needs.map((n) => renderNeed(m, s, n, "board")).join("")}</section>`;
   return `<main id="now" class="screen">
   ${needs}
   <div class="grid">

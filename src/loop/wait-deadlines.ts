@@ -1,7 +1,8 @@
 import * as db from "../db/index.ts";
 import { advisoryNeed } from "../engine/policy.ts";
-import { LABEL_PREDECESSOR, SETTINGS_TEST_TIMEOUT_MS } from "../db/outbox.ts";
+import { ALERT_FIRST_ATTEMPT_AT, ALERT_NEED_ID, LABEL_PREDECESSOR, SETTINGS_TEST_TIMEOUT_MS } from "../db/outbox.ts";
 import type { AssignResult, Policy, View, WaitReason } from "../engine/index.ts";
+import { clearAlertRateLimit, openAlertedNeed } from "./owner-alerts.ts";
 
 type Wait = {
   key: string;
@@ -66,15 +67,10 @@ function observeWait(conn: db.Db, wait: Wait, previous: StoredWait | undefined, 
       : wait.batch_id !== undefined ? { batch_id: wait.batch_id } : {};
     const cause_event_id = db.recordEvent(conn, { kind: "need.opened", actor: "engine", at, card_id: wait.card_id,
       data: { kind: "wait_overdue", cause: wait.key } });
-    need = db.openNeedsOwner(conn, {
+    need = openAlertedNeed(conn, {
       ...subject, kind: "wait_overdue", reason: wait.reason, cause_event_id,
       options, recommended_action: recommended,
-    }, at);
-    if (wait.notify !== false) {
-      const marker = db.alertDedupeKey(need);
-      db.enqueueOutbox(conn, { kind: "alert", dedupe_key: marker,
-        payload: { needs_owner_id: need }, card_id: wait.card_id }, at);
-    }
+    }, at, wait.notify);
   }
   db.run(conn, `INSERT INTO wait_deadline (key, deadline_at, need_id, detail, card_id, batch_id, cause, repeat_ms, acknowledge_until)
     VALUES (:key, :deadline, :need, :detail, :cardId, :batchId, :cause, :repeat, :acknowledged)
@@ -200,7 +196,7 @@ export function monitorSchedule(conn: db.Db, at: number, views: View[], result: 
 }
 
 /** Automatic attempts share a deadline until the owner explicitly restarts delivery or lookup. */
-export function monitorOutbox(conn: db.Db, at: number, policyFor: (projectId?: number) => Policy, hasNotifier: boolean): void {
+export function monitorOutbox(conn: db.Db, at: number, policyFor: (projectId?: number) => Policy, alertsEnabledSince: number | null): void {
   const waits: Wait[] = [];
   const reasons = {
     alert: "An owner notification could not be delivered.",
@@ -209,14 +205,20 @@ export function monitorOutbox(conn: db.Db, at: number, policyFor: (projectId?: n
     review_summary: "The review summary has not been published to GitHub.",
     review_approval: "The GitHub approval has not been published.",
   };
-  const rows = db.all<db.OutboxRow & { kind: keyof typeof reasons; project_id: number | null; batch_id: number | null }>(conn, `
-    SELECT item.*, c.project_id, n.batch_id FROM outbox item
+  const rows = db.all<db.OutboxRow & {
+    kind: keyof typeof reasons; project_id: number | null; batch_id: number | null; first_alert_attempt: number | null;
+  }>(conn, `
+    SELECT item.*, coalesce(c.project_id, b.project_id) AS project_id, n.batch_id,
+      CASE WHEN item.kind = 'alert' THEN ${ALERT_FIRST_ATTEMPT_AT} END AS first_alert_attempt
+    FROM outbox item
     LEFT JOIN card c ON c.id = item.card_id
-    LEFT JOIN needs_owner n ON item.kind = 'alert' AND n.id = coalesce(
-      json_extract(item.payload, '$.needs_owner_id'), json_extract(item.payload, '$.need'))
+    LEFT JOIN needs_owner n ON item.kind = 'alert' AND n.id = ${ALERT_NEED_ID}
+    LEFT JOIN batch b ON b.id = n.batch_id
     WHERE item.kind IN ('comment', 'label', 'review_summary', 'review_approval', 'alert')
       AND item.state IN ('pending', 'sending', 'unknown', 'failed')
-      AND (item.kind <> 'alert' OR (:hasNotifier AND n.id IS NOT NULL AND n.resolved_at IS NULL AND n.acknowledged_at IS NULL))
+      AND (item.kind <> 'alert' OR (:hasNotifier AND n.id IS NOT NULL AND n.resolved_at IS NULL AND n.acknowledged_at IS NULL
+        AND (item.state IN ('failed', 'unknown') OR ${ALERT_FIRST_ATTEMPT_AT} IS NOT NULL
+          OR (item.state = 'pending' AND item.attempts > 0))))
       AND NOT (item.kind = 'label' AND item.state = 'failed' AND item.last_error IS 'lookup_unclear')
       AND NOT (${LABEL_PREDECESSOR})
       AND NOT (item.kind = 'comment' AND item.state = 'failed' AND item.last_error IS 'lookup_unclear' AND EXISTS (
@@ -224,41 +226,61 @@ export function monitorOutbox(conn: db.Db, at: number, policyFor: (projectId?: n
           AND legacy.reason = printf('Could not confirm delivery of comment (outbox item %d)', item.id)
           AND (legacy.resolved_at IS NULL OR legacy.resolution IS 'acknowledge')
       ))
-    ORDER BY item.id`, { hasNotifier: Number(hasNotifier) });
+    ORDER BY item.id`, { hasNotifier: Number(alertsEnabledSince !== null) });
   for (const row of rows) {
     const subject = row.card_id !== null ? { card_id: row.card_id } : row.batch_id !== null ? { batch_id: row.batch_id } : {};
-    const actions = row.state === "failed" ? outboxRecoveryActions(row) : [];
+    const unclearAlert = row.kind === "alert" && (row.state === "unknown" || row.last_error === "lookup_unclear");
+    const actions = row.state === "failed" || unclearAlert || alertPausedByProvider(row) ? outboxRecoveryActions(row) : [];
     const repeatMs = policyFor(row.project_id ?? undefined).deadlines.unknown;
+    const start = row.kind === "alert" ? Math.max(row.first_alert_attempt ?? row.created_at, alertsEnabledSince ?? 0) : row.created_at;
     waits.push({ key: `outbox:${row.id}`, ...subject, repeatMs,
       cause: row.state === "failed" ? `failed:${row.last_error}` : "in_progress",
-      deadline: row.state === "failed" ? at : row.created_at + repeatMs, keepDeadline: row.state !== "failed",
-      reason: reasons[row.kind], notify: row.kind !== "alert",
+      deadline: row.state === "failed" ? at : start + repeatMs, keepDeadline: row.state !== "failed",
+      reason: unclearAlert ? "An owner notification's delivery could not be confirmed."
+        : row.last_error === "alert_token_unreadable" ? "An owner notification could not be delivered. ntfy token unreadable."
+          : reasons[row.kind], notify: row.kind !== "alert",
       actions: [...actions, "change_settings", ...(row.card_id === null ? [] : ["view_issue"])],
     });
   }
   reconcile(conn, "outbox:", waits, at);
 }
 
+function alertPausedByProvider(row: db.OutboxRow): boolean {
+  return row.kind === "alert" && row.state === "pending" && row.last_error === "alert_rate_limited";
+}
+
 function outboxRecoveryActions(row: db.OutboxRow): string[] {
+  if (row.kind === "alert" && (row.state === "unknown" || row.last_error === "lookup_unclear")) {
+    return ["check_delivery", "confirm_delivery", "retry_alert_possible_duplicate", "skip_delivery"];
+  }
   if (row.last_error === "lookup_unclear") return ["check_delivery", "confirm_delivery", "skip_delivery"];
   if (row.last_error === "unsupported_action") return ["skip_delivery"];
   return ["retry_delivery", "skip_delivery"];
 }
 
-/** A failed row can be retried only as far as the retained evidence allows. */
+/** An uncertain alert can be sent again only by the owner explicitly accepting a possible duplicate. */
 export function decideDelivery(conn: db.Db, needId: number, option: string, at: number): boolean {
   const wait = db.one<{ key: string }>(conn, "SELECT key FROM wait_deadline WHERE need_id = :needId", { needId });
   const id = wait?.key.startsWith("outbox:") ? Number(wait.key.slice("outbox:".length)) : NaN;
   const row = Number.isSafeInteger(id) ? db.getOutbox(conn, id) : undefined;
-  if (row?.state !== "failed" || !outboxRecoveryActions(row).includes(option)) return false;
-  if (option === "confirm_delivery") return db.moveOutbox(conn, id, "failed", "sent", { sent_at: at, last_error: "owner_confirmed_applied" });
-  if (option === "skip_delivery") return db.moveOutbox(conn, id, "failed", "cancelled", { last_error: "owner_stopped_checking" });
-  const moved = db.moveOutbox(conn, id, "failed", option === "check_delivery" ? "unknown" : "pending", {
-    ...(option === "retry_delivery" && { attempts: 0 }), lookup_attempts: 0, next_attempt_at: at,
+  if (!row || (row.state !== "failed" && !(row.kind === "alert" && row.state === "unknown") && !alertPausedByProvider(row)) ||
+      !outboxRecoveryActions(row).includes(option)) return false;
+  if (option === "confirm_delivery") return db.moveOutbox(conn, id, row.state, "sent", { sent_at: at, last_error: "owner_confirmed_applied" });
+  if (option === "skip_delivery") return db.moveOutbox(conn, id, row.state, "cancelled", { last_error: "owner_stopped_checking" });
+  const moved = db.moveOutbox(conn, id, row.state, option === "check_delivery" ? "unknown" : "pending", {
+    ...(option !== "check_delivery" && { attempts: 0 }), lookup_attempts: 0, next_attempt_at: at,
     last_error: option === "check_delivery" ? "lookup_unclear" : null,
   });
   if (moved) {
     db.run(conn, "UPDATE wait_deadline SET deadline_at = :at + repeat_ms WHERE need_id = :needId", { at, needId });
+    if (row.kind === "alert") {
+      if (option === "check_delivery") {
+        db.run(conn, "UPDATE outbox SET payload = json_set(payload, '$.recoveryStartedAt', :at) WHERE id = :id", { at, id });
+      } else {
+        clearAlertRateLimit(conn, row, at);
+        db.run(conn, "UPDATE outbox SET payload = json_remove(payload, '$.recoveryStartedAt') WHERE id = :id", { id });
+      }
+    }
   }
   return moved;
 }
@@ -276,16 +298,18 @@ export function recordIntegrationWait(conn: db.Db, key: string,
 }
 
 export function monitorSettingsWaits(conn: db.Db, at: number): void {
-  const settings = db.all<{ job_id: number; pairing: number; state: db.OutboxState;
+  const settings = db.all<{ job_id: number; pairing: number; notify: number; state: db.OutboxState;
     created_at: number }>(conn, `WITH jobs AS (
       SELECT id AS job_id,
-        json_type(payload, '$.pairing') IS NOT NULL AS pairing, state, created_at,
+        json_type(payload, '$.pairing') IS NOT NULL AS pairing,
+        json_extract(payload, '$.notify') IS NOT 0 AS notify, state, created_at,
         row_number() OVER (PARTITION BY json_extract(payload, '$.target'), json_extract(payload, '$.id'),
           json_type(payload, '$.pairing') IS NOT NULL ORDER BY id DESC) AS latest
       FROM outbox WHERE kind = 'settings_test'
     ) SELECT * FROM jobs WHERE latest = 1 AND state IN ('pending', 'sending', 'unknown', 'failed')`);
   reconcile(conn, "settings:", settings.map((job) => ({
     key: `settings:${job.job_id}`, repeatMs: SETTINGS_TEST_TIMEOUT_MS,
+    notify: Boolean(job.notify),
     cause: job.state === "failed" ? "failed" : "in_progress",
     deadline: job.state === "failed" ? at : job.created_at + SETTINGS_TEST_TIMEOUT_MS,
     reason: job.pairing ? "Runtime server pairing has not completed successfully."
