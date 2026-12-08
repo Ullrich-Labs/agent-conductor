@@ -221,6 +221,10 @@ function weekPicker(date: string): string {
   </form>`;
 }
 
+function weekLink(date: string | null, label: string): string {
+  return date === null ? "" : `<a class="btn sm" href="${weeklyUrl}&amp;week=${encodeURIComponent(date)}">${label}</a>`;
+}
+
 function comparisonRow(
   label: string, current: number | null, previous: number | null, display: (value: number) => string,
 ): string {
@@ -230,7 +234,7 @@ function comparisonRow(
     <td>${previous === null ? "Unknown" : display(previous)}</td><td>${change}</td></tr>`;
 }
 
-function renderWeeklyReport({ week, previousWeek, timezone, batches, minimumSamples }: WeeklyReportSnapshot): string {
+function renderWeeklyReport({ week, previousWeek, navigation, timezone, batches, minimumSamples }: WeeklyReportSnapshot): string {
   const time = timeInZone(timezone);
   const measure = (label: string, read: (period: WeeklyReportPeriod) => number | null, display: (value: number) => string = String) => {
     const value = (period: WeeklyReportPeriod) => period.observedUntil > period.from && period.hasActivity ? read(period) : null;
@@ -253,7 +257,13 @@ function renderWeeklyReport({ week, previousWeek, timezone, batches, minimumSamp
       <div class="weekly-controls"><a class="btn sm" href="/insights">Back to Insights</a>
         <button class="btn sm" type="button" id="print-weekly-report">Print report</button></div>
     </div>
-    <div class="weekly-toolbar">${weekPicker(week.startDate)}
+    <div class="weekly-toolbar">
+      <div class="weekly-controls">${weekPicker(week.startDate)}
+        <nav class="weekly-controls" aria-label="Report weeks">
+          ${weekLink(navigation.previousDate, "Previous week")}
+          ${weekLink(navigation.nextDate, "Next week")}
+        </nav>
+      </div>
       <p class="dim">${weekLabel(week)} · ${h(timezone)} · All projects</p>
     </div>
     ${periodNote ? `<p class="dim">${periodNote}</p>` : ""}

@@ -86,5 +86,6 @@ export interface WeeklyReportSnapshot {
   minimumSamples: number;
   week: WeeklyReportPeriod;
   previousWeek: WeeklyReportPeriod;
+  navigation: { previousDate: string | null; nextDate: string | null };
   batches: WeeklyBatch[];
 }
