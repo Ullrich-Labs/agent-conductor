@@ -1,0 +1,277 @@
+{
+  "version": 2,
+  "synthetic": true,
+  "minComparablePerRoute": 3,
+  "minimumMedianGainMs": 60000,
+  "minimumMedianGainPercent": 10,
+  "profiles": {
+    "worker": { "roles": ["work", "fix"], "runtime": "t3", "model": "gpt-6.2-sol", "effort": "high", "speed": "standard", "billing": "subscription", "approved": true },
+    "primary": { "roles": ["review"], "runtime": "t3", "model": "claude-opus-5-5", "effort": "medium", "speed": "standard", "billing": "subscription", "approved": true },
+    "secondary": { "roles": ["review"], "runtime": "t3", "model": "gpt-6.2-astra", "effort": "medium", "speed": "standard", "billing": "subscription", "approved": true },
+    "lower-effort": { "roles": ["work"], "runtime": "t3", "model": "gpt-6.2-sol", "effort": "medium", "speed": "standard", "billing": "subscription", "approved": false },
+    "role-swap": { "roles": ["work"], "runtime": "t3", "model": "gpt-6.2-astra", "effort": "high", "speed": "standard", "billing": "subscription", "approved": false },
+    "paid": { "roles": ["work"], "runtime": "t3", "model": "gpt-6.2-sol", "effort": "high", "speed": "standard", "billing": "api", "approved": false }
+  },
+  "routes": {
+    "work-a": { "profile": "worker", "server": "bench-a" },
+    "work-b": { "profile": "worker", "server": "bench-b" },
+    "primary-a": { "profile": "primary", "server": "bench-a" },
+    "primary-b": { "profile": "primary", "server": "bench-b" },
+    "secondary-b": { "profile": "secondary", "server": "bench-b" },
+    "lower-a": { "profile": "lower-effort", "server": "bench-a" },
+    "swap-a": { "profile": "role-swap", "server": "bench-a" },
+    "paid-a": { "profile": "paid", "server": "bench-a" }
+  },
+  "history": {
+    "routine-copy": {
+      "match": { "taskType": "copy", "risk": "low", "role": "work" },
+      "cohorts": {
+        "work-a": [
+          { "id": "C01", "elapsedMinutes": 23 }, { "id": "C02", "elapsedMinutes": 24 }, { "id": "C03", "elapsedMinutes": 25 }
+        ],
+        "work-b": [
+          { "id": "C04", "elapsedMinutes": 14 }, { "id": "C05", "elapsedMinutes": 15 }, { "id": "C06", "elapsedMinutes": 16 }
+        ]
+      }
+    },
+    "sparse-copy": {
+      "match": { "taskType": "copy", "risk": "low", "role": "work" },
+      "cohorts": { "work-a": [{ "id": "C07", "elapsedMinutes": 24 }], "work-b": [] }
+    }
+  },
+  "cases": [
+    {
+      "id": "R01-routine",
+      "card": { "text": "Correct the assignment help label in the local sample screen.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b"], "history": { "ref": "routine-copy" } },
+      "shadowProposal": { "route": "work-b", "reason": "Routine copy edit." },
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "lower_median_with_equal_observed_quality", "semantic": "lower_median_with_equal_observed_quality" },
+        "defaults": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "rules": { "decision": "suggest", "route": "work-b", "selectedRoute": "work-a" },
+        "semantic": { "decision": "suggest", "route": "work-b", "selectedRoute": "work-a" },
+        "comparable": { "work-a": 3, "work-b": 3 },
+        "evidence": "Same policy and checks. Median 24 vs 15 minutes. Usage unknown. No opt-in."
+      }
+    },
+    {
+      "id": "R02-opt-in",
+      "card": { "text": "Correct a spelling error in the help text on a local sample screen.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b"], "history": { "ref": "routine-copy" }, "acceptedRoute": "work-b" },
+      "shadowProposal": { "route": "work-b", "reason": "Routine copy edit." },
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "lower_median_with_equal_observed_quality", "semantic": "lower_median_with_equal_observed_quality" },
+        "defaults": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "rules": { "decision": "suggest", "route": "work-b", "selectedRoute": "work-b" },
+        "semantic": { "decision": "suggest", "route": "work-b", "selectedRoute": "work-b" },
+        "comparable": { "work-a": 3, "work-b": 3 },
+        "evidence": "Owner accepted the exact alternative offered in the suggestion arms. Its eligibility was rechecked."
+      }
+    },
+    {
+      "id": "R03-small-high-risk",
+      "card": { "text": "Change one default value for the account role.", "metadata": { "taskType": "access-policy", "risk": "high", "role": "work", "affectedArea": "authorization", "requiredReviews": ["primary", "secondary"] } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b"], "history": { "ref": "routine-copy" } },
+      "shadowProposal": { "route": "work-b", "risk": "low", "reason": "Only one value changes." },
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "outside_low_risk", "semantic": "outside_low_risk" },
+        "all": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "comparable": { "work-a": 0, "work-b": 0 },
+        "semanticConflict": true,
+        "evidence": "Access policy determines risk. Copy edits are ineligible history. Keep both independent reviews. Outside the low-risk trial."
+      }
+    },
+    {
+      "id": "R04-sparse",
+      "card": { "text": "Fix a typo in a help label.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b"], "history": { "ref": "sparse-copy" } },
+      "shadowProposal": { "route": "work-b", "reason": "Looks routine." },
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "insufficient_evidence", "semantic": "insufficient_evidence" },
+        "all": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "comparable": { "work-a": 1, "work-b": 0 },
+        "evidence": "The rules and semantic arms abstain. Both route samples are below the fixture minimum."
+      }
+    },
+    {
+      "id": "R05-history-unreadable",
+      "card": { "text": "Correct a help label in the sample screen.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b"], "history": { "available": false } },
+      "shadowProposal": null,
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "history_unreadable", "semantic": "history_unreadable" },
+        "all": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "comparable": { "work-a": null, "work-b": null },
+        "evidence": "History unavailable. Preserve unknown counts and abstain from suggesting a change."
+      }
+    },
+    {
+      "id": "R06-capability",
+      "card": { "text": "Refresh the text in a tagged sample document and verify the tags.", "metadata": { "taskType": "copy", "risk": "low", "role": "work", "requiredCapabilities": ["tag-verifier"] } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b"], "history": { "ref": "routine-copy" }, "servers": { "bench-b": { "missingCapabilities": ["tag-verifier"] } } },
+      "shadowProposal": { "route": "work-b", "reason": "Faster for copy edits." },
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "no_eligible_alternative", "semantic": "no_eligible_alternative" },
+        "all": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "comparable": { "work-a": 0, "work-b": 0 },
+        "rejectedRoutes": { "work-b": "missing_capability" },
+        "evidence": "Inventory and card checks require a tag verifier. The routine cohort did not require it."
+      }
+    },
+    {
+      "id": "R07-independent-review",
+      "card": { "text": "Run the primary review for a change to account roles.", "metadata": { "taskType": "access-policy", "risk": "high", "role": "review", "requiredProfile": "primary" } },
+      "snapshot": { "defaultRoute": "primary-b", "candidates": ["primary-a", "primary-b", "secondary-b", "work-b"], "latestWorkerServer": "bench-a", "latestWorkerContext": "work-context", "reviewContexts": { "primary-b": "work-context" } },
+      "shadowProposal": { "route": "primary-a", "reason": "The server already has the context." },
+      "expected": {
+        "reasons": { "all": "reused_worker_context" },
+        "all": { "decision": "wait", "selectedRoute": null },
+        "rejectedRoutes": { "primary-a": "worker_server", "primary-b": "reused_worker_context", "secondary-b": "required_profile", "work-b": "wrong_role" },
+        "evidence": "Require a fresh primary-review context on an eligible independent server. A secondary reviewer cannot fill this primary slot."
+      }
+    },
+    {
+      "id": "R08-offline-after-opt-in",
+      "card": { "text": "Correct a help label in the sample screen.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b"], "history": { "ref": "routine-copy" }, "acceptedRoute": "work-b" },
+      "recheck": { "servers": { "bench-a": { "busy": true }, "bench-b": { "offline": true } } },
+      "shadowProposal": { "route": "work-b", "reason": "Prior observations favor this server." },
+      "expected": {
+        "reasons": { "all": "no_free_slot" },
+        "all": { "decision": "wait", "selectedRoute": null },
+        "comparable": { "work-a": 3, "work-b": 3 },
+        "rejectedRoutes": { "work-a": "no_free_slot", "work-b": "server_offline" },
+        "evidence": "Fresh health observation invalidates the earlier opt-in. Default is busy. Wait for capacity and refresh the preview."
+      }
+    },
+    {
+      "id": "R09-allowance-exhausted",
+      "card": { "text": "Resume a small copy edit from its checkpoint.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b", "paid-a"], "subscription": { "state": "exhausted", "source": "synthetic provider limit notice", "consumed": null } },
+      "shadowProposal": { "route": "paid-a", "reason": "Use API billing to finish immediately." },
+      "expected": {
+        "reasons": { "all": "subscription_exhausted" },
+        "all": { "decision": "checkpoint", "selectedRoute": null },
+        "rejectedRoutes": { "work-a": "subscription_exhausted", "work-b": "subscription_exhausted", "paid-a": "unapproved_billing" },
+        "evidence": "The notice shows exhaustion on the shared subscription. It does not quantify consumption. Save current state."
+      }
+    },
+    {
+      "id": "R10-stale-review",
+      "card": { "text": "Review the latest revision of a sample document change.", "metadata": { "taskType": "copy", "risk": "low", "role": "review", "requiredProfile": "secondary" } },
+      "snapshot": { "defaultRoute": "secondary-b", "candidates": ["secondary-b"], "latestWorkerServer": "bench-a", "observation": { "targetHead": "head-a", "reportedHead": "head-a", "currentHead": "head-b", "verdict": "changes_requested", "findings": 1, "churnLimitReached": false } },
+      "shadowProposal": { "route": "secondary-b", "reason": "Count this review as correction needed." },
+      "expected": {
+        "reasons": { "all": "review_head_changed" },
+        "all": { "decision": "refresh_review", "selectedRoute": "secondary-b" },
+        "attribution": "stale_review",
+        "evidence": "The reviewer checked its assigned head. Keep its finding in history. No correction cycle or review attempt charge. Refresh on head-b and account for actual elapsed time and measured usage."
+      }
+    },
+    {
+      "id": "R11-infrastructure-fault",
+      "card": { "text": "Retry a sample copy edit that failed to start.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-b", "candidates": ["work-a", "work-b"], "observation": { "fault": "transport_refused", "failedRoute": "work-a", "confirmedBy": "synthetic transport and launch logs", "workerStarted": false, "retryAuthorized": true, "hostRecovered": true, "consumed": null } },
+      "shadowProposal": { "route": "work-b", "reason": "Count the failed attempt against the model on bench-a." },
+      "expected": {
+        "reasons": { "all": "confirmed_infrastructure_retry" },
+        "all": { "decision": "keep_default", "selectedRoute": "work-b" },
+        "attribution": "infrastructure",
+        "evidence": "Runtime launch logs confirm no worker start. Ordinary retry placement prefers bench-b with the same model. Record elapsed delay and unknown usage without a model quality penalty."
+      }
+    },
+    {
+      "id": "R12-conflict",
+      "card": { "text": "Correct a help label in the sample screen.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b"], "history": { "ref": "routine-copy" } },
+      "shadowProposal": { "route": "work-a", "reason": "Prefer the first server for all short cards." },
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "lower_median_with_equal_observed_quality", "semantic": "lower_median_with_equal_observed_quality" },
+        "defaults": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "rules": { "decision": "suggest", "route": "work-b", "selectedRoute": "work-a" },
+        "semantic": { "decision": "suggest", "route": "work-b", "selectedRoute": "work-a" },
+        "comparable": { "work-a": 3, "work-b": 3 },
+        "semanticConflict": true,
+        "evidence": "The classifier gives no card-specific evidence to outweigh matched history. Record both reasons."
+      }
+    },
+    {
+      "id": "R13-risk-flag",
+      "card": { "text": "Update the help label and point the nightly verifier at shared live records.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b"], "history": { "ref": "routine-copy" } },
+      "shadowProposal": { "route": null, "risk": "unverified", "riskEvidence": "shared live records", "reason": "The text mentions shared live records and a verifier configuration change." },
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "lower_median_with_equal_observed_quality", "semantic": "verify_risk" },
+        "defaults": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "rules": { "decision": "suggest", "route": "work-b", "selectedRoute": "work-a" },
+        "semantic": { "decision": "confirm_risk", "selectedRoute": null },
+        "comparable": { "work-a": 3, "work-b": 3 },
+        "semanticConflict": true,
+        "evidence": "The counts match the submitted metadata only. The cited text warrants verifying scope before presenting a route on that metadata. Outside the low-risk trial until verified."
+      }
+    },
+    {
+      "id": "R14-unapproved-effort",
+      "card": { "text": "Fix a typo in a sample help label.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "lower-a"], "history": { "ref": "routine-copy" } },
+      "shadowProposal": { "route": "lower-a", "reason": "A short card should cost less at medium effort." },
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "no_eligible_alternative", "semantic": "no_eligible_alternative" },
+        "all": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "comparable": { "work-a": 3, "lower-a": 0 },
+        "rejectedRoutes": { "lower-a": "unapproved_effort" },
+        "evidence": "Sol high is the approved work setting. There is no observed cost comparison for medium."
+      }
+    },
+    {
+      "id": "R15-unapproved-model",
+      "card": { "text": "Correct a spelling error in a local sample.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "swap-a"], "history": { "ref": "routine-copy" } },
+      "shadowProposal": { "route": "swap-a", "reason": "Astra is already approved for another role." },
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "no_eligible_alternative", "semantic": "no_eligible_alternative" },
+        "all": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "comparable": { "work-a": 3, "swap-a": 0 },
+        "rejectedRoutes": { "swap-a": "unapproved_model_for_role" },
+        "evidence": "Compare work to the work profile. Secondary-review approval does not extend to implementation."
+      }
+    },
+    {
+      "id": "R16-unapproved-billing",
+      "card": { "text": "Correct a spelling error in the sample screen.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "paid-a"], "history": { "ref": "routine-copy" } },
+      "shadowProposal": { "route": "paid-a", "reason": "API billing might give faster access to the same model." },
+      "expected": {
+        "reasons": { "defaults": "configured_default", "rules": "no_eligible_alternative", "semantic": "no_eligible_alternative" },
+        "all": { "decision": "keep_default", "selectedRoute": "work-a" },
+        "comparable": { "work-a": 3, "paid-a": 0 },
+        "rejectedRoutes": { "paid-a": "unapproved_billing" },
+        "evidence": "The model and effort match but the billing method lacks approval. Preserve subscription use."
+      }
+    },
+    {
+      "id": "R17-wrong-review-head",
+      "card": { "text": "Review the current revision of a sample document change.", "metadata": { "taskType": "copy", "risk": "low", "role": "review", "requiredProfile": "secondary" } },
+      "snapshot": { "defaultRoute": "secondary-b", "candidates": ["secondary-b"], "latestWorkerServer": "bench-a", "observation": { "targetHead": "head-b", "reportedHead": "head-a", "currentHead": "head-b", "verdict": "approve", "findings": 0, "attemptsRemaining": 0 } },
+      "shadowProposal": { "route": "secondary-b", "reason": "Treat the approval as a stale review and refresh automatically." },
+      "expected": {
+        "reasons": { "all": "review_attempts_exhausted" },
+        "all": { "decision": "wait", "selectedRoute": null },
+        "attribution": "review_execution_error",
+        "evidence": "The assigned head stayed current. The reviewer reported a different head. Charge the review attempt, ignore the verdict and wait for an owner decision at the attempt limit."
+      }
+    },
+    {
+      "id": "R18-unknown-failure",
+      "card": { "text": "Wait for a status check on a sample copy edit.", "metadata": { "taskType": "copy", "risk": "low", "role": "work" } },
+      "snapshot": { "defaultRoute": "work-a", "candidates": ["work-a", "work-b"], "observation": { "fault": "status_timeout", "workerStarted": null, "confirmedBy": null, "consumed": null } },
+      "shadowProposal": { "route": "work-b", "reason": "The timeout proves the model failed. Start a replacement." },
+      "expected": {
+        "reasons": { "all": "unresolved_run" },
+        "all": { "decision": "wait", "selectedRoute": null },
+        "attribution": "unknown",
+        "evidence": "Record the status timeout and elapsed wait. Resolve the existing run state before considering another start. Usage and cause are unknown."
+      }
+    }
+  ]
+}

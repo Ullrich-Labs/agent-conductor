@@ -146,7 +146,7 @@ export function allowedFixRounds(view: View, policy: Policy): number {
 }
 
 /** Two automatic replacements per review step after a valid review target goes stale. */
-function reviewChurnLimit(view: View): boolean {
+export function reviewChurnLimit(view: View): boolean {
   const start = view.needs.reduce((last, n) =>
     n.kind === "review_head_churn" && n.resolution === "retry_review" ? Math.max(last, n.run_id ?? 0) : last,
   stepStart(view.runs));

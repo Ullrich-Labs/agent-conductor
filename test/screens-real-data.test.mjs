@@ -112,9 +112,11 @@ test("production screens render SQLite snapshots and live changes from the compi
   const { createConfiguredApp } = await compiled.load("index.js");
   const { loadAssets } = await compiled.load("server/assets.js");
   const {
-    addFinding, addSlot, getHost, getNeedsOwner, insertBatch, insertCard, insertHost, insertProject,
-    openDatabase, reserveRun, setBatchState, setCardStage, transitionRun, updateCardDetails,
+    addCardToBatch, addFinding, addSlot, getBatch, getHost, getNeedsOwner, insertBatch, insertCard, insertHost, insertProject,
+    listCardRuns, openDatabase, reserveRun, setBatchState, setCardPullRequest, setCardStage, setHostRuntimeHealth, transitionRun,
+    updateCardDetails,
   } = await compiled.load("db/index.js");
+  const { updateCardTaskPullRequest } = await compiled.load("db/task-source.js");
   const { bootstrapAdmin } = await compiled.load("auth/index.js");
   const now = Date.UTC(2026, 1, 2, 12);
 
@@ -245,6 +247,145 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.match(page.root.html, /href="\/insights" aria-current="page">Insights/);
     assert.match(page.root.html, /0 cards with measured time/);
     assert.match(page.root.html, /Not enough data · 0 completed batches/);
+  });
+
+  await t.test("the batch routing preview shows the eligible default, recorded evidence gaps and fresh capacity", async (ctx) => {
+    const { app, db, request } = application(ctx, "routing-preview");
+    const at = now - 1000;
+    const head = "c".repeat(40);
+    const project_id = insertProject(db, { name: "Routing project", repo: "example/routing" }, at);
+    const batch = insertBatch(db, { project_id, name: "Routing <batch>", parallel_limit: 2 }, at);
+    const implementation = insertHost(db, { name: "Fixture implementation" }, at, null);
+    const reviewer = insertHost(db, { name: "Fixture reviewer" }, at, null);
+    addSlot(db, implementation, "worker", at, null);
+    addSlot(db, implementation, "reviewer", at, null);
+    addSlot(db, reviewer, "reviewer", at, null);
+    for (const host of [implementation, reviewer]) setHostRuntimeHealth(db, host, "online", at);
+    const card = (number, title) => {
+      const sourceKey = String(number);
+      return insertCard(db, {
+        project_id, source_key: sourceKey, title, size: "s", risk: "low", waiting_on: "slot",
+        url: `https://github.com/example/routing/issues/${number}`,
+      }, at, "test");
+    };
+    const finishRun = (cardId, kind, host_id, base_sha) => {
+      const run = reserveRun(db, { card_id: cardId, kind, host_id, base_sha, deadline_at: now,
+        runtime: "t3", model: "test-model", effort: "high" }, at + 1);
+      transitionRun(db, run.id, "starting", at + 2, "test");
+      transitionRun(db, run.id, "running", at + 3, "test");
+      transitionRun(db, run.id, "succeeded", at + 4, "test", {
+        head_sha: head, result: kind === "review" ? { verdict: "approve", reviewed_sha: head } : { head_sha: head },
+        external_ref: `fixture-context-${cardId}-${kind}`,
+      });
+      return run.id;
+    };
+    const work = card(1, "Update <label>");
+    addCardToBatch(db, { batch_id: batch, card_id: work, position: 0 }, at);
+    const review = card(2, "Review current head");
+    addCardToBatch(db, { batch_id: batch, card_id: review, position: 1 }, at);
+    setCardPullRequest(db, review, { pr_number: 2, head_sha: head });
+    updateCardTaskPullRequest(db, review, JSON.stringify([2, "open", head]));
+    setCardStage(db, review, { stage: "review", waiting_on: "slot", at: at + 5, actor: "test" });
+    finishRun(review, "work", implementation);
+
+    for (const number of [3, 4, 5]) {
+      const earlier = card(number, "Prior work");
+      setCardPullRequest(db, earlier, { pr_number: number, head_sha: head });
+      finishRun(earlier, "work", implementation);
+      finishRun(earlier, "review", reviewer, head);
+      setCardStage(db, earlier, { stage: "done", waiting_on: "nothing", at: at + 10, actor: "test" });
+    }
+
+    const snapshot = async (query = "") => {
+      const reply = await request(`/api/insights${query}`);
+      assert.equal(reply.statusCode, 200);
+      return reply.json().routing;
+    };
+    const first = await snapshot();
+    const [workCard, reviewCard] = first.batches[0].cards;
+    assert.equal(workCard.cardId, work);
+    assert.equal(workCard.decision, "keep_default");
+    assert.equal(workCard.selectedRoute, String(implementation));
+    assert.equal(workCard.defaultRoute.comparableCards, 0);
+    assert.equal(workCard.screenedCards, 3);
+    assert.equal(workCard.evidence, "unknown");
+    assert.equal(workCard.alternative, null);
+    assert.equal(workCard.offer, null);
+    assert.equal(reviewCard.selectedRoute, String(reviewer), "the worker's reviewer slot is excluded");
+
+    const page = mountBrowser(ctx, browserOptions(request));
+    const document = await request("/insights");
+    assert.equal(document.statusCode, 200);
+    await compiled.load("web/insights-main.js", "?routing-preview");
+    await page.settled();
+    assert.match(page.root.html, /Routing &lt;batch&gt;/);
+    assert.match(page.root.html, /Update &lt;label&gt;/);
+    assert.match(page.root.html, /Preview choice only · Fixture implementation/);
+    assert.match(page.root.html, /The engine decides the route at launch/);
+    assert.match(page.root.html, /0 comparable cards/);
+    assert.match(page.root.html, /Comparison unknown · usage unknown/);
+    assert.match(page.root.html, /3 recorded cards screened/);
+    assert.doesNotMatch(page.root.html, /Select alternative in preview/);
+
+    app.write(() => setHostRuntimeHealth(db, reviewer, "offline", now));
+    const fresh = await snapshot("?routingChoice=expired");
+    assert.equal(fresh.choiceAccepted, false);
+    assert.equal(fresh.batches[0].cards[1].reason, "server_offline");
+    assert.equal(fresh.batches[0].cards[1].selectedRoute, null);
+    assert.equal(getBatch(db, batch).state, "draft");
+    assert.equal(listCardRuns(db, work).length, 0);
+    assert.equal(listCardRuns(db, review)[0].state, "succeeded");
+
+    app.write(() => setHostRuntimeHealth(db, reviewer, "online", now));
+    const staleHead = "d".repeat(40);
+    const finishStaleReview = () => {
+      const run = reserveRun(db, {
+        card_id: review, kind: "review", host_id: reviewer, base_sha: staleHead, deadline_at: now + 1000,
+      }, now);
+      transitionRun(db, run.id, "starting", now, "test");
+      transitionRun(db, run.id, "running", now, "test");
+      transitionRun(db, run.id, "succeeded", now, "test", { head_sha: staleHead, error_class: "stale_commit" });
+    };
+    app.write(finishStaleReview);
+    assert.equal((await snapshot()).batches[0].cards[1].decision, "refresh_review");
+    app.write(() => { finishStaleReview(); finishStaleReview(); });
+    assert.equal((await snapshot()).batches[0].cards[1].decision, "wait");
+
+    // A fix continuation takes priority over the earlier work card and describes the stored thread launch.
+    app.write(() => setCardStage(db, review, { stage: "fix", waiting_on: "slot", at: now, actor: "test" }));
+    const [waitingWork, fix] = (await snapshot()).batches[0].cards;
+    assert.equal(waitingWork.decision, "wait");
+    assert.equal(waitingWork.reason, "no_free_slot");
+    assert.equal(waitingWork.selectedRoute, null);
+    assert.equal(fix.selectedRoute, String(implementation));
+    assert.equal(fix.defaultRoute.source, "thread_launch");
+    assert.equal(fix.defaultRoute.model, "test-model");
+    assert.equal(fix.defaultRoute.effort, "high");
+  });
+
+  await t.test("the preview spends one slot and one batch place in scheduler order", async (ctx) => {
+    const { db, request } = application(ctx, "routing-capacity");
+    const project_id = insertProject(db, { name: "Capacity project", repo: "example/capacity" }, now);
+    const batch = insertBatch(db, { project_id, name: "One place", parallel_limit: 1 }, now);
+    const host = insertHost(db, { name: "Fixture capacity" }, now, null);
+    addSlot(db, host, "worker", now, null);
+    setHostRuntimeHealth(db, host, "online", now);
+    for (const [source_key, position] of [["1", 2], ["2", 1]]) {
+      const card_id = insertCard(db, {
+        project_id, source_key, title: source_key, risk: "low", url: `https://github.com/example/capacity/issues/${source_key}`,
+      }, now, "test");
+      addCardToBatch(db, { batch_id: batch, card_id, position }, now);
+    }
+    const reply = await request("/api/insights");
+    assert.equal(reply.statusCode, 200);
+    const [first, second] = reply.json().routing.batches[0].cards;
+    assert.equal(first.title, "2");
+    assert.equal(first.selectedRoute, String(host));
+    assert.equal(second.title, "1");
+    assert.equal(second.decision, "wait");
+    assert.equal(second.reason, "batch_limit");
+    assert.equal(second.selectedRoute, null);
+    assert.equal(listCardRuns(db, first.cardId).length + listCardRuns(db, second.cardId).length, 0);
   });
 
   await t.test("Insights keeps the forecast issued at start and scores it after the batch finishes", async (ctx) => {

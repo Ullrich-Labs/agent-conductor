@@ -1,8 +1,10 @@
 import { all, readTransaction, type BatchRow, type Db } from "../db/index.ts";
+import type { Policy } from "../engine/index.ts";
 import { summarizeActivity } from "../insights/activity.ts";
 import { MINIMUM_SAMPLES, readBatchForecast } from "../insights/batch-data.ts";
 import type { BatchInsight, InsightsSnapshot } from "../insights/contract.ts";
 import { scoreBatchForecast, type BatchTiming } from "../insights/forecast.ts";
+import { readRoutingPreview } from "./routing-preview.ts";
 
 const ACTIVITY_WINDOW_MS = 30 * 86_400_000;
 const RECENT_BATCH_LIMIT = 20;
@@ -10,7 +12,8 @@ const RECENT_BATCH_LIMIT = 20;
 type ActivityFacts = Parameters<typeof summarizeActivity>[1];
 type RecentBatch = BatchTiming & Pick<BatchRow, "name" | "project_id"> & { project: string };
 
-export function readInsights(db: Db, until: number, timezone: string): InsightsSnapshot {
+export function readInsights(db: Db, until: number, timezone: string, policyFor: (projectId?: number) => Policy,
+  previewChoice: string | null): InsightsSnapshot {
   const from = until - ACTIVITY_WINDOW_MS;
   return readTransaction(db, () => {
     const window = { from, until };
@@ -32,7 +35,11 @@ export function readInsights(db: Db, until: number, timezone: string): InsightsS
       FROM batch b JOIN project p ON p.id = b.project_id
       WHERE b.state <> 'draft' AND b.started_at <= :until
       ORDER BY b.started_at DESC, b.id DESC LIMIT :limit`, { until, limit: RECENT_BATCH_LIMIT });
-    return { timezone, ...window, activity, minimumSamples: MINIMUM_SAMPLES, batches: batches.map((batch) => batchInsight(db, batch, until)) };
+    return {
+      timezone, ...window, activity, minimumSamples: MINIMUM_SAMPLES,
+      batches: batches.map((batch) => batchInsight(db, batch, until)),
+      routing: readRoutingPreview(db, policyFor, window, previewChoice),
+    };
   });
 }
 

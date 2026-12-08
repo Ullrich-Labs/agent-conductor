@@ -193,6 +193,7 @@ a { color: var(--accent); }
 .insight-table th, .insight-table td { padding: 8px 12px; vertical-align: top; }
 .insight-table tbody tr { border-top: 1px solid var(--line); }
 .insight-table small { display: block; font-weight: 400; color: var(--dim); }
+.routing-facts small { display: block; overflow-wrap: anywhere; }
 
 /* ---------- settings ---------- */
 .set { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }

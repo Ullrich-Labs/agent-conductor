@@ -24,7 +24,7 @@ function isRunKind(need: Want["need"]): need is AgentKind {
 }
 
 /** Order when wants compete: fix, review, work; then batch position, order key, card id. */
-function compareWants(a: Want, b: Want): number {
+export function compareWants(a: Want, b: Want): number {
   const pa = isRunKind(a.need) ? PRIORITY[a.need] : 3;
   const pb = isRunKind(b.need) ? PRIORITY[b.need] : 3;
   return (

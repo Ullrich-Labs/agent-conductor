@@ -95,7 +95,7 @@ export function createApp(db: Db, options: AppOptions) {
     }
     if (path === "/api/insights") {
       if (!get) return end(res, 405);
-      return sendJson(res, 200, readInsights(db, now(), timezone));
+      return sendJson(res, 200, readInsights(db, now(), timezone, policyFor, context.url.searchParams.get("routingChoice")));
     }
 
     if (path === "/api/now/stream" || path === "/api/settings/stream") {

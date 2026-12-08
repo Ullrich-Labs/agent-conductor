@@ -270,6 +270,7 @@ function renderCommandButton(m: ViewModel, b: Batch, command: Batch["commands"][
 function renderBatches(m: ViewModel, s: NowSnapshot): string {
   const items = s.batches.map((b) => {
     const project = s.projects.find((p) => p.id === b.projectId);
+    const showRouting = b.state === "draft" || b.state === "running" || b.state === "paused";
     const k = b.counts;
     const counts = [`${k.merged} of ${k.cards} merged`];
     if (k.dropped) counts.push(`${k.dropped} dropped`);
@@ -278,7 +279,10 @@ function renderBatches(m: ViewModel, s: NowSnapshot): string {
     return `<li class="bt" data-batch="${b.id}">
     <div class="r1"><b>${h(b.name)}</b><span class="state ${b.state}">${h(b.state)}</span>${project ? `<span class="dim">${h(project.name)}</span>` : ""}${b.needIds.length ? `<span class="badge bad">needs you</span>` : ""}</div>
     <div class="dim">${h(counts.join(" · "))}${b.finishedAt !== null ? ` · finished ${clock(b.finishedAt, s.timezone)}` : ""}</div>
-    ${b.commands.length ? `<div class="acts">${b.commands.map((c) => renderCommandButton(m, b, c)).join("")}</div>` : ""}
+    ${b.commands.length || showRouting ? `<div class="acts">
+      ${b.commands.map((c) => renderCommandButton(m, b, c)).join("")}
+      ${showRouting
+        ? `<a class="btn sm" href="/insights#routing-batch-${b.id}">Routing preview</a>` : ""}</div>` : ""}
   </li>`;
   });
   return `<section class="panel" id="batches" aria-labelledby="batches-title">
