@@ -1,8 +1,8 @@
 # Approval 3 readiness
 
-**Status** The second fake-only native rehearsal passed under Approval 2. Codex returned `READY`, the SSH runner wrote a private report, and the worker exited. The host-only login broker has fake-provider coverage. Live use remains gated by Approval 3.
+**Status** The second fake-only native rehearsal returned `READY`, wrote a private report and confirmed worker exit. The live launcher and host-only broker have offline test coverage. Activation still requires Approval 3.
 
-**Needed from you** The owner is the approved Trial Operator. Approval 2 was recorded on 2026-12-08. The owner still needs to decide Approval 3. [Trial plan](codex-trial-plan.md)
+**Needed from you** Approve the data, throwaway repository and starting version, verified provider routes, SSH pins and private report path before authorizing the exact trial configuration. [Trial plan](codex-trial-plan.md)
 
 ## Progress
 
@@ -18,15 +18,11 @@
 | Approval 2 size limits | Approved | Cap incoming and rebuilt bodies at 65,536 bytes. |
 | Approval 2 routes | Approved | Allow exactly one `POST /v1/responses` to the fake provider only. |
 | Approval 2 account header | Forwarding declined | Block account-identifying headers. The fake receives the rebuilt body without incoming headers. |
-| Host-only login broker | Built and tested offline | The broker reads a private login only after the live flag and owner approval file pass. It pins provider routes and addresses, and admits one model request. |
-| Approval 3 host and operator | Needs owner | Approve the host and the operator for the live trial. |
-| Approval 3 account | Needs owner | Approve the named subscription and authorize the operator to prepare the host-side login when permitted. |
-| Approval 3 repository | Needs owner | Approve the secret-free throwaway repository, exact starting version and private report. |
-| Approval 3 data | Needs owner | Approve sending instructions, tool descriptions, saved history and repository text seen in the native rehearsal. |
-| Approval 3 model route | Needs owner | Approve the verified host, path, address pins and TLS trust bundle. Decide whether a future trial may send a host-owned account header if required. The broker sends no account header. |
-| Approval 3 refresh route | Needs owner | Keep refresh off until the owner decides how to handle rotation. A provider refresh may invalidate the owner's existing login. Both choices require at least 60 seconds remaining at startup. |
-| Approval 3 allowance | Needs owner | Check available allowance and approve one metered GPT-6.2 Sol request attempt at high effort and standard tier. |
-| Approval 3 account terms | Needs owner | Accept the restriction risk to the shared Sol/Astra subscription or decline. |
+| Host-only login broker | Built offline | The broker requires the live flag and owner approval before reading its private login. It pins each approved endpoint, handles refresh on the host and admits one model request per attempt. |
+| Live launcher | Built offline | Offline tests check descriptor handoff, in-namespace mount policy, and independently recorded attempt reservations. The local inert `unshare` probe was denied a user namespace mapping. Verify that permission on the chosen host. |
+| Approval 3 account and operator | Recorded | The owner operates the trial with a dedicated Codex account. |
+| Approval 3 refresh and allowance | Policy recorded | The exact configuration may allow one pinned host-only refresh route and up to three attempts at the fixed turn. Check available allowance before activation. |
+| Approval 3 activation | Needs owner | Approve the exact inputs, provider routes, host pins and report destination below. |
 
 ## Native rehearsal
 
@@ -111,36 +107,28 @@ disables the remote report relay. Use
 to read the completed report locally. The approved attempt leaves the saved store
 sealed on the runner until the disposable rehearsal state is removed.
 
+## Recorded owner decisions
+
+On **2026-12-08 and 2026-12-09**, the owner chose the following for Approval 3. These choices establish trial policy. Activation still requires explicit approval of the exact configuration and evidence below. [Decision D-022](../decisions.md)
+
+- **Account and operator** Use a dedicated trial Codex account. The owner is the Trial Operator. Confirm the dedicated account and allowance privately before activation.
+- **Refresh** Approve one extra pinned provider route in principle. The host may enable it in the exact owner-approved configuration. The broker logs a pending refresh in its private ledger before sending the grant and saves rotation even if the worker disconnects. An unresolved refresh requires owner re-login or reconciliation. Both modes require 60 seconds of access-token life at startup.
+- **Allowance** Permit up to three attempts total for `Reply with exactly READY.`, GPT-6.2 Sol, high effort, standard speed. Each reserved attempt counts even if launch fails or the broker restarts. The broker markers and the independently retained trial ledger must agree. A later attempt waits until the previous worker group is gone. Stop on a boundary failure or unclear outcome and resolve the attempt before considering another.
+
 ## Remaining owner decisions
 
-1. Approve the host, Trial Operator and verified private runner entry point.
-   Approve the throwaway repository, exact starting version and private report.
-2. Approve the named subscription, the host-side login handling, and the
-   account restriction risk. Decide how the operator should handle a provider
-   requirement for an account header. The current broker sends the bearer
-   with no account header.
-3. Approve sending the rehearsed instructions, tool descriptions, saved
-   history and any repository text seen by the fixed turn. Approve one metered
-   GPT-6.2 Sol attempt at high effort and standard tier after checking allowance.
-4. Approve the exact model host and path, DNS address pins, TLS trust bundle
-   digest and rotation procedure. Confirm host-level egress controls for the broker process.
-5. Decide whether to approve refresh. If yes, approve its separate verified
-   route, grant and rotation handling. A rotated refresh token may invalidate
-   the owner's existing login. Approve the exact private configuration
-   only after the operator verifies those choices and the worker isolation.
+| Decision | Proposed default |
+| --- | --- |
+| Data sent | Approve only the fixed prompt, rehearsed instructions, tool definitions, selected saved history, request metadata and any text from the approved throwaway checkout that the turn includes. Keep the 65,536-byte limit and omit account-identifying worker headers. |
+| Throwaway repository and starting version | Start from one local disposable, read-only checkout containing only a harmless README. Record its exact starting commit and use a freshly rehearsed saved session. |
+| Verified provider routes | Verify and approve the model hostname, path, public IPv4 pins and TLS trust-bundle digest. Proposed model route is `chatgpt.com` on TCP 443 at `/backend-api/codex/responses`. If enabling refresh, verify its separate host, path, pins and client grant before approval. The proposed route is `auth.openai.com` on TCP 443 at `/oauth/token`. Keep account-header forwarding out of the configuration. |
+| Host SSH pins and private report path | Pin the chosen host key out of band in a dedicated known-hosts file. Pin the journal identity and fixed runner entry point. Use `reports/codex-trial.json` under the host operator’s owner-only state directory, outside Git and worker mounts, with the report at mode `0600`. |
 
 ## Next
 
-Verify the pinned SSH entry point, private report delivery, the isolated
-worker bridge to the host broker on its separate private mount, and the selected session's compatibility
-with the custom provider. The offline SSH rehearsal still uses the fake
-provider. The separate host broker requires the operator to present an
-owner-approved configuration for one attempt. Complete the Approval 3
-checklist before preparing any live login or sending a request. The proposed
-prompt is `Reply with exactly READY.`
+The Trial Operator verifies the private mount namespace, pinned descriptor handoff, host egress rules, native sender attribution, saved session compatibility and private report handling on the chosen host. The launcher requires Linux user and mount namespace permissions for `unshare` and Bubblewrap. The operator prepares the owner-only trial ledger outside the broker directory and presents its identity and initial digest, the exact configuration, dedicated account and allowance for Approval 3 before preparing the live login or sending a provider request.
 
 ## Details
 
-- **Host broker** The worker can use only the local per-attempt socket. The broker checks mount aliases and pins the verified mounts by open descriptor. It reads the login from its separate private mount and releases only a locally built fixed reply. [Broker design](../design/cli-runtime.md#approval-3-host-broker)
-- **Offline evidence** Tests cover the request limits, endpoint and DNS pins, redirect refusal, header filtering, expiry, and the two live gates. The tests use a fake provider transport with no owner approval file.
-- **Operator setup** Pin the SSH host key and journal identity, select the secret-free trial copy and verify the private report path. Confirm the account, route, trust bundle and allowance before the owner approves the exact attempt.
+- **Host broker** Only the per-attempt socket is mounted in the worker. The broker keeps its private, persistent mount separate and releases only a locally built fixed reply. It holds the trial lock through worker cleanup in an independently retained directory. [Broker design](../design/cli-runtime.md#approval-3-host-broker)
+- **Offline evidence** Tests cover launcher death, restart-safe attempt limits, worker descriptor handoff, refresh rotation and crash cleanup, route pins, redirects, error redaction and default denial. The tests use a fake provider and synthetic login data.

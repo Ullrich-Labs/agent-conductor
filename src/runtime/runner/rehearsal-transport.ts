@@ -18,7 +18,7 @@ export const REHEARSAL_CONFIG = [
 
 // Run inside Bubblewrap. The only listener is on its private loopback. Accept a connection
 // only if the TCP socket inode belongs to the exact exec'd provider child.
-export const REHEARSAL_BRIDGE = String.raw`
+const providerBridge = (idleSeconds: number) => String.raw`
 import os
 import select
 import socket
@@ -96,9 +96,9 @@ def upstream():
         proof = b"${REHEARSAL_PEER_HEADER}: %d %s\r\n" % (native.pid, sender.encode("ascii"))
         fake.sendall(line + sep + proof + rest)
         for sock in (fake, client):
-            sock.settimeout(10)
+            sock.settimeout(${idleSeconds})
         while True:
-            for source in select.select([client, fake], [], [client, fake], 10)[0]:
+            for source in select.select([client, fake], [], [client, fake], ${idleSeconds})[0]:
                 data = source.recv(8192)
                 if not data:
                     return
@@ -107,3 +107,6 @@ def upstream():
 threading.Thread(target=upstream, daemon=True).start()
 sys.exit(native.wait())
 `;
+
+export const REHEARSAL_BRIDGE = providerBridge(10);
+export const LIVE_CODEX_BRIDGE = providerBridge(50);

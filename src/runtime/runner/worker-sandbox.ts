@@ -3,18 +3,27 @@ import { join } from "node:path";
 import { assertWorkerMountIsolation, inspectLinuxMountSource, parseLinuxMountInfo, pinLinuxMountSource } from "./linux-mounts.ts";
 import type { TrustedLaunch } from "./launch.ts";
 import { SYSTEM_MOUNTS, within } from "./platform.ts";
-import { REHEARSAL_BRIDGE } from "./rehearsal-transport.ts";
+import { LIVE_CODEX_BRIDGE, REHEARSAL_BRIDGE } from "./rehearsal-transport.ts";
 
 export const WORKER_PROVIDER_FD = 4;
+type DirectoryMount = { readonly path: string; readonly fd: number };
+type ProtectedMount = { readonly path: string; readonly identity: string };
+export type LiveMountHandoff = {
+  readonly args: readonly string[];
+  readonly sources: readonly string[];
+  readonly broker: ProtectedMount;
+  readonly state: ProtectedMount;
+};
 
 type WorkerLaunch = Pick<TrustedLaunch, "home" | "executable" | "environment" | "args"> & {
   readonly nativeStore?: { readonly path: string };
 };
 
 export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree: string, relayDir: string,
-  bridge?: { readonly home: string; readonly socket: string }) {
+  bridge?: { readonly home: string; readonly socket: string; readonly live?: true }) {
   const args = [
-    "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv", "--info-fd", "3",
+    "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
+    ...(bridge?.live ? [] : ["--new-session"]), "--clearenv", "--info-fd", "3",
   ];
   const mounts: { source: string; slot?: number; optional?: true }[] = [];
   function bind(option: "--bind" | "--ro-bind" | "--ro-bind-try", source: string, destination: string) {
@@ -43,9 +52,10 @@ export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree:
   } else {
     bind("--ro-bind", launch.home, "/cli-home");
   }
+  const bridgeCommand = bridge ? ["/usr/bin/python3", "-I", "-c", bridge.live ? LIVE_CODEX_BRIDGE : REHEARSAL_BRIDGE] : [];
   args.push("--remount-ro", "/", ...Object.entries(launch.environment).flatMap(([key, value]) => ["--setenv", key, value]),
     "--chdir", launch.nativeStore ? "/work" : "/cli-home", "--",
-    ...(bridge ? ["/usr/bin/python3", "-I", "-c", REHEARSAL_BRIDGE] : []), "/runtime/provider", ...launch.args);
+    ...bridgeCommand, "/runtime/provider", ...launch.args);
 
   function brokerLayout(state: string, socket: string) {
     if (socketSlot === undefined || bridge?.socket !== socket || join(state, "provider.sock") !== socket ||
@@ -76,20 +86,21 @@ export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree:
     return { checked, absent, sources, socketSlot };
   }
 
-  function prepareBrokerMounts(directory: { readonly path: string; readonly fd: number },
-    socket: string, executableFd?: number) {
+  function prepareBrokerMounts(directory: DirectoryMount, socket: string, executableFd?: number, state?: DirectoryMount) {
     if (executableFd !== undefined && !fstatSync(executableFd).isFile()) throw new Error("Invalid worker executable descriptor.");
     const { checked, absent, sources, socketSlot } = brokerLayout(directory.path, socket);
     const snapshot = readFileSync("/proc/self/mountinfo", "utf8");
     const table = parseLinuxMountInfo(snapshot);
     const broker = inspectLinuxMountSource(directory.path, directory.fd);
     const fds: number[] = [];
+    const paths: string[] = [];
     const close = () => { for (const fd of fds.splice(0)) closeSync(fd); };
     try {
       const inspected = sources.map(({ canonical, slot }) => {
         if (slot === undefined && executableFd !== undefined) return inspectLinuxMountSource(canonical, executableFd);
         const fd = pinLinuxMountSource(canonical);
         fds.push(fd);
+        paths.push(canonical);
         if (slot !== undefined && executableFd !== undefined) {
           checked[slot - 1] = checked[slot - 1] === "--bind" ? "--bind-fd" : "--ro-bind-fd";
           checked[slot] = String(WORKER_PROVIDER_FD + fds.length);
@@ -97,9 +108,15 @@ export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree:
         return inspectLinuxMountSource(canonical, fd);
       });
       assertWorkerMountIsolation(broker, inspected, table);
+      const ledger = state && inspectLinuxMountSource(state.path, state.fd);
+      if (ledger) {
+        assertWorkerMountIsolation(broker, [ledger], table, false);
+        assertWorkerMountIsolation(ledger, inspected, table, false);
+      }
       if (executableFd !== undefined) {
         const socketFd = pinLinuxMountSource(join("/proc/self/fd/" + directory.fd, "provider.sock"));
         fds.push(socketFd);
+        paths.push(socket);
         inspectLinuxMountSource(socket, socketFd);
         if (!fstatSync(socketFd).isSocket()) {
           throw new Error("Invalid broker socket in worker mounts.");
@@ -111,7 +128,11 @@ export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree:
         throw new Error("Linux mount table changed during broker launch.");
       }
       for (const offset of absent) checked.splice(offset, 3);
-      return { args: Object.freeze(checked), fds: Object.freeze([...fds]), close };
+      return { args: Object.freeze(checked), fds: Object.freeze([...fds]), close,
+        sources: Object.freeze([...(executableFd === undefined ? [] : [realpathSync(launch.executable)]), ...paths]),
+        broker: { path: broker.path, identity: broker.identities[0] },
+        state: ledger && { path: ledger.path, identity: ledger.identities[0] },
+      };
     } catch (error) {
       close();
       throw error;
@@ -126,11 +147,11 @@ export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree:
       for (const offset of absent) checked.splice(offset, 3);
       return checked;
     },
-    checkLiveBrokerMounts(directory: { readonly path: string; readonly fd: number }, socket: string) {
-      prepareBrokerMounts(directory, socket).close();
+    checkLiveBrokerMounts(directory: DirectoryMount, socket: string, state?: DirectoryMount) {
+      prepareBrokerMounts(directory, socket, undefined, state).close();
     },
-    pinLiveBrokerMounts(directory: { readonly path: string; readonly fd: number }, socket: string, executableFd: number) {
-      return prepareBrokerMounts(directory, socket, executableFd);
+    pinLiveBrokerMounts(directory: DirectoryMount, socket: string, executableFd: number, state?: DirectoryMount) {
+      return prepareBrokerMounts(directory, socket, executableFd, state);
     },
   };
 }

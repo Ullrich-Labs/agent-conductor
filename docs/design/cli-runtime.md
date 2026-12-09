@@ -279,8 +279,8 @@ Use the [owner trial plan](../operations/codex-trial-plan.md) to approve the
 first Codex turn. Claude follows separately once its effective model and
 effort can be attested.
 
-**Login and request policy.** The proposal keeps the existing Codex
-subscription login under a dedicated supervisor-side broker account.
+**Login and request policy.** The proposal keeps the dedicated trial Codex
+account's login under a private supervisor-side broker account.
 Provider support and permission for this path are unverified. Keep access and refresh material out of worker mounts,
 environment, arguments, procfs and replies. The worker has no usable login
 of its own. Rehearse a pinned custom model provider with the Responses wire
@@ -346,34 +346,36 @@ hostname, and same-turn tool access to the socket remains possible.
 
 ### Approval 3 host broker
 
-The Linux broker is a host launcher API outside SSH exchange and worker
-configuration. The trusted launcher builds the worker's actual Bubblewrap
-mount plan and passes it to `startLiveCodexBroker` before launching either
-side. The broker checks every host source, including the executable
-descriptor, worktree, CLI home, config and relay paths. It compares device
-and inode identities along both sets of paths and checks the kernel's
-mount table for aliases at any depth. Live launch requires recognized
-native filesystem types for worker sources, their ancestors and any
-nested mounts included by a recursive bind. Union and user-space
-filesystems, including OverlayFS and FUSE, fail closed. A live broker
-needs a private mount whose mount ID is separate from all worker sources. The only broker path
-the launcher may bind is `provider.sock`.
+The local `launchLiveCodexTrial` host API stays outside the SSH exchange and
+ordinary worker configuration. The operator supplies the verified saved session
+and a disposable checkout. The launcher copies the selected rollout and builds
+its read-only GPT-6.2 Sol launch at high effort and standard speed with the
+fixed prompt. The broker checks every host mount source, including the
+executable descriptor, worktree, CLI home and configuration. It compares
+device and inode identities and checks the kernel mount table for aliases at
+any depth. Recursive sources and their ancestors need recognized native
+filesystems. The broker directory needs its own persistent mount, separate
+from the worker sources. The launcher binds only the broker's `provider.sock`.
 
-Mount topology can still change between validation and Bubblewrap startup.
-Such changes require host administrative capability. Building the live
-launcher is an Approval 3 prerequisite. It must start the worker in a
-private, non-propagating mount namespace.
-
-After the broker is listening, the future launcher must call
-`workerMounts(executableFd)` with the sealed executable already open.
-It must place the returned descriptors in the exact child slots named
-in the sandbox arguments, immediately after the executable descriptor,
-and close its copies after spawning. Bubblewrap uses those open descriptors
-for the mounts, so replacing a pathname after validation cannot change
-what is bound. The bridge preconnects to the Unix socket, and the broker
-closes its listener before the pinned Codex process starts. Verify the live
-timeout, native sender attribution, exact saved session and private report
-before the trial.
+The launcher calls the broker's `workerArgs(executableFd)` with the sealed
+executable open. It passes the executable in child slot 4 and the returned
+mount descriptors in order starting at slot 5. It closes the host copies
+immediately after spawning. `unshare` creates a private, recursively
+non-propagating mount namespace. A trusted verifier inside that namespace
+checks its identity and propagation state, reopens each source, compares it
+with the inherited descriptor, and checks nested mounts against both private
+directories. Only the newly opened descriptors go to Bubblewrap in that
+namespace. The verifier and sandbox share a dedicated process group with no
+controlling terminal. The launcher records that group in the locked ledger
+directory before it opens the worker's startup gate. A private pipe stays
+open through the turn. If the launcher dies, the verifier sees the pipe close
+and kills the group. A later attempt refuses while the kernel still reports
+that group or its status is unclear. The command requires host policy to
+allow unprivileged user and mount namespaces. The bridge
+preconnects to the Unix socket before the pinned Codex process starts. The
+launcher returns a fixed reply with the attempt number and saved-session and
+exit evidence to the host caller. Verify the launch and where that caller
+writes its private report before the trial.
 
 The config lives in a private directory outside Git and all worker mounts.
 Use an absolute path with no directory symlinks. Ancestors must be owned by
@@ -384,15 +386,34 @@ relative to the open directory descriptor.
 
 The private configuration supplies `live: true`, the expected subscription
 `account`, a `responses` route with `host`, `path` and `addresses` fields,
-and `caSha256` containing the lowercase SHA-256 digest of the exact
+an `attemptLimit` integer from 1 through 3, an `attemptState` record and
+`caSha256` containing the
+lowercase SHA-256 digest of the exact
 `provider-ca.pem` bytes to use for TLS. The addresses are owner-approved
 public IPv4 pins. The separately created, owner-only `owner-approval`
 file contains the lowercase SHA-256 digest of the canonical directory
 path, a NUL byte, and the exact UTF-8 configuration bytes, in that order.
 The broker verifies the trust bundle against the approved digest and
-passes the same bytes to TLS. A fresh directory is scoped to one approval.
-The broker durably creates `approval-spent` before consulting the login or
-resolver. Keep the marker as evidence of consumption across restarts.
+passes the same bytes to TLS.
+
+Use an independently retained, owner-only directory on persistent storage for
+the trial ledger, outside the broker directory and worker mounts. The
+`attemptState` config contains the absolute ledger file `path`, a fresh
+UUID `id`, each directory's decimal `device:inode` pair in `brokerIdentity`
+and `stateIdentity`, and the SHA-256 of the exact initial ledger bytes in
+`initialSha256`. The owner provisions the `0600` ledger with keys `id`,
+`spent` set to zero, and `refreshPending` set to false. The approval digest
+covers those pins and the initial ledger digest.
+
+The launcher locks the ledger directory through worker and broker cleanup.
+Each reservation syncs the increased count there first, then syncs a marker
+in the broker directory before reading the login or resolving a provider
+name. Retain `approval-spent`, `approval-spent-2` and `approval-spent-3` as
+each attempt is reserved. Both copies must agree. A missing ledger, changed
+directory identity, or disagreement blocks the trial, including after a
+crash between writes. Keep the ledger out of broker-directory restores.
+Among trial participants, only the owner's own host account can reset both
+records and approvals. The worker has access to neither record.
 
 The broker reads `auth.json` through a read-only descriptor. It checks
 the subscription mode, expected account, and expiry from the access
@@ -412,17 +433,25 @@ A broker that reaches the model sends one request, limited to 65,536 bytes
 before and after validation. It accepts a bounded event stream only when the
 terminal result is the fixed `READY` reply. The worker receives rebuilt
 local events. Raw provider content, headers and errors stay on the host.
-Cancellation closes the bridge and aborts the outbound operation.
+Cancellation closes the bridge and aborts the model request.
 
-Keep refresh off until the owner decides how to handle token rotation. The
-provider may rotate the refresh token and invalidate the owner's existing
-login. A separate `allowRefresh: true` and `refresh`
-route with the additional `clientId` field must be in the owner-approved
-configuration. A fresh startup lease that becomes too short while waiting
-for the request may trigger one refresh there. The broker rechecks the
-renewed account and expiry before the model call. The renewed token is
-held for that attempt only. The operator must confirm the grant contract
-and decide how to handle provider-side rotation before authorizing it.
+Refresh defaults to off. An `allowRefresh: true` flag and a distinct `refresh`
+route containing its own `host`, `path`, `addresses` and `clientId` must be in
+the same owner-approved configuration. The approval digest covers both the
+flag and the route. A startup lease that becomes too short while waiting for
+the request may trigger one host-side refresh. The broker syncs a pending
+flag in the ledger before sending the grant. An in-flight refresh has its own
+deadline and continues through host-side write-back if the worker disconnects.
+The broker saves a valid rotated refresh token in the private `0600` login
+before validating the access token. If the response omits a new refresh
+token, it retains the old one. It clears the flag only after it validates the
+renewed account and saves the full login. A pending flag after interruption,
+an ambiguous response or a write failure blocks later attempts with a fixed
+owner re-login or reconciliation error. Under the ledger lock, recovery
+removes interrupted write files after checking that each is a private,
+owner-only regular file. It leaves the pending flag in place. The owner
+resolves the dedicated login and reconciles the flag while preserving the
+spent count. The sandbox receives only the local fixed response.
 
 ### Later milestone for a second operator
 

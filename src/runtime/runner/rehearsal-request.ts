@@ -186,11 +186,12 @@ async function parseRequest(req: IncomingMessage) {
   };
 }
 
-export type RehearsalRequestEvidence = Awaited<ReturnType<typeof parseRequest>>["evidence"];
+export type AcceptedRehearsalRequest = Awaited<ReturnType<typeof parseRequest>>;
+export type RehearsalRequestEvidence = AcceptedRehearsalRequest["evidence"];
 
 /** The trial brokers share this request and connection policy. */
 export function rehearsalReceiver(
-  receive: (request: Awaited<ReturnType<typeof parseRequest>>, res: ServerResponse) => void | Promise<void>,
+  receive: (request: AcceptedRehearsalRequest, res: ServerResponse) => void | Promise<void>,
   rejected?: () => void,
   idleTimeoutMs = 5000,
 ) {

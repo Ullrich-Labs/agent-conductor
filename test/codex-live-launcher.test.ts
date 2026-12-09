@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { closeSync, fstatSync, openSync } from "node:fs";
+import test from "node:test";
+import * as mountPolicy from "../src/runtime/runner/linux-mounts.ts";
+import { processGone, processGroup } from "../src/runtime/runner/platform.ts";
+import { spawnLiveCodexWorker } from "../src/runtime/runner/codex-live-launcher.ts";
+
+test("the live worker inherits the exact mount slots after private namespace setup", async () => {
+  const executable = openSync("/dev/zero", "r");
+  const sources = ["/dev/null", "/dev/urandom"].map((path) => openSync(path, "r"));
+  const args = ["--ro-bind-fd", "4", "/runtime/provider", "--ro-bind-fd", "5", "/work", "--ro-bind-fd", "6", "/offline-provider.sock"];
+  const expected = [executable, ...sources].map((fd) => fstatSync(fd).rdev);
+  const handoff = { args, sources: ["/dev/zero", "/dev/null", "/dev/urandom"],
+    broker: { path: "/synthetic/broker", identity: "1:2" },
+    state: { path: "/synthetic/state", identity: "1:3" } };
+  const child = spawnLiveCodexWorker(executable, {
+    ...handoff, fds: sources, close: () => sources.forEach((fd) => closeSync(fd)),
+  }, (program, command, options) => {
+    assert.equal(program, "/usr/bin/unshare");
+    assert.deepEqual(command.slice(0, 6), ["--user", "--map-current-user", "--mount", "--propagation", "private", "--"]);
+    assert.equal(command.at(-3), process.execPath);
+    assert.match(command.at(-2) ?? "", /codex-live-mount-verifier\.(?:js|ts)$/);
+    const verification = JSON.parse(command.at(-1) ?? "");
+    assert.deepEqual(verification.handoff, handoff);
+    assert.match(verification.parentNamespace, /^mnt:\[\d+\]$/);
+    return spawn(process.execPath, ["--input-type=module", "-e", `
+      import { fstatSync } from 'node:fs';
+      process.stdout.write(JSON.stringify([4, 5, 6].map((fd) => fstatSync(fd).rdev)));
+    `], options);
+  });
+  for (const fd of [executable, ...sources]) assert.throws(() => fstatSync(fd), { code: "EBADF" });
+  const chunks: Buffer[] = [];
+  child.stdout!.on("data", (chunk: Buffer) => chunks.push(chunk));
+  const [code] = await once(child, "close");
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), expected);
+});
+
+test("worker descriptors are closed if process creation throws", () => {
+  const executable = openSync("/dev/zero", "r");
+  const source = openSync("/dev/null", "r");
+  assert.throws(() => spawnLiveCodexWorker(executable, {
+    args: [], sources: [],
+    broker: { path: "/synthetic/broker", identity: "1:2" },
+    state: { path: "/synthetic/state", identity: "1:3" },
+    fds: [source], close: () => closeSync(source),
+  }, () => { throw new Error("synthetic spawn failure"); }), /synthetic spawn failure/);
+  for (const fd of [executable, source]) assert.throws(() => fstatSync(fd), { code: "EBADF" });
+});
+
+for (const bubblewrap of [false, true]) {
+  test("killing the launcher terminates " + (bubblewrap ? "Bubblewrap and its sandbox" : "the verifier's process group"), {
+    skip: bubblewrap && process.env.APP_TEST_OPENSSH !== "1" && "requires Linux Bubblewrap",
+    timeout: 7000,
+  }, async (t) => {
+    const launcher = new URL("../src/runtime/runner/codex-live-launcher.ts", import.meta.url).href;
+    const watchdog = new URL("../src/runtime/runner/codex-live-lifetime.ts", import.meta.url).href;
+    const platform = new URL("../src/runtime/runner/platform.ts", import.meta.url).href;
+    const wire = new URL("../src/runtime/runner/wire.ts", import.meta.url).href;
+    const command = bubblewrap ? ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
+      "--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
+      "--info-fd", "3", "--", "/usr/bin/sleep", "30"] : ["/usr/bin/sleep", "30"];
+    const verifierCode = `
+      import { spawn } from 'node:child_process';
+      import { once } from 'node:events';
+      import { processStart } from ${JSON.stringify(platform)};
+      import { watchCodexLauncher } from ${JSON.stringify(watchdog)};
+      import { readMessage } from ${JSON.stringify(wire)};
+      const done = await watchCodexLauncher(5);
+      const [program, ...args] = ${JSON.stringify(command)};
+      const sandbox = spawn(program, args, { stdio: ['ignore', 'ignore', 'ignore', 'pipe'] });
+      const closed = once(sandbox, 'close');
+      const nativePid = ${bubblewrap} ? (await readMessage(sandbox.stdio[3]))['child-pid'] : sandbox.pid;
+      console.log(JSON.stringify({ group: process.pid, members: [sandbox.pid, nativePid].map((pid) => [pid, processStart(pid)]) }));
+      await closed;
+      done();
+    `;
+    const launcherCode = `
+      import { spawn } from 'node:child_process';
+      import { once } from 'node:events';
+      import { openSync } from 'node:fs';
+      import { spawnLiveCodexWorker } from ${JSON.stringify(launcher)};
+      const child = spawnLiveCodexWorker(openSync('/dev/null', 'r'), {
+        args: [], sources: [], fds: [], close() {},
+      }, (_program, _args, options) => spawn(process.execPath,
+        ['--input-type=module', '-e', ${JSON.stringify(verifierCode)}], options));
+      child.stdout.pipe(process.stdout);
+      child.stdio[5].write('G');
+      await once(child, 'close');
+    `;
+    const parent = spawn(process.execPath, ["--input-type=module", "-e", launcherCode], { stdio: ["ignore", "pipe", "pipe"] });
+    t.after(() => { parent.kill("SIGKILL"); });
+    const diagnostic = once(parent, "close");
+    const [output] = await Promise.race([
+      once(parent.stdout, "data"),
+      diagnostic.then(() => { throw new Error("Synthetic verifier did not start."); }),
+    ]);
+    const { group, members } = JSON.parse(String(output)) as { group: number; members: [number, string][] };
+    for (const [pid, started] of members) {
+      assert.equal(processGone(pid, started), false);
+      assert.equal(processGroup(pid), group);
+    }
+    t.after(() => {
+      for (const [pid, started] of members) if (!processGone(pid, started)) process.kill(pid, "SIGKILL");
+    });
+    parent.kill("SIGKILL");
+    await diagnostic;
+    const alive = () => members.some(([pid, started]) => !processGone(pid, started));
+    const deadline = performance.now() + 2500;
+    while (alive() && performance.now() < deadline) await delay(20);
+    assert.equal(alive(), false);
+  });
+}
+
+test("the private namespace verifier refuses incoming propagation and new nested aliases", () => {
+  const parent = "mnt:[12]";
+  const current = "mnt:[13]";
+  const snapshot = [
+    "10 1 8:1 / / rw - ext4 fixture rw",
+    "11 10 8:2 / /broker rw - ext4 fixture rw",
+  ].join("\n");
+  const broker = { path: "/broker", mountId: "11", identities: ["2:9", "1:2"] };
+  const state = { path: "/state", mountId: "10", identities: ["1:4", "1:2"] };
+  const worker = { path: "/tree", mountId: "10", identities: ["1:3", "1:2"] };
+  const check = (mounts: string, namespace = current) =>
+    mountPolicy.verifyPrivateWorkerMounts(parent, namespace, mounts, broker, state, [worker]);
+  assert.doesNotThrow(() => check(snapshot));
+  assert.throws(() => check(snapshot, parent), /private mount namespace/);
+  assert.throws(() => check(snapshot.replace("rw -", "rw master:8 -")), /propagat/);
+  assert.throws(() => check(snapshot + "\n12 10 8:2 / /tree/subdir/new-bind rw - ext4 fixture rw"), /worker mount/);
+  assert.throws(() => check(snapshot + "\n12 10 8:1 /state /tree/subdir/new-bind rw - ext4 fixture rw"), /worker mount/);
+});

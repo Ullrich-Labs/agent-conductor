@@ -8,15 +8,15 @@ type Mount = {
   readonly root: string;
   readonly point: string;
   readonly filesystem: string;
+  readonly propagates: boolean;
 };
 type MountObject = { readonly path: string; readonly mountId: string; readonly identities: readonly string[] };
 const identity = ({ dev, ino }: { dev: bigint; ino: bigint }) => dev + ":" + ino;
 // Linux O_PATH pins a directory, a regular file or the Unix socket without reading its data.
 const O_PATH = 0o10000000;
 // The alias check needs native filesystem-relative paths and device/inode identities.
-const workerFilesystems = new Set([
-  "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "zfs", "tmpfs", "ramfs", "squashfs", "erofs",
-]);
+const durableBrokerFilesystems = ["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "zfs"];
+const workerFilesystems = new Set([...durableBrokerFilesystems, "tmpfs", "ramfs", "squashfs", "erofs"]);
 
 export function parseLinuxMountInfo(text: string): ReadonlyMap<string, Mount> {
   const mounts = new Map<string, Mount>();
@@ -38,7 +38,8 @@ export function parseLinuxMountInfo(text: string): ReadonlyMap<string, Mount> {
     if (!isAbsolute(root) || !isAbsolute(point) || root !== normalize(root) || point !== normalize(point)) {
       throw new Error("Invalid Linux mount table path.");
     }
-    mounts.set(id, { id, device, root, point, filesystem });
+    const propagates = fields.slice(6, separator).some((field) => /^(?:shared|master|propagate_from):/.test(field));
+    mounts.set(id, { id, device, root, point, filesystem, propagates });
   }
   return mounts;
 }
@@ -52,8 +53,15 @@ function mountedSubtree(object: MountObject, table: ReadonlyMap<string, Mount>):
   return [covering, ...Array.from(table.values()).filter(({ id, point }) => id !== mount.id && within(object.path, point))];
 }
 
+export function assertDurableBrokerMount(broker: MountObject, table: ReadonlyMap<string, Mount>): void {
+  const [covering] = mountedSubtree(broker, table);
+  if (!durableBrokerFilesystems.includes(covering.filesystem)) {
+    throw new Error("Codex trial requires a durable broker filesystem.");
+  }
+}
+
 export function assertWorkerMountIsolation(broker: MountObject, sources: readonly MountObject[],
-  table: ReadonlyMap<string, Mount>): void {
+  table: ReadonlyMap<string, Mount>, separateMount = true): void {
   const brokerTree = mountedSubtree(broker, table);
   const unsupported = [...table.values()].filter(({ filesystem }) => !workerFilesystems.has(filesystem));
   for (const source of sources) {
@@ -61,13 +69,29 @@ export function assertWorkerMountIsolation(broker: MountObject, sources: readonl
     // An ancestor can determine lookup semantics. A nested mount can be included in the recursive bind.
     const unsafe = unsupported.find(({ point }) => within(point, source.path) || within(source.path, point));
     if (unsafe) throw new Error("Unsupported worker filesystem: " + unsafe.filesystem);
-    if (sourceTree.some(({ id }) => id === broker.mountId)) throw new Error("Worker mount shares the broker mount.");
+    if (separateMount && sourceTree.some(({ id }) => id === broker.mountId)) throw new Error("Worker mount shares the broker mount.");
     if (source.identities.includes(broker.identities[0]) || broker.identities.includes(source.identities[0]) ||
         sourceTree.some((left) => brokerTree.some((right) => left.device === right.device &&
           (within(left.root, right.root) || within(right.root, left.root))))) {
       throw new Error("Broker directory overlaps a worker mount source.");
     }
   }
+}
+
+export function verifyPrivateWorkerMounts(parentNamespace: string, namespace: string, snapshot: string,
+  broker: MountObject, state: MountObject, sources: readonly MountObject[]): void {
+  if (![parentNamespace, namespace].every((name) => /^mnt:\[\d+\]$/.test(name)) || namespace === parentNamespace) {
+    throw new Error("Codex worker requires a private mount namespace.");
+  }
+  const mounts = parseLinuxMountInfo(snapshot);
+  if ([...mounts.values()].some(({ propagates }) => propagates)) {
+    throw new Error("Codex worker mount namespace can propagate mounts.");
+  }
+  assertDurableBrokerMount(broker, mounts);
+  assertDurableBrokerMount(state, mounts);
+  assertWorkerMountIsolation(broker, [state], mounts, false);
+  assertWorkerMountIsolation(broker, sources, mounts);
+  assertWorkerMountIsolation(state, sources, mounts, false);
 }
 
 export function pinLinuxMountSource(path: string): number {

@@ -1,25 +1,190 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import type { RequestOptions } from "node:https";
-import { connect, createServer } from "node:net";
+import { connect, createServer, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import test, { type TestContext } from "node:test";
-import { createHostCodexBroker, readHostCodexLogin } from "../src/runtime/runner/host-codex-broker.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import * as host from "../src/runtime/runner/host-codex-broker.ts";
 import { pinCodexProvider, type ProviderSend } from "../src/runtime/runner/pinned-codex-provider.ts";
-import { assertDirectCodexBrokerEnvironment, startLiveCodexBroker, verifyCodexProviderCa } from "../src/runtime/runner/codex-live-broker.ts";
+import * as liveBroker from "../src/runtime/runner/codex-live-broker.ts";
 
-import { openCodexBrokerDirectory } from "../src/runtime/runner/codex-broker-directory.ts";
+import * as brokerFiles from "../src/runtime/runner/codex-broker-directory.ts";
 import { planWorkerSandbox } from "../src/runtime/runner/worker-sandbox.ts";
 
+const { openCodexBrokerDirectory } = brokerFiles;
+const { assertDirectCodexBrokerEnvironment, startLiveCodexBroker, verifyCodexProviderCa } = liveBroker;
+const { createHostCodexBroker, readHostCodexLogin } = host;
 const route = { host: "model.example.invalid", path: "/approved/responses", addresses: ["93.184.215.14"] };
 const refresh = { host: "login.example.invalid", path: "/approved/refresh", addresses: ["93.184.215.15"], clientId: "fixture" };
 const now = 1_000_000;
 const login = { bearer: "host-only-sentinel", account: "host-account-sentinel", expiresAt: now + 61_000 };
 const completed = 'data: {"type":"response.completed","response":{"status":"completed","account":"host-account-sentinel","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"READY"}]}]}}\n\n';
+
+function trialFixture(t: TestContext, existingBroker?: string) {
+  const root = trustedDirectory(t);
+  const broker = existingBroker ?? join(root, "broker");
+  const stateRoot = join(root, "state");
+  if (!existingBroker) mkdirSync(broker, { mode: 0o700 });
+  mkdirSync(stateRoot, { mode: 0o700 });
+  const identity = (path: string) => {
+    const { dev, ino } = statSync(path, { bigint: true });
+    return dev + ":" + ino;
+  };
+  const config = join(broker, "config.json");
+  const id = "4cddf901-a79a-445b-a31c-50252ef1889e";
+  const initial = JSON.stringify({ id, spent: 0, refreshPending: false });
+  const state = { path: join(stateRoot, "attempts.json"), id,
+    brokerIdentity: identity(broker), stateIdentity: identity(stateRoot),
+    initialSha256: createHash("sha256").update(initial).digest("hex") };
+  writeFileSync(state.path, initial, { mode: 0o600 });
+  return { config, broker, state, initial };
+}
+
+test("the approved trial spends at most three attempts across process restarts", (t) => {
+  const { config, state } = trialFixture(t);
+  const module = new URL("../src/runtime/runner/codex-broker-directory.ts", import.meta.url).href;
+  const code = `import { openCodexBrokerDirectory, openCodexTrialState } from ${JSON.stringify(module)};
+    const directory = openCodexBrokerDirectory(process.argv[1]);
+    let trial;
+    try {
+      trial = openCodexTrialState(directory, ${JSON.stringify(state)});
+      const attempt = trial.reserveAttempt(3);
+      if (process.argv[2] === "crash") process.kill(process.pid, "SIGKILL");
+      process.stdout.write(String(attempt));
+    } catch (error) {
+      process.stderr.write(error.message);
+      process.exitCode = 1;
+    } finally {
+      trial?.close();
+      directory.close();
+    }`;
+  const run = (mode = "") => spawnSync(process.execPath, ["--input-type=module", "-e", code, config, mode], { encoding: "utf8" });
+  const directory = openCodexBrokerDirectory(config);
+  try {
+    const trial = brokerFiles.openCodexTrialState(directory, state);
+    try { assert.match(run().stderr, /already active/); }
+    finally { trial.close(); }
+  } finally {
+    directory.close();
+  }
+  const first = run();
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.stdout, "1");
+  assert.equal(run("crash").signal, "SIGKILL");
+  const third = run();
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(third.stdout, "3");
+  const refused = run();
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /attempt limit/);
+});
+
+for (const fault of ["deleted marker", "rolled back record", "missing record", "replaced directory"] as const) {
+  test("the trial budget fails closed after a " + fault, (t) => {
+    const { config, broker, state, initial } = trialFixture(t);
+    const withState = (use: (trial: ReturnType<typeof brokerFiles.openCodexTrialState>) => void) => {
+      const directory = openCodexBrokerDirectory(config);
+      try {
+        const trial = brokerFiles.openCodexTrialState(directory, state);
+        try { use(trial); }
+        finally { trial.close(); }
+      } finally {
+        directory.close();
+      }
+    };
+    withState((trial) => assert.equal(trial.reserveAttempt(3), 1));
+    if (fault === "deleted marker") rmSync(join(broker, "approval-spent"));
+    if (fault === "rolled back record") writeFileSync(state.path, initial);
+    if (fault === "missing record") rmSync(state.path);
+    if (fault === "replaced directory") {
+      renameSync(broker, broker + "-old");
+      mkdirSync(broker, { mode: 0o700 });
+    }
+    assert.throws(() => withState((trial) => trial.reserveAttempt(3)), /trial state|attempt records/i);
+  });
+}
+
+test("a new reservation refuses while a prior sandbox process group survives the launcher", async (t) => {
+  const { config, state } = trialFixture(t);
+  const directory = openCodexBrokerDirectory(config);
+  t.after(() => directory.close());
+  const group = spawn("/usr/bin/sleep", ["30"], { detached: true, stdio: "ignore" });
+  const reaped = once(group, "close");
+  t.after(async () => { group.kill("SIGKILL"); await reaped; });
+  await once(group, "spawn");
+  const trial = brokerFiles.openCodexTrialState(directory, state);
+  try {
+    assert.equal(trial.reserveAttempt(3), 1);
+    trial.guardWorkerGroup(group.pid!);
+  } finally {
+    trial.close();
+  }
+  assert.throws(() => brokerFiles.openCodexTrialState(directory, state), /prior Codex worker group.*active/i);
+  group.kill("SIGKILL");
+  await reaped;
+  const retry = brokerFiles.openCodexTrialState(directory, state);
+  try { assert.equal(retry.reserveAttempt(3), 2); }
+  finally { retry.close(); }
+});
+
+test("restart cleans the private login temporary file after a crash before rename", (t) => {
+  const { config, broker, state } = trialFixture(t);
+  const original = writeFixtureLogin(join(broker, "auth.json"));
+  const module = new URL("../src/runtime/runner/codex-broker-directory.ts", import.meta.url).href;
+  const code = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { openCodexBrokerDirectory, openCodexTrialState } from ${JSON.stringify(module)};
+    const directory = openCodexBrokerDirectory(process.argv[1]);
+    const trial = openCodexTrialState(directory, ${JSON.stringify(state)});
+    trial.reserveAttempt(3);
+    trial.beginRefresh();
+    const rename = fs.renameSync;
+    fs.renameSync = (source, target) => {
+      if (target.endsWith('/auth.json')) process.kill(process.pid, 'SIGKILL');
+      else rename(source, target);
+    };
+    syncBuiltinESMExports();
+    directory.replaceLogin(directory.readLogin(), 'synthetic-only-interrupted-write');
+  `;
+  const crash = spawnSync(process.execPath, ["--input-type=module", "-e", code, config], { encoding: "utf8" });
+  assert.equal(crash.signal, "SIGKILL", crash.stderr);
+  const temporaryFiles = () => readdirSync(broker).filter((name) => name.startsWith(".codex-write-"));
+  assert.equal(temporaryFiles().length, 1);
+  const directory = openCodexBrokerDirectory(config);
+  try {
+    assert.throws(() => brokerFiles.openCodexTrialState(directory, state), /needs owner re-login or reconciliation/);
+    assert.deepEqual(temporaryFiles(), []);
+    assert.equal(JSON.parse(readFileSync(join(broker, "auth.json"), "utf8")).tokens.access_token, original);
+    const pending = JSON.parse(readFileSync(state.path, "utf8"));
+    assert.equal(pending.refreshPending, true);
+    assert.equal(pending.spent, 1);
+    writeFixtureLogin(join(broker, "auth.json"));
+    writeFileSync(state.path, JSON.stringify({ ...pending, refreshPending: false }));
+    const reconciled = brokerFiles.openCodexTrialState(directory, state);
+    try { assert.equal(reconciled.reserveAttempt(3), 2); }
+    finally { reconciled.close(); }
+  } finally {
+    directory.close();
+  }
+});
+
+test("locked recovery refuses a symlink in the private temporary-file namespace", (t) => {
+  const { config, broker, state } = trialFixture(t);
+  const unrelated = join(broker, "fixture");
+  writeFileSync(unrelated, "fixture stays intact", { mode: 0o600 });
+  symlinkSync(unrelated, join(broker, ".codex-write-3dc7f0a5-775b-4505-a355-a0cf53cf7c7f"));
+  const directory = openCodexBrokerDirectory(config);
+  try { assert.throws(() => brokerFiles.openCodexTrialState(directory, state), /unsafe Codex recovery file/i); }
+  finally { directory.close(); }
+  assert.equal(readFileSync(unrelated, "utf8"), "fixture stays intact");
+});
 
 function directory(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "live-"));
@@ -74,7 +239,8 @@ const resolveModel = async (host: string) => {
 };
 
 async function worker(t: TestContext, inputs: {
-  send: ProviderSend; readTime?: () => number; refreshEnabled?: boolean; requests?: string;
+  send: ProviderSend; readTime?: () => number; refreshEnabled?: boolean; requests?: string; loginFile?: string;
+  trial?: ReturnType<typeof trialFixture>["state"]; connected?: (bridge: Socket) => void;
 }) {
   const resolved: string[] = [];
   const provider = await pinCodexProvider({ responses: route, ...(inputs.refreshEnabled && { refresh }) },
@@ -86,7 +252,16 @@ async function worker(t: TestContext, inputs: {
       send: inputs.send,
     });
   const lease = inputs.refreshEnabled ? { ...login, refreshToken: "fixture-r" } : login;
-  const server = createHostCodexBroker({ provider, login: lease, signal: new AbortController().signal, now: inputs.readTime ?? (() => now) });
+  const store = inputs.loginFile && openCodexBrokerDirectory(inputs.loginFile);
+  const trial = store && brokerFiles.openCodexTrialState(store, inputs.trial ?? trialFixture(t, store.path).state);
+  let closeStore = () => {
+    try { if (trial) trial.close(); }
+    finally { if (store) store.close(); }
+  };
+  t.after(() => closeStore());
+  if (trial) trial.reserveAttempt(3);
+  const credentials = store ? host.openHostCodexLogin(store, lease.account, !!inputs.refreshEnabled, trial || undefined) : { login: lease };
+  const { server, whenIdle, needsReconciliation } = createHostCodexBroker({ provider, ...credentials, signal: new AbortController().signal, now: inputs.readTime ?? (() => now) });
   const socket = join(directory(t), "p.sock");
   t.after(() => { server.close(); server.closeAllConnections(); });
   server.listen(socket);
@@ -95,10 +270,18 @@ async function worker(t: TestContext, inputs: {
   t.after(() => bridge.destroy());
   const [ack] = await once(bridge, "data");
   assert.equal(String(ack), "R");
+  inputs.connected?.(bridge);
   bridge.write(inputs.requests ?? request(payload()));
   const chunks: Buffer[] = [];
-  for await (const chunk of bridge) chunks.push(chunk as Buffer);
-  return { response: Buffer.concat(chunks).toString(), resolved, socket };
+  try {
+    for await (const chunk of bridge) chunks.push(chunk as Buffer);
+  } catch (error) {
+    if (!inputs.connected || (error as NodeJS.ErrnoException).code !== "ERR_STREAM_PREMATURE_CLOSE") throw error;
+  }
+  await whenIdle();
+  closeStore();
+  closeStore = () => {};
+  return { response: Buffer.concat(chunks).toString(), resolved, socket, needsReconciliation: needsReconciliation?.() };
 }
 
 test("live mode is off by default and an explicit flag still requires the owner file", async (t) => {
@@ -227,23 +410,41 @@ test("a separately pinned refresh can run once after startup and its response st
   const fake = fakeProvider();
   let currentTime = now;
   const freshBearer = fakeJwt(login.account, 1200);
+  const loginFile = join(trustedDirectory(t), "auth.json");
+  const oldBearer = fakeJwt(login.account, 1061);
+  const oldId = "fixture-old-id";
+  const renewal = "fixture-rotated-refresh";
+  const newId = "fixture-rotated-id";
+  const oldTokens = { account_id: login.account, access_token: oldBearer, refresh_token: "fixture-r", id_token: oldId };
+  writeFileSync(loginFile, JSON.stringify({ auth_mode: "chatgpt", tokens: oldTokens }), { mode: 0o600 });
+  const previous = openSync(loginFile, "r");
+  t.after(() => closeSync(previous));
+  const before = fstatSync(previous);
   const calls: { options: RequestOptions; body: string }[] = [];
   const send: ProviderSend = async (options, body) => {
     calls.push({ options, body });
     if (options.path === refresh.path) {
-      return Object.assign(Readable.from([Buffer.from(JSON.stringify({ access_token: freshBearer }))]), {
+      return Object.assign(Readable.from([Buffer.from(JSON.stringify({ access_token: freshBearer,
+        refresh_token: renewal, id_token: newId }))]), {
         statusCode: 200, headers: { "content-type": "application/json" },
       });
     }
+    const file = statSync(loginFile);
+    assert.equal(file.mode & 0o777, 0o600);
+    assert.notEqual(file.ino, before.ino);
+    assert.deepEqual(JSON.parse(readFileSync(loginFile, "utf8")), { auth_mode: "chatgpt", tokens: {
+      ...oldTokens, access_token: freshBearer, refresh_token: renewal, id_token: newId,
+    } });
     return fake.send(options, body);
   };
-  const { response, resolved } = await worker(t, { send, refreshEnabled: true, readTime: () => {
+  const { response, resolved } = await worker(t, { send, refreshEnabled: true, loginFile, readTime: () => {
     const value = currentTime;
     currentTime = now + 1001;
     return value;
   } });
   assert.match(response, /^HTTP\/1.1 200 /);
   assert.ok(!response.includes(freshBearer));
+  assert.doesNotMatch(response, /fixture-(rotated|old)/);
   assert.deepEqual(resolved, [route.host, refresh.host]);
   assert.deepEqual(calls.map(({ options }) => [options.hostname, options.servername, options.path]), [
     [refresh.addresses[0], refresh.host, refresh.path], [route.addresses[0], route.host, route.path],
@@ -253,6 +454,124 @@ test("a separately pinned refresh can run once after startup and its response st
   assert.ok(headers && "authorization" in headers);
   assert.equal(headers.authorization, "Bearer " + freshBearer);
 });
+
+function refreshClock() {
+  let read = false;
+  return () => {
+    const value = read ? now + 1001 : now;
+    read = true;
+    return value;
+  };
+}
+
+function writeFixtureLogin(path: string) {
+  const bearer = fakeJwt(login.account, 1061);
+  writeFileSync(path, JSON.stringify({ auth_mode: "chatgpt",
+    tokens: { account_id: login.account, access_token: bearer, refresh_token: "fixture-r" } }), { mode: 0o600 });
+  return bearer;
+}
+
+test("a worker disconnect cannot cancel a pending token rotation", async (t) => {
+  const { broker, state } = trialFixture(t);
+  const loginFile = join(broker, "auth.json");
+  writeFixtureLogin(loginFile);
+  let peer: Socket;
+  const renewal = "fixture-disconnect-rotation";
+  const bearer = fakeJwt(login.account, 1200);
+  const { needsReconciliation, response } = await worker(t, {
+    loginFile, trial: state, refreshEnabled: true, readTime: refreshClock(), connected: (bridge) => { peer = bridge; },
+    send: async (options) => {
+      assert.equal(options.path, refresh.path);
+      assert.equal(JSON.parse(readFileSync(state.path, "utf8")).refreshPending, true);
+      peer.destroy();
+      await delay(40);
+      assert.equal(options.signal?.aborted, false);
+      return Object.assign(Readable.from([Buffer.from(JSON.stringify({ access_token: bearer, refresh_token: renewal }))]), {
+        statusCode: 200, headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  assert.equal(response, "");
+  assert.equal(needsReconciliation, false);
+  assert.equal(JSON.parse(readFileSync(state.path, "utf8")).refreshPending, false);
+  assert.equal(JSON.parse(readFileSync(loginFile, "utf8")).tokens.refresh_token, renewal);
+});
+
+for (const fault of ["invalid access", "write failure"] as const) {
+  test("an ambiguous refresh with " + fault + " blocks the next attempt", async (t) => {
+    const { broker, config, state } = trialFixture(t);
+    const loginFile = join(broker, "auth.json");
+    const original = writeFixtureLogin(loginFile);
+    const renewal = "fixture-rotation-sentinel";
+    const bearer = fault === "invalid access" ? "fixture-invalid-access" : fakeJwt(login.account, 1200);
+    const { response, needsReconciliation } = await worker(t, {
+      loginFile, trial: state, refreshEnabled: true, readTime: refreshClock(),
+      send: async (options) => {
+        assert.equal(options.path, refresh.path);
+        if (fault === "write failure") writeFileSync(loginFile, "fixture-external-update");
+        return Object.assign(Readable.from([Buffer.from(JSON.stringify({ access_token: bearer, refresh_token: renewal }))]), {
+          statusCode: 200, headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    assert.match(response, /^HTTP\/1.1 502 /);
+    assert.doesNotMatch(response, /sentinel|invalid-access|external-update/);
+    assert.equal(needsReconciliation, true);
+    if (fault === "invalid access") {
+      const tokens = JSON.parse(readFileSync(loginFile, "utf8")).tokens;
+      assert.equal(tokens.refresh_token, renewal);
+      assert.equal(tokens.access_token, original);
+    } else {
+      assert.equal(readFileSync(loginFile, "utf8"), "fixture-external-update");
+      assert.ok(!readdirSync(broker).some((name) => name.startsWith(".codex-write-")));
+    }
+    const reopened = openCodexBrokerDirectory(config);
+    try {
+      assert.throws(() => brokerFiles.openCodexTrialState(reopened, state), /^Error: Codex refresh needs owner re-login or reconciliation\.$/);
+    } finally {
+      reopened.close();
+    }
+  });
+}
+
+test("refresh DNS must match its own pins before any provider request", async () => {
+  const fake = fakeProvider();
+  await assert.rejects(pinCodexProvider({ responses: route, refresh }, "fixture CA", {
+    resolve: async (host) => host === refresh.host ? [...refresh.addresses, ...route.addresses] : resolveModel(host),
+    send: fake.send,
+  }), /DNS did not match address pins/);
+  assert.equal(fake.calls.length, 0);
+});
+
+for (const failure of ["redirect", "transport", "malformed"] as const) {
+  test("refresh " + failure + " leaves the login intact and gives the worker a fixed error", async (t) => {
+    const sentinel = "fixture-private-refresh-sentinel";
+    const loginFile = join(trustedDirectory(t), "auth.json");
+    const bearer = fakeJwt(login.account, 1061);
+    const original = JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: login.account,
+      access_token: bearer, refresh_token: sentinel } });
+    writeFileSync(loginFile, original, { mode: 0o600 });
+    const calls: string[] = [];
+    const send: ProviderSend = async (options) => {
+      calls.push(options.path ?? "");
+      if (failure === "transport") throw new Error(sentinel);
+      return Object.assign(Readable.from([Buffer.from(sentinel)]), {
+        statusCode: failure === "redirect" ? 307 : 200,
+        headers: { "content-type": "application/json", location: "/" + sentinel },
+      });
+    };
+    let currentTime = now;
+    const { response } = await worker(t, { send, refreshEnabled: true, loginFile, readTime: () => {
+      const value = currentTime;
+      currentTime = now + 1001;
+      return value;
+    } });
+    assert.match(response, /^HTTP\/1.1 502 /);
+    assert.doesNotMatch(response, /sentinel|location:|READY/i);
+    assert.deepEqual(calls, [refresh.path]);
+    assert.equal(readFileSync(loginFile, "utf8"), original);
+  });
+}
 
 test("the broker refuses provider text that differs from the fixed trial reply", async (t) => {
   const fake = fakeProvider(200, completed.replace("READY", login.bearer));
@@ -332,10 +651,6 @@ test("broker file operations stay anchored to the verified directory if its path
   writeFileSync(join(broker, "fixture"), "replacement", { mode: 0o600 });
   assert.throws(() => directory.assertCurrent(), /directory changed/i);
   assert.equal(readFileSync(directory.entry("fixture"), "utf8"), "original");
-  directory.spendApproval();
-  assert.ok(existsSync(join(original, "approval-spent")));
-  assert.ok(!existsSync(join(broker, "approval-spent")));
-  assert.throws(() => directory.spendApproval(), { code: "EEXIST" });
 });
 
 test("the worker can reach the anchored broker socket by its verified path", async (t) => {
@@ -357,6 +672,17 @@ test("the worker can reach the anchored broker socket by its verified path", asy
   broker.close();
   await closed;
   assert.equal(existsSync(join(root, "provider.sock")), false);
+});
+
+test("the owner approval digest covers the exact refresh policy and its pinned route", () => {
+  const path = "/synthetic/broker";
+  const base = { live: true, responses: route, attemptLimit: 3 };
+  const approved = Buffer.from(JSON.stringify({ ...base, allowRefresh: true, refresh }));
+  const digest = createHash("sha256").update(path + "\0").update(approved).digest("hex");
+  assert.ok(liveBroker.matchesCodexOwnerApproval(path, approved, digest));
+  assert.equal(liveBroker.matchesCodexOwnerApproval(path, Buffer.from(JSON.stringify(base)), digest), false);
+  const changed = Buffer.from(JSON.stringify({ ...base, allowRefresh: true, refresh: { ...refresh, path: "/another/route" } }));
+  assert.equal(liveBroker.matchesCodexOwnerApproval(path, changed, digest), false);
 });
 
 test("the approved provider CA digest binds the exact bytes passed to TLS", async () => {

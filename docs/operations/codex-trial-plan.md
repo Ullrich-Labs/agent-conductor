@@ -1,9 +1,6 @@
 # First Codex trial decision
 
-**Risk (starts ONLY at Approval 3, the live run):** it uses the same subscription
-as the Sol coding worker and Astra reviewer on every project; a restriction
-would stop all of that work. Today's approval (Approval 1) does not contact the
-provider or touch the account.
+**Risk (starts only at Approval 3, the live run).** The proposed unofficial client path can put the dedicated trial Codex account at risk of restriction. The owner operates the trial. Offline rehearsals use a fake provider and synthetic credentials. [Recorded owner decisions](codex-approval3-prep.md#recorded-owner-decisions)
 
 **Decision now, yes or no.** Approve a rehearsal with a fake provider and fake
 credentials. You may decline. This trial only affects whether another person
@@ -49,7 +46,7 @@ rehearsal.
 4. **Allow forwarding the account header Codex requires (Yes / No).**
    The broker currently drops that header. If the live trial goes ahead, adding
    it will likely send account-identifying information to the provider. That
-   raises the shared-account risk at Approval 3.
+   increases the account data sent at Approval 3.
 
 ## Approval 3 checklist
 
@@ -66,26 +63,23 @@ Record a yes or no for each item. Every item except the refresh route needs a ye
 5. **Model route (Yes / No).** Approve the verified model address.
 6. **Refresh route (Yes / No).** Approve renewing the token at the verified
    address. A no still allows the trial if the current login has more than 60 seconds left.
-7. **Allowance (Yes / No).** Approve one request attempt for one metered
-   GPT-6.2 Sol turn at high effort and standard tier. Check allowance first.
+7. **Allowance (Yes / No).** Approve up to three total attempts for the fixed
+   GPT-6.2 Sol turn at high effort and standard speed. Check allowance first.
 8. **Account terms (Yes / No).** Accept the risk below.
 
-The broker would use your subscription's OAuth login through an unofficial
+The broker would use the dedicated trial account's OAuth login through an unofficial
 client path. That may breach subscription terms or get your account flagged
 or restricted. The provider has not confirmed this use is allowed. If that
 happens, the operator stops the broker and tells you. Account recovery is
 between you and provider support.
 
-**Alternative.** Use a separate subscription for the trial. This removes the
-shared-account risk and costs a separate plan.
+## Run the approved fixed turn
 
-## Run one approved turn
-
-Resume the rehearsed session and ask for a fixed word. The proposed
-512-token limit may spend the turn with no usable result at high effort.
-The provider may reject the limit. Stop on any mismatch, refusal, boundary
-failure or unclear outcome. Confirm cancellation or resolve the attempt.
-Record the result, allowance change and cleanup.
+Resume the rehearsed session and send `Reply with exactly READY.` The broker
+admits at most one model request per attempt. Stop on any mismatch, refusal,
+boundary failure or unclear outcome. Confirm cancellation or resolve the
+attempt before considering another, and stop after success. Record the
+result, allowance change and cleanup.
 
 Success requires records from the test computer showing which Codex process
 sent the request and which exact saved conversation it loaded. It also

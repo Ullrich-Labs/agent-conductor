@@ -45,7 +45,7 @@ function inspectProcess(pid: number) {
   const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
   const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(/\s+/);
   if (!/^[0-9]+$/.test(fields[19] ?? "") || !/^[0-9]+$/.test(fields[1] ?? "")) throw new Error("Invalid process status.");
-  return { started: fields[19], parent: Number(fields[1]), ended: fields[0] === "Z" || fields[0] === "X" };
+  return { started: fields[19], parent: Number(fields[1]), group: Number(fields[2]), ended: fields[0] === "Z" || fields[0] === "X" };
 }
 
 /** Linux start time in ticks since boot, compared as a string to preserve its identity. */
@@ -55,6 +55,15 @@ export function processStart(pid: number, parent?: number): string | undefined {
     return !info.ended && (parent === undefined || info.parent === parent) ? info.started : undefined;
   } catch {
     return undefined;
+  }
+}
+
+export function processGroup(pid: number): number | undefined {
+  try {
+    const info = inspectProcess(pid);
+    if (!info.ended) return info.group;
+  } catch {
+    return;
   }
 }
 

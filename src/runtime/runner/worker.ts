@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync,
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, rmSync,
   writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer, type Server } from "node:net";
@@ -22,6 +22,7 @@ import { clearRelayProxyEnvironment, postDirect } from "./relay-http.ts";
 import { approvedCodexRehearsalProvider, readRehearsalReply } from "./approved-codex-rehearsal.ts";
 import { REHEARSAL_PROMPT } from "./rehearsal-transport.ts";
 import { planWorkerSandbox } from "./worker-sandbox.ts";
+import { sandboxIdentity } from "./sandbox-identity.ts";
 
 export interface WorkerJob {
   readonly reference: string;
@@ -45,22 +46,6 @@ request.setTimeout(3000, () => request.destroy());
 request.on("error", () => { process.exitCode = 1; });
 process.stdin.pipe(request);
 `;
-
-async function sandboxIdentity(info: Readable, monitor: number | undefined) {
-  const ready = cliRecord(await readMessage(info, 8192));
-  const pid = ready?.["child-pid"];
-  const network = ready?.["net-namespace"];
-  if (typeof pid !== "number" || monitor === undefined || typeof network !== "number" ||
-      !Number.isSafeInteger(network) || network === statSync("/proc/self/ns/net").ino) {
-    throw new Error("Invalid sandbox readiness signal.");
-  }
-  const started = processStart(pid, monitor);
-  const namespacePids = /^NSpid:\s*(.+)$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1].trim().split(/\s+/);
-  if (!started || !namespacePids || namespacePids.length < 2 || namespacePids.at(-1) !== "1") {
-    throw new Error("Unconfirmed sandbox namespace owner.");
-  }
-  return { pid, started };
-}
 
 function listen(server: Server, path: string): Promise<void> {
   return new Promise((resolve, reject) => {

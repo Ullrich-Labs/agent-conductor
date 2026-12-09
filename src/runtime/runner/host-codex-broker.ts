@@ -2,7 +2,7 @@ import type { ServerResponse } from "node:http";
 import { cliRecord } from "../cli-config.ts";
 import { fixedCodexTrialResponse } from "./approved-codex-rehearsal.ts";
 import type { pinCodexProvider, ProviderReply } from "./pinned-codex-provider.ts";
-import { rehearsalReceiver } from "./rehearsal-request.ts";
+import { rehearsalReceiver, type AcceptedRehearsalRequest } from "./rehearsal-request.ts";
 
 interface HostCodexLogin {
   readonly bearer: string;
@@ -18,13 +18,59 @@ function credentialJson(value: string | Uint8Array, message: string): unknown {
   catch { throw new Error(message); }
 }
 
-export function readHostCodexLogin(value: string | Uint8Array, account: string, allowRefresh: boolean): HostCodexLogin {
+function subscriptionAuth(value: string | Uint8Array, account: string) {
   const auth = cliRecord(credentialJson(value, "Invalid Codex subscription login JSON."));
   const tokens = cliRecord(auth?.tokens);
   if (auth?.auth_mode !== "chatgpt" || tokens?.account_id !== account || !account) {
     throw new Error("Unsupported Codex subscription login.");
   }
+  return { auth, tokens };
+}
+
+export function readHostCodexLogin(value: string | Uint8Array, account: string, allowRefresh: boolean): HostCodexLogin {
+  const { tokens } = subscriptionAuth(value, account);
   return codexLease(tokens.access_token, account, allowRefresh ? tokens.refresh_token : undefined);
+}
+
+type RefreshRecovery = { beginRefresh(): void; finishRefresh(): void };
+type RefreshWriteback = { begin(): void; persist(reply: unknown): HostCodexLogin };
+
+/** Read one broker-owned login and bind refresh write-back to that same private file. */
+export function openHostCodexLogin(file: {
+  readLogin(): Buffer;
+  replaceLogin(previous: Buffer, updated: string): void;
+}, account: string, allowRefresh: boolean, recovery?: RefreshRecovery): { login: HostCodexLogin; writeback?: RefreshWriteback } {
+  let previous = file.readLogin();
+  const { auth, tokens } = subscriptionAuth(previous, account);
+  const login = codexLease(tokens.access_token, account, allowRefresh ? tokens.refresh_token : undefined);
+  if (!allowRefresh) return { login };
+  if (!recovery) throw new Error("Codex refresh requires a durable recovery record.");
+  const { beginRefresh, finishRefresh } = recovery;
+  function save(updated: Record<string, unknown>) {
+    const next = JSON.stringify({ ...auth, tokens: updated });
+    file.replaceLogin(previous, next);
+    previous = Buffer.from(next);
+  }
+  function persist(reply: unknown) {
+    const value = cliRecord(reply);
+    const renewal = value?.refresh_token === undefined ? login.refreshToken : value.refresh_token;
+    if (!credentialToken(renewal)) throw new Error("Invalid Codex refresh token response.");
+    // The provider may already have invalidated the old grant even if its access lease is unusable.
+    if (renewal !== login.refreshToken) save({ ...tokens, refresh_token: renewal });
+    const idToken = value?.id_token;
+    if (idToken !== undefined && !credentialToken(idToken)) throw new Error("Invalid Codex refresh token response.");
+    const renewed = codexLease(value?.access_token, account, renewal);
+    const { bearer } = renewed;
+    const updated = { ...tokens, access_token: bearer, refresh_token: renewal, ...(idToken !== undefined && { id_token: idToken }) };
+    save(updated);
+    finishRefresh();
+    return renewed;
+  }
+  return { login, writeback: { begin: beginRefresh, persist } };
+}
+
+function credentialToken(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 16_384 && /^[\x21-\x7e]+$/.test(value);
 }
 
 function codexLease(bearer: unknown, account: string, refreshToken?: unknown): HostCodexLogin {
@@ -39,7 +85,7 @@ function codexLease(bearer: unknown, account: string, refreshToken?: unknown): H
     throw new Error("Unsupported Codex access claims.");
   }
   return { bearer, account, expiresAt: exp * 1000,
-    ...(typeof refreshToken === "string" && refreshToken.length <= 16_384 && refreshToken.length > 0 && { refreshToken }) };
+    ...(credentialToken(refreshToken) && { refreshToken }) };
 }
 
 export function hasCodexLoginTime(login: HostCodexLogin, now: number): boolean {
@@ -88,16 +134,20 @@ function finish(res: ServerResponse, status: number): void {
 }
 
 /** Host-side peer of the sandbox's preconnected, process-attesting rehearsal bridge. */
-export function createHostCodexBroker({ provider, login, signal, now = Date.now }: {
+export function createHostCodexBroker({ provider, login, writeback, signal, now = Date.now }: {
   readonly provider: Awaited<ReturnType<typeof pinCodexProvider>>;
   readonly login: HostCodexLogin;
+  readonly writeback?: RefreshWriteback;
   readonly signal: AbortSignal;
   readonly now?: () => number;
 }) {
   signal.throwIfAborted();
   if (!hasCodexLoginTime(login, now())) throw new Error("Codex login has less than 60 seconds remaining.");
   let lease: HostCodexLogin | undefined = login;
-  const server = rehearsalReceiver(async ({ evidence, payload, body }, res) => {
+  let completed = false;
+  let recoveryRequired = false;
+  let request = Promise.resolve();
+  async function forward({ evidence, payload, body }: AcceptedRehearsalRequest, res: ServerResponse) {
     let activeLogin = lease;
     lease = undefined;
     if (evidence.senderExecutable !== "native") return finish(res, 403);
@@ -107,11 +157,16 @@ export function createHostCodexBroker({ provider, login, signal, now = Date.now 
     const deadline = AbortSignal.any([signal, peer.signal, AbortSignal.timeout(45_000)]);
     try {
       if (!hasCodexLoginTime(activeLogin, now())) {
-        if (!provider.refresh || !activeLogin.refreshToken) return finish(res, 503);
-        const renewal = await provider.refresh(activeLogin.refreshToken, deadline);
-        const value = cliRecord(credentialJson(await readReply(renewal, /^application\/json(?:\s*;.*)?$/i, 65_536),
-          "Invalid Codex refresh JSON."));
-        activeLogin = codexLease(value?.access_token, activeLogin.account);
+        if (!provider.refresh || !writeback || !activeLogin.refreshToken) return finish(res, 503);
+        deadline.throwIfAborted();
+        recoveryRequired = true;
+        writeback.begin();
+        // Once sent, settle rotation on the host even if the worker or launcher is cancelled.
+        const renewal = await provider.refresh(activeLogin.refreshToken, AbortSignal.timeout(45_000));
+        const value = credentialJson(await readReply(renewal, /^application\/json(?:\s*;.*)?$/i, 65_536),
+          "Invalid Codex refresh JSON.");
+        activeLogin = writeback.persist(value);
+        recoveryRequired = false;
         if (!hasCodexLoginTime(activeLogin, now())) return finish(res, 503);
       }
       deadline.throwIfAborted();
@@ -120,12 +175,17 @@ export function createHostCodexBroker({ provider, login, signal, now = Date.now 
       if (!confirmedReady(stream)) return finish(res, 502);
       deadline.throwIfAborted();
       // The worker receives locally constructed events. Upstream headers, errors and data never cross this socket.
+      completed = true;
       const result = fixedCodexTrialResponse(body.model as string);
       res.writeHead(200, { "content-type": "text/event-stream", "content-length": Buffer.byteLength(result),
         "cache-control": "no-store", connection: "close" }).end(result);
     } catch {
       finish(res, signal.aborted ? 410 : 502);
     }
+  }
+  const server = rehearsalReceiver((accepted, res) => {
+    request = forward(accepted, res);
+    return request;
   }, undefined, 50_000);
   server.once("close", () => {
     lease = undefined;
@@ -137,5 +197,5 @@ export function createHostCodexBroker({ provider, login, signal, now = Date.now 
     server.closeAllConnections();
   }
   signal.addEventListener("abort", stop, { once: true });
-  return server;
+  return { server, whenIdle: () => request, completed: () => completed, needsReconciliation: () => recoveryRequired };
 }
