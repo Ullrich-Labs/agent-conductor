@@ -700,6 +700,16 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.deepEqual(page.requests, [apiPath]);
     assert.match(page.root.html, /<h1>Weekly report<\/h1>/);
     assert.match(page.root.html, /name="week" type="date" value="2026-03-02"/);
+    const weekLinks = [...page.root.html.matchAll(/<a [^>]*href="([^"]+)"[^>]*>(Previous week|Next week)<\/a>/g)];
+    assert.deepEqual(weekLinks.map(([, , label]) => label), ["Previous week", "Next week"]);
+    for (const [[, href], monday] of [[weekLinks[0], "2026-02-23"], [weekLinks[1], "2026-03-09"]]) {
+      const destination = href.replace("&amp;", "&");
+      assert.equal(destination, `/insights?view=weekly&week=${monday}`);
+      assert.equal((await request(destination)).statusCode, 200);
+      const adjacent = await request(`/api${destination}`);
+      assert.equal(adjacent.statusCode, 200);
+      assert.equal(adjacent.json().week.startDate, monday);
+    }
     assert.match(page.root.html, /Print report/);
     assert.match(page.root.html, /America\/New_York/);
     assert.match(page.root.html, /Mean absolute forecast error<\/th><td>4 min<\/td>\s*<td>3 min<\/td><td>\+1 min/);

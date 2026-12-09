@@ -92,7 +92,10 @@ export function readWeeklyReport(db: Db, now: number, timezone: string, date: st
   return readTransaction(db, () => {
     const current = readWeek(db, weeks.week);
     const previous = readWeek(db, weeks.previousWeek);
-    return { timezone, minimumSamples: MINIMUM_SAMPLES, week: current.period, previousWeek: previous.period, batches: current.batches };
+    return {
+      timezone, minimumSamples: MINIMUM_SAMPLES, week: current.period, previousWeek: previous.period,
+      navigation: weeks.navigation, batches: current.batches,
+    };
   });
 }
 

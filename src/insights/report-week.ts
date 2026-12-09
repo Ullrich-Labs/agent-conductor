@@ -13,6 +13,11 @@ function dateKey(day: number): string {
   return new Date(day).toISOString().split("T")[0];
 }
 
+function selectableDateKey(day: number): string | null {
+  const year = new Date(day).getUTCFullYear();
+  return year >= 1 && year <= 9999 ? dateKey(day) : null;
+}
+
 // Use a UTC day number for calendar arithmetic, then resolve each boundary in the configured zone.
 function localCalendarDay(at: number, calendar: Intl.DateTimeFormat): number {
   const parts = calendar.formatToParts(at);
@@ -49,9 +54,11 @@ export function reportWeeks(date: string | null, now: number, timezone: string) 
   }
 
   const monday = day - ((new Date(day).getUTCDay() + 6) % 7) * DAY_MS;
+  const previousMonday = monday - WEEK_MS;
+  const nextMonday = monday + WEEK_MS;
   const from = localDayStart(monday, calendar);
-  const until = localDayStart(monday + WEEK_MS, calendar);
-  const previousFrom = localDayStart(monday - WEEK_MS, calendar);
+  const until = localDayStart(nextMonday, calendar);
+  const previousFrom = localDayStart(previousMonday, calendar);
   let observedUntil = Math.max(from, Math.min(now, until));
   let previousObservedUntil = Math.max(previousFrom, Math.min(now, from));
   if (from < now && now < until) {
@@ -62,8 +69,11 @@ export function reportWeeks(date: string | null, now: number, timezone: string) 
   }
   const week: ReportWeek = { startDate: dateKey(monday), endDate: dateKey(monday + 6 * DAY_MS), from, until, observedUntil };
   const previousWeek: ReportWeek = {
-    startDate: dateKey(monday - WEEK_MS), endDate: dateKey(monday - DAY_MS),
+    startDate: dateKey(previousMonday), endDate: dateKey(monday - DAY_MS),
     from: previousFrom, until: from, observedUntil: previousObservedUntil,
   };
-  return { week, previousWeek };
+  return {
+    week, previousWeek,
+    navigation: { previousDate: selectableDateKey(previousMonday), nextDate: selectableDateKey(nextMonday) },
+  };
 }
