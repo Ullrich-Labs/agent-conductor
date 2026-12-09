@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { within } from "./platform.ts";
 
@@ -10,7 +10,7 @@ type Mount = {
   readonly filesystem: string;
   readonly propagates: boolean;
 };
-type MountObject = { readonly path: string; readonly mountId: string; readonly identities: readonly string[] };
+export type MountObject = { readonly path: string; readonly mountId: string; readonly identities: readonly string[] };
 const identity = ({ dev, ino }: { dev: bigint; ino: bigint }) => dev + ":" + ino;
 // Linux O_PATH pins a directory, a regular file or the Unix socket without reading its data.
 const O_PATH = 0o10000000;
@@ -79,7 +79,7 @@ export function assertWorkerMountIsolation(broker: MountObject, sources: readonl
 }
 
 export function verifyPrivateWorkerMounts(parentNamespace: string, namespace: string, snapshot: string,
-  broker: MountObject, state: MountObject, sources: readonly MountObject[]): void {
+  broker: MountObject, state: MountObject, reports: MountObject, sources: readonly MountObject[]): void {
   if (![parentNamespace, namespace].every((name) => /^mnt:\[\d+\]$/.test(name)) || namespace === parentNamespace) {
     throw new Error("Codex worker requires a private mount namespace.");
   }
@@ -92,6 +92,19 @@ export function verifyPrivateWorkerMounts(parentNamespace: string, namespace: st
   assertWorkerMountIsolation(broker, [state], mounts, false);
   assertWorkerMountIsolation(broker, sources, mounts);
   assertWorkerMountIsolation(state, sources, mounts, false);
+  assertWorkerMountIsolation(reports, [broker, state, ...sources], mounts, false);
+}
+
+/** Inspect an inherited file in this namespace while keeping its original verified descriptor. */
+export function inspectInheritedFile(path: string, fd: number, table: ReadonlyMap<string, Mount>): MountObject {
+  const file = fstatSync(fd, { bigint: true });
+  const covering = [...table.values()].filter(({ point }) => within(point, path))
+    .sort((a, b) => b.point.length - a.point.length);
+  const [mount, next] = covering;
+  if (!file.isFile() || !mount || next?.point === mount.point || path !== realpathSync(path)) {
+    throw new Error("Invalid inherited worker file mount.");
+  }
+  return inspectMountIdentity(path, identity(file), mount.id);
 }
 
 export function pinLinuxMountSource(path: string): number {
@@ -111,12 +124,16 @@ export function pinLinuxMountSource(path: string): number {
 
 export function inspectLinuxMountSource(path: string, fd: number): MountObject {
   const mountId = /^mnt_id:\s*(\d+)$/m.exec(readFileSync("/proc/self/fdinfo/" + fd, "utf8"))?.[1];
-  const opened = identity(fstatSync(fd, { bigint: true }));
+  if (!mountId) throw new Error("Could not identify worker or broker mount.");
+  return inspectMountIdentity(path, identity(fstatSync(fd, { bigint: true })), mountId);
+}
+
+function inspectMountIdentity(path: string, opened: string, mountId: string): MountObject {
   const identities: string[] = [];
   for (let ancestor = path; ; ancestor = dirname(ancestor)) {
     identities.push(identity(lstatSync(ancestor, { bigint: true })));
     if (ancestor === dirname(ancestor)) break;
   }
-  if (!mountId || opened !== identities[0]) throw new Error("Worker or broker mount source changed.");
+  if (opened !== identities[0]) throw new Error("Worker or broker mount source changed.");
   return { path, identities, mountId };
 }

@@ -4,6 +4,7 @@ import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, open
   unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { cliRecord } from "../cli-config.ts";
+import { CodexTrialRefusal } from "./codex-trial-refusal.ts";
 import { checkStateMounts, processGroup, processStart, readBootId, readPidNamespace, within } from "./platform.ts";
 
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
@@ -257,6 +258,14 @@ export function openCodexTrialState(broker: BrokerDirectory, expected: ReturnTyp
     broker.cleanupInterruptedWrites();
     directory.cleanupInterruptedWrites();
   };
+  function availableAttempt(limit: number) {
+    const { raw, spent } = read();
+    requireStoppedWorkerGroup(directory);
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CODEX_TRIAL_ATTEMPTS || spent >= limit) {
+      throw new CodexTrialRefusal("attempts-exhausted", "Codex trial attempt limit reached.");
+    }
+    return { raw, spent };
+  }
   try {
     if (broker.identity() !== expected.brokerIdentity || directory.identity() !== expected.stateIdentity) {
       throw new Error("Codex trial state directory identity changed.");
@@ -269,12 +278,9 @@ export function openCodexTrialState(broker: BrokerDirectory, expected: ReturnTyp
     read();
     return {
       directory,
+      assertReady(limit: number) { availableAttempt(limit); },
       reserveAttempt(limit: number) {
-        const { raw, spent } = read();
-        requireStoppedWorkerGroup(directory);
-        if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CODEX_TRIAL_ATTEMPTS || spent >= limit) {
-          throw new Error("Codex trial attempt limit reached.");
-        }
+        const { raw, spent } = availableAttempt(limit);
         // An interrupted pair is refused on restart. No launch can follow a partial reservation.
         write(raw, spent + 1, false);
         broker.markAttempt(spent);

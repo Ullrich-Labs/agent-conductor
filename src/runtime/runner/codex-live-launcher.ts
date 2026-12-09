@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { closeSync, constants, mkdirSync, mkdtempSync, openSync, readlinkSync, rmSync } from "node:fs";
-import { dirname, extname, isAbsolute, join } from "node:path";
+import { closeSync, mkdirSync, readlinkSync } from "node:fs";
+import { dirname, extname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -8,8 +8,10 @@ import { cliCommand } from "../cli-ssh.ts";
 import { readRehearsalReply } from "./approved-codex-rehearsal.ts";
 import { CODEX_LAUNCH_GRANT } from "./codex-live-lifetime.ts";
 import { startLiveCodexBroker } from "./codex-live-broker.ts";
+import { claimCodexLaunchPreflight, codexRuntimeSha256, verifyCodexExecutableFd } from "./codex-live-operator.ts";
+import { CodexTrialRefusal } from "./codex-trial-refusal.ts";
 import { bindProvisionedCodex, launchSeal, prepareCodexProvisioning } from "./launch.ts";
-import { copyNativeHistory, nativeStoreStamp, sameNativeStore, type NativeStore } from "./native-store.ts";
+import { copyNativeHistory, nativeStoreStamp, sameNativeStore } from "./native-store.ts";
 import { processGone } from "./platform.ts";
 import { REHEARSAL_PROMPT } from "./rehearsal-transport.ts";
 import { planWorkerSandbox, WORKER_PROVIDER_FD, type WorkerSandboxPlan } from "./worker-sandbox.ts";
@@ -17,16 +19,22 @@ import { sandboxIdentity } from "./sandbox-identity.ts";
 
 type WorkerMounts = ReturnType<WorkerSandboxPlan["pinLiveBrokerMounts"]>;
 
+export function codexLiveLauncherFiles() {
+  return [fileURLToPath(import.meta.url),
+    fileURLToPath(new URL("./codex-live-mount-verifier" + extname(import.meta.url), import.meta.url))] as const;
+}
+
 /** Transfer the sealed executable at fd 4 and the broker's mounts starting at fd 5. */
 export function spawnLiveCodexWorker(executableFd: number, mounts: WorkerMounts,
   start: (program: string, args: string[], options: SpawnOptions) => ChildProcess = spawn): ChildProcess {
   try {
     return start("/usr/bin/unshare", ["--user", "--map-current-user", "--mount", "--propagation", "private", "--",
       "/usr/bin/prlimit", "--core=0:0", "--", process.execPath,
-      fileURLToPath(new URL("./codex-live-mount-verifier" + extname(import.meta.url), import.meta.url)),
+      codexLiveLauncherFiles()[1],
       JSON.stringify({ parentNamespace: readlinkSync("/proc/self/ns/mnt"),
         lifetimeFd: WORKER_PROVIDER_FD + mounts.fds.length + 1,
-        handoff: { args: mounts.args, sources: mounts.sources, broker: mounts.broker, state: mounts.state } })], {
+        handoff: { args: mounts.args, sources: mounts.sources, broker: mounts.broker, state: mounts.state,
+          reports: mounts.reports, readme: mounts.readme } })], {
       stdio: ["pipe", "pipe", "ignore", "pipe", executableFd, ...mounts.fds, "pipe"],
       detached: true, cwd: "/", env: { PATH: "/usr/bin:/bin", LANG: "C" },
     });
@@ -36,28 +44,21 @@ export function spawnLiveCodexWorker(executableFd: number, mounts: WorkerMounts,
   }
 }
 
-/** Local-only entry point for the operator's already verified session and disposable checkout. */
-export async function launchLiveCodexTrial(options: {
-  readonly configPath: string;
-  readonly executable: string;
-  readonly nativeStore: NativeStore;
-  readonly tree: string;
-  readonly signal: AbortSignal;
-}) {
-  const { configPath, executable, nativeStore, tree } = options;
+/** The local operator is the sole issuer of the proof required by the launcher and broker. */
+export async function launchLiveCodexTrial(proof: object) {
+  const approved = claimCodexLaunchPreflight(proof);
+  const { configPath, executable, executableFd, nativeStore, scratch, signal } = approved;
   const cancel = new AbortController();
   // Keep caller-supplied abort reasons outside diagnostics.
   const stop = () => cancel.abort();
   const deadline = AbortSignal.any([cancel.signal, AbortSignal.timeout(60_000)]);
-  if (options.signal.aborted || ![configPath, executable, tree].every(isAbsolute)) throw new Error("Codex live trial is unavailable.");
-  options.signal.addEventListener("abort", stop, { once: true });
-  let scratch: string | undefined;
+  signal.throwIfAborted();
+  signal.addEventListener("abort", stop, { once: true });
   let broker: Awaited<ReturnType<typeof startLiveCodexBroker>> | undefined;
   try {
     if (!sameNativeStore(nativeStore, nativeStoreStamp(nativeStore.path, nativeStore.history, nativeStore.session))) {
       throw new Error("Codex trial session no longer matches the selected rollout.");
     }
-    scratch = mkdtempSync(join(dirname(nativeStore.path), "live-"));
     const home = join(scratch, "home");
     mkdirSync(home, { mode: 0o700 });
     copyNativeHistory(nativeStore, home);
@@ -66,19 +67,16 @@ export async function launchLiveCodexTrial(options: {
     const draft = prepareCodexProvisioning(executable, { reference: nativeStore.session, key: "live-trial", command },
       join(scratch, "config"), true);
     const launch = bindProvisionedCodex(draft, nativeStore);
-    const plan = planWorkerSandbox(launch, true, tree, scratch,
-      { home, socket: join(dirname(configPath), "provider.sock"), live: true });
-    broker = await startLiveCodexBroker(configPath, deadline, plan);
-    const executableFd = openSync(executable, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    let mounts: WorkerMounts;
-    try {
-      if (launchSeal(launch, executableFd) !== launch.seal) throw new Error("Codex trial launch seal changed.");
-      mounts = broker.workerArgs(executableFd);
-    } catch (error) {
-      closeSync(executableFd);
-      throw error;
-    }
-    const child = spawnLiveCodexWorker(executableFd, mounts);
+    const plan = planWorkerSandbox(launch, true, scratch, scratch,
+      { home, socket: join(dirname(configPath), "provider.sock"), live: true, readme: approved.readme });
+    if (launchSeal(launch, executableFd) !== launch.seal) throw new CodexTrialRefusal("executable-digest");
+    if (codexRuntimeSha256(approved.entrypoint) !== approved.runtimeSha256) throw new CodexTrialRefusal("runtime-integrity");
+    broker = await startLiveCodexBroker(configPath, deadline, plan, proof);
+    verifyCodexExecutableFd(executableFd, approved.executableSha256);
+    if (launchSeal(launch, executableFd) !== launch.seal) throw new CodexTrialRefusal("executable-digest");
+    if (codexRuntimeSha256(approved.entrypoint) !== approved.runtimeSha256) throw new CodexTrialRefusal("runtime-integrity");
+    const mounts = broker.workerArgs(executableFd);
+    const child = spawnLiveCodexWorker(approved.takeExecutable(), mounts);
     const lifetime = child.stdio.at(-1) as Writable;
     const kill = () => { lifetime.destroy(); };
     lifetime.on("error", kill);
@@ -113,9 +111,8 @@ export async function launchLiveCodexTrial(options: {
       await exited;
     }
   } finally {
-    options.signal.removeEventListener("abort", stop);
+    signal.removeEventListener("abort", stop);
     stop();
-    try { await broker?.close(); }
-    finally { if (scratch) rmSync(scratch, { force: true, recursive: true }); }
+    await broker?.close();
   }
 }

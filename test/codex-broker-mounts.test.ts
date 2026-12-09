@@ -131,9 +131,12 @@ test("the live worker plan refuses a real nested bind alias and hands off descri
   const root = mkdtempSync(join(tmpdir(), "mount-plan-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "broker"));
+  mkdirSync(join(root, "ledger"));
+  mkdirSync(join(root, "reports"));
   mkdirSync(join(root, "worker", "tainted", "inner"), { recursive: true });
   mkdirSync(join(root, "worker", "checkout"));
   mkdirSync(join(root, "worker", "home"));
+  writeFileSync(join(root, "worker", "checkout", "README.md"), "synthetic checkout");
   writeFileSync(join(root, "worker", "home", "config.toml"), "");
   const code = new URL("../src/runtime/runner/", import.meta.url);
   const runtime = realpathSync(process.execPath);
@@ -142,47 +145,68 @@ test("the live worker plan refuses a real nested bind alias and hands off descri
     "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc",
     "--ro-bind", runtime, "/runtime/node", "--ro-bind", fileURLToPath(code), "/code",
     "--bind", join(root, "broker"), "/broker", "--bind", join(root, "worker"), "/worker",
+    "--ro-bind", join(root, "ledger"), "/ledger", "--ro-bind", join(root, "reports"), "/reports",
     "--ro-bind", join(root, "broker"), "/worker/tainted/inner", "--",
     "/runtime/node", "--input-type=module", "-e", `
       import assert from "node:assert/strict";
-      import { closeSync, openSync, readlinkSync } from "node:fs";
+      import { closeSync, fstatSync, openSync, readlinkSync } from "node:fs";
       import { createServer } from "node:net";
       import { once } from "node:events";
       import { planWorkerSandbox, WORKER_PROVIDER_FD } from "/code/worker-sandbox.ts";
+      import { inspectLinuxMountSource, pinLinuxMountSource } from "/code/linux-mounts.ts";
 
       const socket = "/broker/provider.sock";
       const fd = openSync("/broker", "r");
+      const ledgerFd = openSync("/ledger", "r");
+      const reportsFd = openSync("/reports", "r");
+      const ledger = inspectLinuxMountSource("/ledger", ledgerFd);
+      const reports = inspectLinuxMountSource("/reports", reportsFd);
+      const readmePath = "/worker/checkout/README.md";
+      const readmeFd = openSync(readmePath, "r");
+      const { dev, ino } = fstatSync(readmeFd, { bigint: true });
+      const readme = { path: readmePath, fd: readmeFd, identity: dev + ":" + ino };
       const executable = openSync("/runtime/node", "r");
       const launch = { home: "/worker/home", executable: "/runtime/node", environment: {}, args: [],
         nativeStore: { path: "/worker/home" } };
-      const plan = (home) => planWorkerSandbox(launch, true, "/worker", "/worker", { home, socket });
-      const directory = { path: "/broker", fd };
+      const plan = (home) => planWorkerSandbox(launch, true, "/worker", "/worker", { home, socket, live: true, readme });
+      const directory = inspectLinuxMountSource("/broker", fd);
       const server = createServer();
       try {
         assert.throws(() => plan("/worker/tainted").checkLiveBrokerMounts(directory, socket), /overlaps a worker mount/);
         const safe = plan("/worker/home");
-        safe.checkLiveBrokerMounts(directory, socket);
+        safe.checkLiveBrokerMounts(directory, socket, ledger, reports, executable);
         server.listen(socket);
         await once(server, "listening");
-        const handoff = safe.pinLiveBrokerMounts(directory, socket, executable);
+        const socketFd = pinLinuxMountSource(socket);
         try {
-          for (const [destination, source, option] of [
-            ["/work", "/worker/checkout", "--ro-bind-fd"],
-            ["/cli-home", "/worker/home", "--bind-fd"],
-            ["/offline-provider.sock", socket, "--ro-bind-fd"],
-          ]) {
-            const target = handoff.args.indexOf(destination);
-            assert.equal(handoff.args[target - 2], option);
-            const inherited = Number(handoff.args[target - 1]);
-            const pinned = handoff.fds[inherited - WORKER_PROVIDER_FD - 1];
-            assert.equal(readlinkSync("/proc/self/fd/" + pinned), source);
+          const handoff = safe.pinLiveBrokerMounts(directory, socket, executable, ledger, reports, socketFd);
+          try {
+            assert.equal(handoff.reports.path, reports.path);
+            assert.equal(handoff.readme.identity, readme.identity);
+            assert.equal(handoff.fds[handoff.readme.slot - WORKER_PROVIDER_FD - 1], readmeFd);
+            for (const [destination, source, option] of [
+              ["/work/README.md", readmePath, "--ro-bind-fd"],
+              ["/cli-home", "/worker/home", "--bind-fd"],
+              ["/offline-provider.sock", socket, "--ro-bind-fd"],
+            ]) {
+              const target = handoff.args.indexOf(destination);
+              assert.equal(handoff.args[target - 2], option);
+              const inherited = Number(handoff.args[target - 1]);
+              const pinned = handoff.fds[inherited - WORKER_PROVIDER_FD - 1];
+              assert.equal(readlinkSync("/proc/self/fd/" + pinned), source);
+            }
+          } finally {
+            handoff.close();
           }
         } finally {
-          handoff.close();
+          closeSync(socketFd);
         }
       } finally {
         server.close();
         closeSync(executable);
+        closeSync(readmeFd);
+        closeSync(reportsFd);
+        closeSync(ledgerFd);
         closeSync(fd);
       }
     `,

@@ -50,10 +50,38 @@ Do these on the trial host, signed in as the host account that will run the brok
 5. Build the throwaway repository (one harmless README), record its starting commit, and prepare a freshly rehearsed saved session for it.
 6. Check the host: Bubblewrap, private namespaces, outbound network rules for the resolver and the pinned addresses, and the private report folder.
 7. Set up the SSH host-key pin and the private report path (Part D).
-8. Add the small operator command that starts the live run. The live entry point exists as code, but no command-line command calls it yet.
+8. Prepare the local `run-live-codex` command and the companion `operator.json` for owner review.
 9. After the run: write the result, allowance change and cleanup record, and tear down the test files.
 
 Agents never read the real login, never create the approval file, and never send a provider request without your Approval 3.
+
+### Operator command
+
+After Part A and Approval 3, run this on the trial host as the broker user. Use
+the absolute Node and runner paths recorded for the trial.
+
+```sh
+env -i PATH=/usr/bin:/bin LANG=C /absolute/path/to/node /approved/checkout/src/runtime/runner/main.ts run-live-codex /private/state/broker/trial-config.json
+```
+
+The exact `trial-config.json` includes `operatorSha256`, the SHA-256 of the private
+`operator.json` beside it. The companion file pins the named host, the full
+runner source or build tree, the native executable, the saved session, the
+README commit and content, and the private report folder identity. The command
+compares the dedicated `known_hosts` pin with the ED25519 key the host's local
+SSH service currently presents. The companion also pins the verified resolver
+and the reviewed host firewall rules. Review the effective outbound rules
+for the broker user, including the resolver and each provider address on TCP
+443. The command compares the rules against
+`sudo -n /usr/sbin/nft -s list ruleset` and requires permission to read them.
+
+The launcher requires one-use proof from the operator command. It hands the
+worker the verified executable and a read-only copy of the README. Git
+metadata stays on the host. The worker's private mount namespace checks the
+broker, ledger and report folder identities. The broker must have a separate
+mount backed by a durable filesystem. The report appears in
+`reports/codex-trial.json` beside the broker folder. A pending or unconfirmed
+report needs owner reconciliation before another attempt.
 
 ## Part C. Private namespaces on the current host
 

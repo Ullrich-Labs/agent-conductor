@@ -3,7 +3,8 @@ import { closeSync, fstatSync, readFileSync, readlinkSync, realpathSync, writeFi
 import type { Readable } from "node:stream";
 import { join } from "node:path";
 import { watchCodexLauncher } from "./codex-live-lifetime.ts";
-import { inspectLinuxMountSource, pinLinuxMountSource, verifyPrivateWorkerMounts } from "./linux-mounts.ts";
+import { inspectInheritedFile, inspectLinuxMountSource, parseLinuxMountInfo, pinLinuxMountSource,
+  verifyPrivateWorkerMounts } from "./linux-mounts.ts";
 import { WORKER_PROVIDER_FD, type LiveMountHandoff } from "./worker-sandbox.ts";
 import { readMessage } from "./wire.ts";
 
@@ -28,28 +29,40 @@ async function run({ parentNamespace, handoff }: { parentNamespace: string; hand
   try {
     const broker = protectedMount(handoff.broker);
     const state = protectedMount(handoff.state);
+    const reports = protectedMount(handoff.reports);
     const socketPath = join(broker.path, "provider.sock");
     if (handoff.sources.length < 2 || handoff.sources.at(-1) !== socketPath) throw new Error("Missing Codex socket mount.");
+    const { readme } = handoff;
+    const readmeIndex = readme.slot - WORKER_PROVIDER_FD;
+    const readmeArgument = handoff.args.indexOf("/work/README.md");
+    if (readmeIndex <= 0 || readmeIndex >= handoff.sources.length - 1 || handoff.sources[readmeIndex] !== readme.path ||
+        handoff.args[readmeArgument - 2] !== "--ro-bind-fd" ||
+        handoff.args[readmeArgument - 1] !== String(readme.slot)) throw new Error("Invalid Codex trial README mount.");
     const fds = handoff.sources.map((path, index) => {
       const inherited = WORKER_PROVIDER_FD + index;
+      if (index === 0 || index === readmeIndex) return inherited;
       const original = fstatSync(inherited, { bigint: true });
       const fd = pin(path);
       const current = fstatSync(fd, { bigint: true });
-      if (original.dev !== current.dev || original.ino !== current.ino ||
-          (index === 0 && !current.isFile())) {
+      if (original.dev !== current.dev || original.ino !== current.ino) {
         throw new Error("Codex worker mount source changed.");
       }
       return fd;
     });
-    const sources = handoff.sources.map((path, index) => inspectLinuxMountSource(path, fds[index]));
+    const table = parseLinuxMountInfo(snapshot);
+    const sources = handoff.sources.map((path, index) => index === 0 || index === readmeIndex
+      ? inspectInheritedFile(path, fds[index], table) : inspectLinuxMountSource(path, fds[index]));
+    if (sources[readmeIndex].identities[0] !== readme.identity) throw new Error("Codex trial README identity changed.");
     const socket = sources.pop()!;
     if (!fstatSync(fds.at(-1)!).isSocket() || socket.mountId !== broker.mountId) throw new Error("Invalid Codex socket mount.");
-    verifyPrivateWorkerMounts(parentNamespace, namespace, snapshot, broker, state, sources);
+    verifyPrivateWorkerMounts(parentNamespace, namespace, snapshot, broker, state, reports, sources);
     if (snapshot !== readFileSync("/proc/self/mountinfo", "utf8")) throw new Error("Codex worker mount table changed.");
 
-    // The inherited descriptors refer to the parent's mounts. Only the re-opened and
-    // verified descriptors from this private namespace reach Bubblewrap.
-    for (const index of handoff.sources.keys()) closeSync(WORKER_PROVIDER_FD + index);
+    // The executable and README remain the exact descriptors verified by the operator.
+    // The other mount descriptors are re-opened and verified inside this namespace.
+    for (let index = 1; index < handoff.sources.length; index++) {
+      if (index !== readmeIndex) closeSync(WORKER_PROVIDER_FD + index);
+    }
     worker = spawn("/usr/bin/bwrap", handoff.args, {
       stdio: [0, 1, "ignore", "pipe", ...fds],
       env: { PATH: "/usr/bin:/bin", LANG: "C" },

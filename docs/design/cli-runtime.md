@@ -347,26 +347,28 @@ hostname, and same-turn tool access to the socket remains possible.
 ### Approval 3 host broker
 
 The local `launchLiveCodexTrial` host API stays outside the SSH exchange and
-ordinary worker configuration. The operator supplies the verified saved session
-and a disposable checkout. The launcher copies the selected rollout and builds
-its read-only GPT-6.2 Sol launch at high effort and standard speed with the
-fixed prompt. The broker checks every host mount source, including the
-executable descriptor, worktree, CLI home and configuration. It compares
-device and inode identities and checks the kernel mount table for aliases at
-any depth. Recursive sources and their ancestors need recognized native
-filesystems. The broker directory needs its own persistent mount, separate
-from the worker sources. The launcher binds only the broker's `provider.sock`.
+ordinary worker configuration. The operator derives the code tree from the
+loaded runner and the verifier it will spawn. The approved entry point and
+tree fingerprint must match those files. The launcher builds a read-only
+GPT-6.2 Sol turn at high effort and standard speed with the fixed prompt and
+a copy of the verified rollout. The broker checks owner approval and the
+operator's one-use proof before invoking the mount plan. The plan receives
+mount paths and identities for the broker, ledger, and report directories.
+Credential access stays inside the broker.
 
-The launcher calls the broker's `workerArgs(executableFd)` with the sealed
-executable open. It passes the executable in child slot 4 and the returned
-mount descriptors in order starting at slot 5. It closes the host copies
-immediately after spawning. `unshare` creates a private, recursively
-non-propagating mount namespace. A trusted verifier inside that namespace
-checks its identity and propagation state, reopens each source, compares it
-with the inherited descriptor, and checks nested mounts against both private
-directories. Only the newly opened descriptors go to Bubblewrap in that
-namespace. The verifier and sandbox share a dedicated process group with no
-controlling terminal. The launcher records that group in the locked ledger
+The operator copies the executable and verified README into an owner-only
+directory. It sets their modes to `0500` and `0400` and verifies the copied
+bytes through the same read-only descriptors used for mounting. The
+launcher passes the executable in child slot 4 and the other mount
+descriptors starting at slot 5. `unshare` creates a private, recursively
+non-propagating mount namespace. The verifier checks the README's pinned
+identity and passes both inherited file descriptors directly to Bubblewrap.
+It reopens and checks the other mount sources against their inherited
+descriptors and checks aliases against the broker, ledger, and report
+directories. Recursive sources and their ancestors need recognized native
+filesystems. The broker needs its own persistent mount, and only its
+`provider.sock` reaches the worker. The verifier and sandbox share a dedicated
+process group with no controlling terminal. The launcher records that group in the locked ledger
 directory before it opens the worker's startup gate. A private pipe stays
 open through the turn. If the launcher dies, the verifier sees the pipe close
 and kills the group. A later attempt refuses while the kernel still reports
@@ -376,6 +378,14 @@ preconnects to the Unix socket before the pinned Codex process starts. The
 launcher returns a fixed reply with the attempt number and saved-session and
 exit evidence to the host caller. Verify the launch and where that caller
 writes its private report before the trial.
+
+This boundary assumes the broker account and host administrator are trusted.
+A process running as the broker user can read the private login directly and
+can change the permissions or contents of files it owns, including the
+temporary copies. The private copies and pinned descriptors protect the
+handoff from changes to the original files and from path replacement by the
+worker. In-place modification by a process with the broker user's privileges
+remains a host-account risk.
 
 The config lives in a private directory outside Git and all worker mounts.
 Use an absolute path with no directory symlinks. Ancestors must be owned by

@@ -13,16 +13,18 @@ if (Object.values(networkInterfaces()).flat().some(({ internal }) => !internal) 
 
 // These projected replies retain the pinned CLIs' wire fields and values. Session IDs are fixtures.
 const session = "eb783142-425d-47d0-8847-fc992252a709";
+const readOnly = existsSync("/cli-home/config.toml") &&
+  readFileSync("/cli-home/config.toml", "utf8").includes('sandbox_mode = "read-only"');
 const codexConfig = {
   model: "gpt-6.2-sol", model_reasoning_effort: "high", service_tier: "default",
-  sandbox_mode: "workspace-write", profile: null, approval_policy: "never",
+  sandbox_mode: readOnly ? "read-only" : "workspace-write", profile: null, approval_policy: "never",
   sandbox_workspace_write: { network_access: false },
 };
 const rollout = "/cli-home/sessions/2026/01/01/rollout-2026-01-01T00-00-00-" + session + ".jsonl";
 const thread = { id: session, cwd: "/work", path: rollout };
 const resolved = {
   model: "gpt-6.2-sol", reasoningEffort: "high", serviceTier: "default", approvalPolicy: "never", cwd: "/work",
-  sandbox: { type: "workspaceWrite", networkAccess: false }, thread,
+  sandbox: { type: readOnly ? "readOnly" : "workspaceWrite", networkAccess: false }, thread,
 };
 const emit = (message) => process.stdout.write(JSON.stringify(message) + "\n");
 const resumed = () => existsSync(rollout) && JSON.parse(readFileSync(rollout, "utf8")).id === session;

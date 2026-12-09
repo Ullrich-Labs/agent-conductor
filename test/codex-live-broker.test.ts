@@ -15,6 +15,7 @@ import { pinCodexProvider, type ProviderSend } from "../src/runtime/runner/pinne
 import * as liveBroker from "../src/runtime/runner/codex-live-broker.ts";
 
 import * as brokerFiles from "../src/runtime/runner/codex-broker-directory.ts";
+import { inspectLinuxMountSource } from "../src/runtime/runner/linux-mounts.ts";
 import { planWorkerSandbox } from "../src/runtime/runner/worker-sandbox.ts";
 
 const { openCodexBrokerDirectory } = brokerFiles;
@@ -581,7 +582,21 @@ test("the broker refuses provider text that differs from the fixed trial reply",
   assert.equal(fake.calls.length, 1);
 });
 
-test("a canonical CLI home alias cannot expose the broker directory to the worker", async (t) => {
+test("the broker refuses an unapproved caller before invoking its mount plan", async (t) => {
+  const { config } = trialFixture(t);
+  writeFileSync(config, '{"live":true}', { mode: 0o600 });
+  let called = false;
+  const rejectMountAccess = () => {
+    called = true;
+    throw new Error("Unexpected mount callback");
+  };
+  const plan = { args: [], brokerArgs: rejectMountAccess, checkLiveBrokerMounts: rejectMountAccess,
+    pinLiveBrokerMounts: rejectMountAccess };
+  await assert.rejects(startLiveCodexBroker(config, AbortSignal.timeout(3000), plan, {}), { code: "approval-missing" });
+  assert.equal(called, false);
+});
+
+test("a canonical CLI home alias cannot expose the broker directory to the worker", (t) => {
   const root = trustedDirectory(t);
   const cliHome = join(root, "cli-home");
   const state = join(cliHome, "private-broker");
@@ -599,11 +614,14 @@ test("a canonical CLI home alias cannot expose the broker directory to the worke
   const plan = planWorkerSandbox(launch, true, tree, root, {
     home: alias, socket: join(state, "provider.sock"),
   });
-  await assert.rejects(startLiveCodexBroker(config, AbortSignal.timeout(3000), plan), /worker mount/i);
+  const directory = openCodexBrokerDirectory(config);
+  t.after(() => directory.close());
+  const mount = inspectLinuxMountSource(directory.path, directory.fd);
+  assert.throws(() => plan.checkLiveBrokerMounts(mount, join(state, "provider.sock")), /worker mount/i);
   assert.equal(existsSync(join(state, "approval-spent")), false);
 });
 
-test("only the exact broker socket may overlap the worker's actual mount sources", async (t) => {
+test("only the exact broker socket may overlap the worker's actual mount sources", (t) => {
   const root = trustedDirectory(t);
   const state = join(root, "broker");
   const home = join(root, "worker-home");
@@ -615,16 +633,20 @@ test("only the exact broker socket may overlap the worker's actual mount sources
   const config = join(state, "config.json");
   writeFileSync(config, '{"live":true}', { mode: 0o600 });
   const launch = { home, executable: process.execPath, environment: {}, args: [], nativeStore: { path: home } };
-  const normal = planWorkerSandbox(launch, true, tree, root, { home, socket: join(state, "provider.sock") });
-  await assert.rejects(startLiveCodexBroker(config, AbortSignal.timeout(3000), normal), /shares the broker mount/i);
+  const directory = openCodexBrokerDirectory(config);
+  t.after(() => directory.close());
+  const mount = inspectLinuxMountSource(directory.path, directory.fd);
+  const socket = join(state, "provider.sock");
+  const normal = planWorkerSandbox(launch, true, tree, root, { home, socket });
+  assert.throws(() => normal.checkLiveBrokerMounts(mount, socket), /shares the broker mount/i);
   const wrongSocket = planWorkerSandbox(launch, true, tree, root, { home, socket: join(state, "other.sock") });
-  await assert.rejects(startLiveCodexBroker(config, AbortSignal.timeout(3000), wrongSocket), /worker mount/i);
+  assert.throws(() => wrongSocket.checkLiveBrokerMounts(mount, socket), /worker mount/i);
   const executable = join(state, "executable");
   writeFileSync(executable, "", { mode: 0o700 });
   const privateExecutable = planWorkerSandbox({ ...launch, executable }, true, tree, root, {
     home, socket: join(state, "provider.sock"),
   });
-  await assert.rejects(startLiveCodexBroker(config, AbortSignal.timeout(3000), privateExecutable), /worker mount/i);
+  assert.throws(() => privateExecutable.checkLiveBrokerMounts(mount, socket), /worker mount/i);
 });
 
 test("the broker refuses state under a group-writable ancestor before approval", async (t) => {

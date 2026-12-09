@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, rmSync,
   writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
@@ -11,7 +12,7 @@ import { cliRecord } from "../cli-config.ts";
 import { verifiedCliProfile, type CliCommand } from "../cli-ssh.ts";
 import { REPORT_PATH } from "../reports.ts";
 import { fakeProviderRelay, type FakeProviderAccess } from "./fake-provider-relay.ts";
-import { makeWorktree } from "./git.ts";
+import { createCodexTrialSnapshot, makeWorktree, verifyCodexTrialCheckout } from "./git.ts";
 import { digest, findRun, findTurn, locked, openJournal, retryBusy, revision, type RunnerConfig } from "./journal.ts";
 import { controlPath, readMessage } from "./wire.ts";
 import { processGone, processStart } from "./platform.ts";
@@ -203,8 +204,15 @@ export async function supervise(config: RunnerConfig, job: WorkerJob,
     mkdirSync(relayDir, { mode: 0o700 });
     const mode = job.command.expected.permissionMode;
     const providerSocket = join(relayDir, "provider.sock");
-    const plan = planWorkerSandbox(launch, rehearsal || mode === "plan" || mode === "read-only", tree, relayDir,
-      rehearsalHome ? { home: rehearsalHome, socket: providerSocket } : undefined);
+    let sandboxTree = tree;
+    if (rehearsalHome && mode === "read-only" && job.base) {
+      const readme = verifyCodexTrialCheckout(join(tree, "checkout"), job.base.commit);
+      sandboxTree = join(tree, "scratch");
+      createCodexTrialSnapshot(join(sandboxTree, "checkout"), readme,
+        createHash("sha256").update(readme).digest("hex"));
+    }
+    const plan = planWorkerSandbox(launch, rehearsal || mode === "plan" || mode === "read-only", sandboxTree, relayDir,
+      rehearsalHome ? { home: rehearsalHome, socket: providerSocket, ...(sandboxTree !== tree && { readmeOnly: true }) } : undefined);
     if (rehearsal) {
       plan.brokerArgs(relayDir, providerSocket);
       approvedProvider = approvedCodexRehearsalProvider();

@@ -170,7 +170,7 @@ async function dispatchRequest(config: RunnerConfig, journal: DatabaseSync, iden
       const parsed = invocation(config, request.command, resume);
       if (!parsed || (resume && request.worktree !== undefined)) return { reply: refused };
       const { command, readOnly } = parsed;
-      if (config.offlineCodexRehearsal && (resume || readOnly || command.stdin !== REHEARSAL_PROMPT ||
+      if (config.offlineCodexRehearsal && (resume || command.stdin !== REHEARSAL_PROMPT ||
           (!existing && journal.prepare("SELECT 1 FROM turns LIMIT 1").get()))) return { reply: refused };
       let session: string | undefined;
       let base: WorkerJob["base"];

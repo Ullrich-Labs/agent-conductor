@@ -1,18 +1,21 @@
 import { closeSync, fstatSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { assertWorkerMountIsolation, inspectLinuxMountSource, parseLinuxMountInfo, pinLinuxMountSource } from "./linux-mounts.ts";
+import { assertWorkerMountIsolation, inspectLinuxMountSource, parseLinuxMountInfo, pinLinuxMountSource,
+  type MountObject } from "./linux-mounts.ts";
 import type { TrustedLaunch } from "./launch.ts";
 import { SYSTEM_MOUNTS, within } from "./platform.ts";
 import { LIVE_CODEX_BRIDGE, REHEARSAL_BRIDGE } from "./rehearsal-transport.ts";
 
 export const WORKER_PROVIDER_FD = 4;
-type DirectoryMount = { readonly path: string; readonly fd: number };
 type ProtectedMount = { readonly path: string; readonly identity: string };
+export type TrialReadme = ProtectedMount & { readonly fd: number };
 export type LiveMountHandoff = {
   readonly args: readonly string[];
   readonly sources: readonly string[];
   readonly broker: ProtectedMount;
   readonly state: ProtectedMount;
+  readonly reports: ProtectedMount;
+  readonly readme: ProtectedMount & { readonly slot: number };
 };
 
 type WorkerLaunch = Pick<TrustedLaunch, "home" | "executable" | "environment" | "args"> & {
@@ -20,7 +23,8 @@ type WorkerLaunch = Pick<TrustedLaunch, "home" | "executable" | "environment" | 
 };
 
 export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree: string, relayDir: string,
-  bridge?: { readonly home: string; readonly socket: string; readonly live?: true }) {
+  bridge?: { readonly home: string; readonly socket: string; readonly live?: true; readonly readmeOnly?: true;
+    readonly readme?: TrialReadme }) {
   const args = [
     "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
     ...(bridge?.live ? [] : ["--new-session"]), "--clearenv", "--info-fd", "3",
@@ -41,7 +45,14 @@ export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree:
   bind("--ro-bind", realpathSync(process.execPath), "/runtime/node");
   mounts.push({ source: launch.executable });
   args.push("--ro-bind-fd", String(WORKER_PROVIDER_FD), "/runtime/provider");
-  bind(readOnly ? "--ro-bind" : "--bind", join(tree, "checkout"), "/work");
+  let readmeSlot: number | undefined;
+  if (bridge?.live || bridge?.readmeOnly) {
+    args.push("--dir", "/work");
+    readmeSlot = args.length + 1;
+    bind("--ro-bind", join(tree, "checkout", "README.md"), "/work/README.md");
+  } else {
+    bind(readOnly ? "--ro-bind" : "--bind", join(tree, "checkout"), "/work");
+  }
   if (!bridge) {
     bind("--bind", join(tree, "scratch"), "/scratch");
     bind("--ro-bind", relayDir, "/relay");
@@ -86,39 +97,55 @@ export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree:
     return { checked, absent, sources, socketSlot };
   }
 
-  function prepareBrokerMounts(directory: DirectoryMount, socket: string, executableFd?: number, state?: DirectoryMount) {
+  function prepareBrokerMounts(broker: MountObject, socket: string, ledger?: MountObject,
+    reportMount?: MountObject, executableFd?: number, socketFd?: number) {
     if (executableFd !== undefined && !fstatSync(executableFd).isFile()) throw new Error("Invalid worker executable descriptor.");
-    const { checked, absent, sources, socketSlot } = brokerLayout(directory.path, socket);
+    const { checked, absent, sources, socketSlot } = brokerLayout(broker.path, socket);
     const snapshot = readFileSync("/proc/self/mountinfo", "utf8");
     const table = parseLinuxMountInfo(snapshot);
-    const broker = inspectLinuxMountSource(directory.path, directory.fd);
     const fds: number[] = [];
+    const opened: number[] = [];
     const paths: string[] = [];
-    const close = () => { for (const fd of fds.splice(0)) closeSync(fd); };
+    let readme: LiveMountHandoff["readme"] | undefined;
+    const close = () => { for (const fd of opened.splice(0)) closeSync(fd); };
     try {
-      const inspected = sources.map(({ canonical, slot }) => {
-        if (slot === undefined && executableFd !== undefined) return inspectLinuxMountSource(canonical, executableFd);
-        const fd = pinLinuxMountSource(canonical);
+      const inspected = sources.flatMap(({ canonical, slot }) => {
+        if (slot === undefined) {
+          return executableFd === undefined ? [] : [inspectLinuxMountSource(canonical, executableFd)];
+        }
+        const pinnedReadme = slot === readmeSlot && bridge?.live ? bridge.readme : undefined;
+        if (slot === readmeSlot && bridge?.live && (!pinnedReadme || pinnedReadme.path !== canonical)) {
+          throw new Error("Missing or changed Codex trial README descriptor.");
+        }
+        const fd = pinnedReadme?.fd ?? pinLinuxMountSource(canonical);
+        if (!pinnedReadme) opened.push(fd);
+        const mount = inspectLinuxMountSource(canonical, fd);
+        if (pinnedReadme && pinnedReadme.identity !== mount.identities[0]) {
+          throw new Error("Codex trial README identity changed.");
+        }
         fds.push(fd);
         paths.push(canonical);
-        if (slot !== undefined && executableFd !== undefined) {
+        if (socketFd !== undefined) {
+          const inherited = WORKER_PROVIDER_FD + fds.length;
           checked[slot - 1] = checked[slot - 1] === "--bind" ? "--bind-fd" : "--ro-bind-fd";
-          checked[slot] = String(WORKER_PROVIDER_FD + fds.length);
+          checked[slot] = String(inherited);
+          if (pinnedReadme) readme = { path: canonical, identity: pinnedReadme.identity, slot: inherited };
         }
-        return inspectLinuxMountSource(canonical, fd);
+        return [mount];
       });
       assertWorkerMountIsolation(broker, inspected, table);
-      const ledger = state && inspectLinuxMountSource(state.path, state.fd);
       if (ledger) {
         assertWorkerMountIsolation(broker, [ledger], table, false);
         assertWorkerMountIsolation(ledger, inspected, table, false);
       }
-      if (executableFd !== undefined) {
-        const socketFd = pinLinuxMountSource(join("/proc/self/fd/" + directory.fd, "provider.sock"));
+      if (reportMount) {
+        assertWorkerMountIsolation(reportMount, [broker, ...(ledger ? [ledger] : []), ...inspected], table, false);
+      }
+      if (socketFd !== undefined) {
         fds.push(socketFd);
         paths.push(socket);
-        inspectLinuxMountSource(socket, socketFd);
-        if (!fstatSync(socketFd).isSocket()) {
+        const socketMount = inspectLinuxMountSource(socket, socketFd);
+        if (!fstatSync(socketFd).isSocket() || socketMount.mountId !== broker.mountId) {
           throw new Error("Invalid broker socket in worker mounts.");
         }
         checked[socketSlot - 1] = "--ro-bind-fd";
@@ -129,9 +156,11 @@ export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree:
       }
       for (const offset of absent) checked.splice(offset, 3);
       return { args: Object.freeze(checked), fds: Object.freeze([...fds]), close,
-        sources: Object.freeze([...(executableFd === undefined ? [] : [realpathSync(launch.executable)]), ...paths]),
+        sources: Object.freeze([...(socketFd === undefined ? [] : [realpathSync(launch.executable)]), ...paths]),
         broker: { path: broker.path, identity: broker.identities[0] },
         state: ledger && { path: ledger.path, identity: ledger.identities[0] },
+        reports: reportMount && { path: reportMount.path, identity: reportMount.identities[0] },
+        readme,
       };
     } catch (error) {
       close();
@@ -147,11 +176,18 @@ export function planWorkerSandbox(launch: WorkerLaunch, readOnly: boolean, tree:
       for (const offset of absent) checked.splice(offset, 3);
       return checked;
     },
-    checkLiveBrokerMounts(directory: DirectoryMount, socket: string, state?: DirectoryMount) {
-      prepareBrokerMounts(directory, socket, undefined, state).close();
+    checkLiveBrokerMounts(directory: MountObject, socket: string, state?: MountObject,
+      reports?: MountObject, executableFd?: number) {
+      prepareBrokerMounts(directory, socket, state, reports, executableFd).close();
     },
-    pinLiveBrokerMounts(directory: DirectoryMount, socket: string, executableFd: number, state?: DirectoryMount) {
-      return prepareBrokerMounts(directory, socket, executableFd, state);
+    pinLiveBrokerMounts(directory: MountObject, socket: string, executableFd: number,
+      state: MountObject, reports: MountObject, socketFd: number) {
+      const mounts = prepareBrokerMounts(directory, socket, state, reports, executableFd, socketFd);
+      if (!mounts.state || !mounts.reports || !mounts.readme) {
+        mounts.close();
+        throw new Error("Missing Codex private directory or README mounts.");
+      }
+      return { ...mounts, state: mounts.state, reports: mounts.reports, readme: mounts.readme };
     },
   };
 }

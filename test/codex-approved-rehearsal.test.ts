@@ -14,9 +14,14 @@ const entry = fileURLToPath(new URL("../src/runtime/runner/main.ts", import.meta
 const profile = { provider: "codex", model: "gpt-6.2-sol", effort: "high" };
 const project = "fixture/project";
 
-for (const cancelFirst of [false, true]) test(cancelFirst
+for (const { cancelFirst, readOnly } of [
+  { cancelFirst: false, readOnly: false },
+  { cancelFirst: true, readOnly: false },
+  { cancelFirst: false, readOnly: true },
+]) test(cancelFirst
   ? "the offline SSH runner withholds READY when cancellation wins before worker notification"
-  : "the offline SSH runner resumes Codex, reports READY privately and proves worker exit", {
+  : "the offline SSH runner resumes Codex, reports READY privately and proves worker exit" +
+    (readOnly ? " in the live trial's read-only mode" : ""), {
   skip: (process.env.APP_TEST_OPENSSH !== "1" || (cancelFirst && !!process.env.APP_TEST_NATIVE_CODEX)) && "requires Linux Bubblewrap and the applicable fixture",
   timeout: 35_000,
 }, async (t) => {
@@ -32,6 +37,10 @@ for (const cancelFirst of [false, true]) test(cancelFirst
   if (cancelFirst) {
     writeFileSync(join(repository, "hold-completion"), "");
     git("-C", repository, "add", "hold-completion");
+  }
+  if (readOnly) {
+    writeFileSync(join(repository, "README.md"), "# Offline trial fixture\n");
+    git("-C", repository, "add", "README.md");
   }
   git("-C", repository, "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "--allow-empty", "-qm", "Fixture");
   const fixture = join(root, "provider");
@@ -53,7 +62,7 @@ exec '${process.execPath}' '${entry}' exchange '${config}'
   const transport = createCliSshTransport(ssh);
   t.after(() => transport.close?.());
   const runner = new CliSshRuntime(host, transport, () => undefined, {
-    identity: () => identity, role: () => "work", reporting: () => undefined,
+    identity: () => identity, role: () => readOnly ? "review" : "work", reporting: () => undefined,
   });
   await assert.rejects(runner.start({ launchKey: "wrong-prompt", project, prompt: "Try a different message.",
     worktree: { base: "main" } }), { kind: "refused" });
