@@ -131,6 +131,19 @@ test("the synthetic prerequisites pass inspection without obtaining a launch pro
   assert.equal(readFileSync(f.path, "utf8"), f.initial);
 });
 
+test("operator preflight ignores a keyscan banner and still checks the pinned key", async (t) => {
+  const signal = new AbortController().signal;
+  const inspectKeyscan = (fault?: string) => {
+    const f = fixture(t, fault);
+    return inspectCodexOperatorPreflight(f.config, entry, signal, {
+      ...f.checks,
+      readCurrentHostKey: () => "# 127.0.0.1:22 SSH-2.0-OpenSSH_10.2\n" + f.checks.readCurrentHostKey(),
+    });
+  };
+  await inspectKeyscan();
+  await assert.rejects(inspectKeyscan("ssh-key-rotated"), { code: "ssh-key-rotated" });
+});
+
 for (const expected of ["live-disabled", "approval-missing", "approval-mismatch", "operator-missing", "operator-digest",
   "runtime-integrity", "executable-digest", "checkout-digest", "report-identity", "report-exists",
   "known-host-entry", "known-host-key-format", "ssh-key-rotated",
