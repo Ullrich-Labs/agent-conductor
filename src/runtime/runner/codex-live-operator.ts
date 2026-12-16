@@ -269,7 +269,9 @@ async function withVerifiedPreflight(configPath: string, entrypoint: string, sig
       const knownHosts = state.readPrivateFile("known_hosts", 8192);
       if (sha256(knownHosts) !== operator.knownHostsSha256) throw new CodexTrialRefusal("known-host-entry");
       const pinned = publicHostKey(knownHosts.toString("utf8"), operator.host);
-      const current = checks.readCurrentHostKey();
+      // OpenSSH can write the server banner as a comment on keyscan stdout.
+      const current = checks.readCurrentHostKey()?.split("\n")
+        .filter((line) => line && !line.startsWith("#")).join("\n");
       try {
         if (!current || !pinned.equals(publicHostKey(current, "127.0.0.1"))) throw new Error();
       } catch {
