@@ -1,10 +1,11 @@
 # Work through issues with T3 Code
 
-T3 Code runs two workflows from this repository:
+T3 Code loads two workflow files from this repository:
 
 - `workflows/batch.ts` picks up open issues labeled `next` every five minutes, plans them, asks its questions and
   takes each issue to a merged pull request.
-- `workflows/usage.ts` refreshes the [agent usage page](agent-usage.md) every morning.
+- `workflows/usage.ts` refreshes the [agent usage page](agent-usage.md) at 06:00. Its `weekly`
+  workflow checks for Monday at 07:00 and reports on the previous full UTC week.
 
 ## Set up
 
@@ -32,3 +33,7 @@ Edit the `.tmpl` files and render them with `node scripts/dev/brand.mjs`.
   when a check fails there, and asks after three tries. A ticket started again continues from its unmerged branch.
 - For a bug caused by an earlier ticket, use the label `bug` and add a line `Caused by #<number>`. The usage page
   counts it.
+- Start `weekly` by hand with `t3 workflow start weekly --key <new-key>`. Add
+  `--input '{"week":"2026-02-02"}'` to regenerate the week starting on that UTC Monday.
+  The report step needs Claude Code on the workflow server's PATH with access to Opus.
+  If a step fails, the run shows the error and the page still shows the last published report.

@@ -56,6 +56,16 @@ contacting any servers. Open the `.html` file the command prints. It appends `.h
 database filename and replaces the report on each run. Keep the file private because it
 includes collected titles and server names.
 
+The weekly report appears at the top. It explains what went well, what went wrong, and what
+to improve next. Open **Older weekly reports** to see previous weeks. T3 Code generates the
+report on Mondays after the daily refresh. Rerunning a week replaces its row in the private
+`weekly_reports` table. Keep the reports and their inputs private.
+
+`node scripts/ops/agent-usage/weekly.mjs facts` reads the last full UTC week and compares it with
+the four previous weeks. Use `--week YYYY-MM-DD` to select a completed week by its Monday. Runs
+count by start time and tickets by end time when known. Missing measurements and stale
+collections are flagged. The workflow passes only these facts to Opus with tools disabled.
+
 Highlights name the biggest change in runs, time or tokens for a project or thread origin.
 They compare the last full UTC week with the previous four-week average when the group has
 at least 50 runs in each week. Time and token comparisons require complete measurements.
