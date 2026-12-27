@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { renderPage } from "../scripts/ops/agent-usage/render.mjs";
 
 const command = fileURLToPath(new URL("../scripts/ops/agent-usage/weekly.mjs", import.meta.url));
 const dayMs = 86_400_000;
@@ -111,6 +112,48 @@ test("computes the full UTC week against four prior weeks and flags gaps without
   ]);
   assert.equal(facts.missing.setupsWithFewerThan10Threads.length, 2);
   assert.deepEqual(readFileSync(path), original);
+});
+
+test("compares known run totals when at most 5% of values are missing in a group and week", (t) => {
+  const { path, run } = fixture(t);
+  populate(path);
+  const cases = [
+    { count: 21, timeMs: 5000, tokens: 100 },
+    { count: 20, timeMs: 4750, tokens: 95 },
+    { count: 19, timeMs: null, tokens: null },
+  ];
+  const db = new DatabaseSync(path);
+  try {
+    const turn = db.prepare(`INSERT INTO agent_usage VALUES ('one', ?, ?, 'Earlier thread', 0, 'build',
+      'Example model', 'medium', ?, ?, 'completed', 'complete', ?, 10)`);
+    for (const { count } of cases) {
+      for (let index = 0; index < count; index++) {
+        turn.run(`Example ${count}`, `thread-${count}`, time(-7),
+          index === 0 ? null : time(-7, 1000), index === 1 ? null : 10);
+      }
+    }
+  } finally {
+    db.close();
+  }
+
+  const result = run(["facts", "--week", week]);
+  assert.equal(result.status, 0, result.stderr);
+  const facts = JSON.parse(result.stdout);
+  for (const { count, timeMs, tokens } of cases) {
+    const { current, previousAverage } = facts.projects.find(({ project }) => project === `Example ${count}`);
+    assert.equal(current.timeMs, 0);
+    assert.equal(current.tokens, 0);
+    assert.equal(previousAverage.timeMs, timeMs, `time with one missing value in ${count} runs`);
+    assert.equal(previousAverage.tokens, tokens, `tokens with one missing value in ${count} runs`);
+  }
+});
+
+test("renders weekly report paragraphs in the normal text color and capitalizes the stored outcome", () => {
+  const html = renderPage({ now: start, reports: [{ week_start: week, report_json: JSON.stringify(report) }] });
+  assert.match(html, /\.weekly-report p:not\(\.meta\) \{ color: var\(--ink\); \}/);
+  assert.match(html, /section > p, \.meta \{ color: var\(--muted\); \}/);
+  assert.match(html, /<p class="meta"><time datetime="2026-02-02">/);
+  assert.match(html, /<h3>Last suggestion<\/h3><p><strong>Cannot be judged yet\.<\/strong>/);
 });
 
 test("validates before writing, replaces only an exact week and feeds its suggestion into the next report", (t) => {

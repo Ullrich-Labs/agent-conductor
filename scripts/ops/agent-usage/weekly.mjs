@@ -21,11 +21,12 @@ function compare(weeks, summarize) {
 
 function runTotals(runs) {
   const { runs: count, time, tokens } = totals(runs);
+  const maxMissing = count * 0.05;
   return {
     runs: count,
     threads: knownThreads(runs).size,
-    timeMs: countMissing(runs, "time") ? null : time,
-    tokens: countMissing(runs, "tokens") ? null : tokens,
+    timeMs: countMissing(runs, "time") > maxMissing ? null : time,
+    tokens: countMissing(runs, "tokens") > maxMissing ? null : tokens,
     failed: runs.filter(({ status }) => problem(status) === "Failed").length,
     interrupted: runs.filter(({ status }) => problem(status) === "Interrupted").length,
   };
