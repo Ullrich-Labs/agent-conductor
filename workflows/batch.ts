@@ -55,7 +55,7 @@ const ticket = workflow("ticket", { version: 4, payload: Ticket, returns: Schema
   if (t.risky) {
     const review = yield* agent("review", {
       project: PROJECT, title: `Review #${t.number}`, model: THINKER, runtimeMode: "full-access", timeout: "1 hour",
-      brief: `Review the uncommitted change in ${folder} for ${url}. Do not change any file.
+      brief: `Review the change in ${folder} for ${url}: everything that differs from its merge base with origin/main, committed or not. Do not change any file.
 Report only real problems (the issue is not met, or a person would hit it in normal use: say who and how), failures in normal use that are not handled, and code that breaks rule 3 below. Leave out style, small differences in size, theoretical cases and problems only a synthetic test could trigger. An empty list is a good result.\n\n${DESIGN}`,
       returns: Schema.Struct({ findings: Schema.Array(Schema.String) }),
     });

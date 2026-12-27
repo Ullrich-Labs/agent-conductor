@@ -266,11 +266,8 @@ async function collect(db, { servers, repositories }, reader) {
         failure = "Cannot save the server's rows to the output database.";
       }
     }
-    try {
-      status.run(server.name, new Date().toISOString(), null, failure);
-    } catch {
-      console.error(`${server.name}: cannot record collection status in the output database.`);
-    }
+    // If this fails too, the database is unusable: main reports that with exit code 2.
+    status.run(server.name, new Date().toISOString(), null, failure);
     console.error(`${server.name}: ${failure}`);
     return false;
   }));
