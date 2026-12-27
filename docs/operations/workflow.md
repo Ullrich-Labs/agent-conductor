@@ -28,7 +28,7 @@ Edit the `.tmpl` files and render them with `node scripts/dev/brand.mjs`.
 
 - Label issues `next`, then answer the questions and choose Start under **Workflows → Needs you**.
 - A paused run keeps its finished steps. Fix the cause, then run `t3 workflow resume <run>`.
-- Changes merge through the GitHub merge queue. The workflow joins the queue again when a check fails there, and
-  asks after three tries.
+- Changes merge through the GitHub merge queue. The workflow repairs a conflict with `main`, joins the queue again
+  when a check fails there, and asks after three tries. A ticket started again continues from its unmerged branch.
 - For a bug caused by an earlier ticket, use the label `bug` and add a line `Caused by #<number>`. The usage page
   counts it.

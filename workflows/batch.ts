@@ -32,14 +32,21 @@ Do not remove or weaken what existing tests check, unless the ticket changes tha
 Before you submit, run git add -A and npm run check, and fix what it reports. Never change the privacy scan itself.
 Do the work yourself, without subagents. Submit the absolute path of your worktree and a summary for the pull request: what changed for the user, in at most 60 words, without test results or commit state.`;
 
-const ticket = workflow("ticket", { version: 3, payload: Ticket, returns: Schema.String }, Effect.fn(function* (t) {
+const ticket = workflow("ticket", { version: 4, payload: Ticket, returns: Schema.String }, Effect.fn(function* (t) {
   yield* title(`#${t.number} ${t.title}`);
   const url = `https://github.com/${REPO}/issues/${t.number}`;
+  const branch = `task/issue-${t.number}`;
+
+  // A stopped earlier run may have published work. Continue from it, because GitHub refuses a push that drops it.
+  const earlier = yield* step("earlier-work", { returns: Schema.String, retry: { times: 3, schedule: Schedule.spaced("20 seconds") } }, Effect.gen(function* () {
+    yield* run(PROJECT, "git", "fetch", "--quiet", "--prune", "origin");
+    return yield* run(PROJECT, "git", "branch", "--remotes", "--no-merged", "origin/main", "--list", `origin/${branch}`);
+  }));
 
   const built = yield* within("builders", { limit: 2 }, agent("build", {
     project: PROJECT, title: `Build #${t.number} ${t.title}`, model: BUILDER, runtimeMode: "full-access",
-    workspace: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
-    brief: `Implement ${url} (read it with gh).\n\nPlan:\n${t.plan}\n\n${RULES}`, returns: Built, timeout: "2 hours",
+    workspace: { type: "worktree", baseRef: earlier ? `origin/${branch}` : "origin/main", startFromOrigin: true },
+    brief: `Implement ${url} (read it with gh).${earlier ? " Your worktree starts with the work of an earlier, stopped run. Merge origin/main into it locally first, then keep, change or undo that work so the result follows the plan." : ""}\n\nPlan:\n${t.plan}\n\n${RULES}`, returns: Built, timeout: "2 hours",
   }));
   const { folder, summary } = built.value;
   const rework = (name: string, brief: string) => within("builders", { limit: 2 }, agent(name, {
@@ -56,10 +63,13 @@ Report only real problems (the issue is not met, or a person would hit it in nor
       `Make the smallest change that resolves these review findings. If one is wrong, leave the code as it is and say so.\n- ${review.value.findings.join("\n- ")}`);
   }
 
-  const branch = `task/issue-${t.number}`;
-  let pr = "";
+  let looks = 0;
+  let joins = 0;
   for (let round = 1; ; round++) {
-    pr = yield* step(`publish-${round}`, { returns: Schema.String }, Effect.gen(function* () {
+    const pr = yield* step(`publish-${round}`, { returns: Schema.String }, Effect.gen(function* () {
+      // The agent reports the folder. Publish only from a separate worktree of this repository, never from the main checkout.
+      const [own, shared] = (yield* run(folder, "git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")).split("\n");
+      if (own === shared || shared !== `${PROJECT}/.git`) yield* Effect.fail(new Error(`not a worktree of ${PROJECT}: ${folder}`));
       yield* run(folder, "git", "add", "-A");
       yield* run(folder, "node", "scripts/dev/privacy.mjs"); // the repository is public
       if (yield* run(folder, "git", "status", "--porcelain")) yield* run(folder, "git", "commit", "-m", `${t.title} (#${t.number})`);
@@ -70,36 +80,39 @@ Report only real problems (the issue is not met, or a person would hit it in nor
     }));
     yield* sleep(`checks-start-${round}`, "1 minute"); // GitHub needs a moment to register its checks
     const checks = yield* pullRequests.wait(`checks-${round}`, { project: PROJECT, url: pr }, { until: "checks", timeout: "1 hour" });
-    if (Option.isSome(checks) && checks.value.state !== "open") break;
-    if (Option.isSome(checks) && checks.value.checks === "passing") break;
+    const ready = Option.isSome(checks) && (checks.value.state !== "open" || checks.value.checks === "passing");
+    // GitHub drops a pull request from the merge queue when a check fails there, often by chance, so join again.
+    while (ready) {
+      looks++;
+      const place = yield* step(`queue-${looks}`, { returns: Schema.String, retry: { times: 3, schedule: Schedule.spaced("20 seconds") } },
+        run(PROJECT, "gh", "api", "graphql", "-f", `url=${pr}`, "-f",
+          "query=query($url: URI!) { resource(url: $url) { ... on PullRequest { id state isInMergeQueue mergeable } } }", "--jq",
+          '.data.resource | if .state != "OPEN" or .isInMergeQueue then "wait" elif .mergeable == "CONFLICTING" then "conflict" else .id end'));
+      if (place === "conflict") break; // main moved on: repair below
+      if (place !== "wait") {
+        if (joins > 0 && joins % 3 === 0) { // the usage collector counts steps named stuck-<number> as owner questions
+          const answer = yield* ask(`stuck-${100 + joins}`, { title: `#${t.number} ${t.title}: still not merged after three tries. Try again?`,
+            choices: ["Try again", "Stop this ticket"], links: [{ label: "Pull request", url: pr }] });
+          if (Option.isNone(answer) || answer.value.choice !== "Try again") return yield* stop(`not merged: ${pr}`);
+        }
+        joins++;
+        // "gh pr merge" needs auto-merge, which this repository has off, so join the merge queue directly.
+        const refused = yield* step(`merge-${joins}`, { returns: Schema.String }, run(PROJECT, "gh", "api", "graphql", "-f", `id=${place}`, "-f",
+          "query=mutation($id: ID!) { enqueuePullRequest(input: { pullRequestId: $id }) { clientMutationId } }").pipe(
+          Effect.as(""), Effect.catch((error: Error) => Effect.succeed(error.message))));
+        if (refused) { yield* sleep(`refused-${joins}`, "1 minute"); continue; } // look again: it may be a conflict
+      }
+      const end = yield* pullRequests.wait(`merged-${looks}`, { project: PROJECT, url: pr }, { until: "merged", timeout: "15 minutes" });
+      if (Option.isSome(end) && end.value.state === "merged") return `#${t.number} merged: ${summary}`;
+      if (Option.isSome(end) && end.value.state === "closed") return yield* stop(`closed without merging: ${pr}`);
+    }
     if (round > 1) {
-      const answer = yield* ask(`stuck-${round}`, { title: `#${t.number} ${t.title}: GitHub's checks still fail after a repair. Try again?`,
+      const answer = yield* ask(`stuck-${round}`, { title: `#${t.number} ${t.title}: GitHub's checks fail or it conflicts with main, also after a repair. Try again?`,
         choices: ["Try again", "Stop this ticket"], links: [{ label: "Pull request", url: pr }] });
-      if (Option.isNone(answer) || answer.value.choice !== "Try again") return yield* stop("GitHub's checks fail");
+      if (Option.isNone(answer) || answer.value.choice !== "Try again") return yield* stop("GitHub's checks fail or it conflicts with main");
     }
     yield* rework(`repair-${round}`, `GitHub's checks on ${pr} fail or did not finish, or the branch conflicts with main. Find the cause with gh and fix it. For a conflict, merge origin/main into your branch locally.`);
   }
-
-  // GitHub drops a pull request from the merge queue when a check fails there, often by chance, so join again.
-  for (let round = 1; ; round++) {
-    // "gh pr merge" needs auto-merge, which this repository has off, so join the merge queue directly.
-    yield* step(`merge-${round}`, { returns: Schema.Void, retry: { times: 3, schedule: Schedule.spaced("20 seconds") } }, Effect.gen(function* () {
-      const id = yield* run(PROJECT, "gh", "api", "graphql", "-f", `url=${pr}`, "-f",
-        "query=query($url: URI!) { resource(url: $url) { ... on PullRequest { id state isInMergeQueue } } }",
-        "--jq", '.data.resource | select(.state == "OPEN" and (.isInMergeQueue | not)) | .id');
-      if (id) yield* run(PROJECT, "gh", "api", "graphql", "-f", `id=${id}`, "-f",
-        "query=mutation($id: ID!) { enqueuePullRequest(input: { pullRequestId: $id }) { clientMutationId } }");
-    }));
-    const end = yield* pullRequests.wait(`merged-${round}`, { project: PROJECT, url: pr }, { until: "merged", timeout: "15 minutes" });
-    if (Option.isSome(end) && end.value.state === "merged") break;
-    if (Option.isSome(end) && end.value.state === "closed") return yield* stop(`closed without merging: ${pr}`);
-    if (round % 3 === 0) { // the usage collector counts steps named stuck-<number> as owner questions
-      const answer = yield* ask(`stuck-${100 + round}`, { title: `#${t.number} ${t.title}: still not merged after three tries. Try again?`,
-        choices: ["Try again", "Stop this ticket"], links: [{ label: "Pull request", url: pr }] });
-      if (Option.isNone(answer) || answer.value.choice !== "Try again") return yield* stop(`not merged: ${pr}`);
-    }
-  }
-  return `#${t.number} merged: ${summary}`;
 }));
 
 const Plan = Schema.Struct({
