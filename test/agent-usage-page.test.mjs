@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { renderPage } from "../scripts/ops/agent-usage/render.mjs";
 
 const command = fileURLToPath(new URL("../scripts/ops/agent-usage/page.mjs", import.meta.url));
@@ -80,32 +81,40 @@ test("renders weekly shares, thread medians, ticket outcomes and problems from c
   assert.match(html, /^<!doctype html>/);
   assert.match(html, /width=device-width/);
   assert.match(html, /prefers-color-scheme: dark/);
-  assert.doesNotMatch(html, /<script|<img|<link|url\(|private-thread-key|private-run-key/);
+  assert.equal([...html.matchAll(/<script>/g)].length, 1);
+  assert.doesNotMatch(html, /<script\s|<img|<link|url\(|\bfetch\(|XMLHttpRequest|private-thread-key|private-run-key/);
+  assert.doesNotMatch(html, /<details[^>]*\bopen\b/);
   assert.deepEqual([...html.matchAll(/<h2>(.*?)<\/h2>/g)].map((match) => match[1]), [
     "What stands out", "Weekly usage", "Model and thinking costs", "Ticket outcomes", "Problems", "Server collections",
   ]);
 
   const highlights = section(html, "What stands out");
-  assert.equal([...highlights.matchAll(/<p>/g)].length, 3);
-  assert.match(highlights, /Recorded runs rose 300% last week.+4 runs last week, 4 runs before/);
-  assert.match(highlights, /Failures and interruptions rose to 2 of 4 runs.+up from 0 of 4 runs/);
+  assert.equal([...highlights.matchAll(/<p>/g)].length, 1);
+  assert.doesNotMatch(highlights, /rose|fell/);
   assert.match(highlights, /Example &amp; backup is overdue/);
 
-  const weekly = section(html, "Weekly usage");
-  assert.match(weekly, /Week of 2 Feb 2026<\/strong> · 4 runs\s+· Time 9 min \(1 unknown\)\s+· Tokens 720 \(1 unknown\)/);
-  assert.match(weekly, /Main threads.*?2 · 50%.*?6 min · 66.7% of known time.*?520 · 72.2% of known tokens/s);
-  assert.match(weekly, /Agents they started.*?1 · 25%.*?200 · 27.8% of known tokens/s);
-  assert.match(weekly, /Unknown origin.*?Unknown \(1 missing\)/s);
-  assert.match(weekly, /<summary>Example &lt;tools&gt; · 5 runs<\/summary>/);
-  assert.match(weekly, /<summary>Other project · 4 runs<\/summary>/);
-  assert.match(weekly, /Unknown week/);
+  const usage = section(html, "Weekly usage");
+  assert.match(usage, /<option value="0">All projects<\/option><option value="1">Example &lt;tools&gt;<\/option><option value="2">Other project<\/option>/);
+  const [, all, tools, other] = usage.split(/<div data-usage-view(?: hidden)?>/);
+  assert.equal([...all.matchAll(/<li>/g)].length, 5);
+  assert.match(all, /Main threads <\/span>520 tokens.*?Agent-started threads <\/span>200 tokens/s);
+  assert.match(all, /class="fill main" style="--width:72\.\d+%".*?class="fill agent" style="--width:27\.\d+%"/s);
+  assert.match(html, /\.agent \{ background: repeating-linear-gradient/);
+  assert.match(all, /<details><summary>Weekly table<\/summary>/);
+  assert.match(all, /2 Feb 2026<\/th>\s*<td>4<\/td>\s*<td>9 min<\/td>\s*<td>720<\/td>/);
+  assert.match(all, /Main threads<\/th>\s*<td>2<small>50%<\/small><\/td>\s*<td>6 min<small>67%<\/small><\/td>\s*<td>520<small>72%<\/small>/);
+  assert.match(all, /Agent-started threads<\/th>\s*<td>1<small>25%<\/small><\/td>\s*<td>3 min<small>33%<\/small><\/td>\s*<td>200<small>28%<\/small>/);
+  assert.match(all, /Unknown origin<\/th>\s*<td>1<small>25%<\/small><\/td>\s*<td>—<\/td>\s*<td>—<\/td>/);
+  assert.match(all, /5 unknown values/);
+  assert.match(all, /Unknown week/);
+  assert.match(tools, /2 Feb 2026<\/th>\s*<td>4<\/td>/);
+  assert.doesNotMatch(other, /2 Feb 2026|520 tokens/);
+  assert.match(other, /26 Jan 2026<\/th>\s*<td>1<\/td>/);
 
   const costs = section(html, "Model and thinking costs");
   assert.match(costs, /Tasks differ, so usage differences cannot tell you which model is better/);
-  assert.match(costs, /Build · Model &lt;A&gt; · high<\/h3>\s*<p>3 threads<\/p>/);
-  assert.match(costs, /Median time<\/dt><dd>4.5 min \(1 unknown\)/);
-  assert.match(costs, /Median tokens<\/dt><dd>360 \(1 unknown\)/);
-  assert.match(costs, /Unknown thread for 1 run/);
+  assert.match(costs, /<h3>Build<\/h3>\s*<details><summary>Few examples \(1 setup\)<\/summary>.*?Model &lt;A&gt; · high<\/th><td>3<\/td>\s*<td>\s*4\.5 min.*?<td>\s*360/s);
+  assert.match(costs, /5 unknown values/);
 
   const outcomes = section(html, "Ticket outcomes");
   assert.match(outcomes, /Model &lt;A&gt; · high<\/h3>\s*<p>1 ticket across 2 runs/);
@@ -140,11 +149,126 @@ test("marks the quality sample below 20 distinct tickets and counts unknown tick
   const full = report(tickets);
   assert.match(full, /20 tickets/);
   assert.doesNotMatch(full, /too few to compare quality/);
-  assert.match(full, /Later bugs<\/dt><dd>Unknown \(20 missing\)/);
+  assert.match(full, /Later bugs<\/dt><dd>—/);
+  assert.match(full, /20 unknown values/);
 
   const withoutRuns = section(renderPage({ now, tickets: [ticket()] }), "Ticket outcomes");
   assert.match(withoutRuns, /Unknown model · Unknown thinking level/);
-  assert.match(withoutRuns, /Median run tokens<\/dt><dd>Unknown \(1 missing\)/);
+  assert.match(withoutRuns, /Median run tokens<\/dt><dd>—/);
+  assert.match(withoutRuns, /3 unknown values/);
+});
+
+test("switches the chart and weekly table together and leaves All visible without JavaScript", () => {
+  const html = renderPage({ now, turns: [
+    turn({ input_tokens: 143_999_980 }),
+    turn({ project_title: "</option><script>unsafe</script>", input_tokens: 980 }),
+  ] });
+  const usage = section(html, "Weekly usage");
+  assert.match(usage, /<div id="usage-controls" hidden>/);
+  assert.match(usage, /<option value="\d+">&lt;\/option&gt;&lt;script&gt;unsafe&lt;\/script&gt;<\/option>/);
+  const views = [...usage.matchAll(/<div data-usage-view( hidden)?>/g)].map((match) => ({ hidden: !!match[1] }));
+  assert.deepEqual(views.map(({ hidden }) => hidden), [false, true, true]);
+  assert.equal([...usage.matchAll(/144 M tokens/g)].length, 2);
+
+  const controls = { hidden: true };
+  let change;
+  const picker = {
+    selectedIndex: 0,
+    addEventListener(event, listener) {
+      assert.equal(event, "change");
+      change = listener;
+    },
+  };
+  const document = {
+    getElementById: (id) => ({ "usage-project": picker, "usage-controls": controls })[id],
+    querySelectorAll(selector) {
+      assert.equal(selector, "[data-usage-view]");
+      return views;
+    },
+  };
+  runInNewContext(usage.match(/<script>(.*?)<\/script>/s)[1], { document });
+  assert.equal(controls.hidden, false);
+  picker.selectedIndex = 2;
+  change();
+  assert.deepEqual(views.map(({ hidden }) => hidden), [true, true, false]);
+  picker.selectedIndex = 0;
+  change();
+  assert.deepEqual(views.map(({ hidden }) => hidden), [false, true, true]);
+});
+
+function weeklyRuns(project, origin, weeks, rate) {
+  return weeks.flatMap((size, offset) => Array.from({ length: size }, (_, index) => turn({
+    project_title: project, agent_started: origin,
+    started_at: new Date(Date.UTC(2026, 1, 4 - 7 * offset, 12)).toISOString(),
+    completed_at: new Date(Date.UTC(2026, 1, 4 - 7 * offset, 12, 1)).toISOString(),
+    output_tokens: 0, ...rate(offset, index),
+  })));
+}
+
+test("names the biggest eligible project or origin change using five full weeks", () => {
+  const weeks = [50, 50, 50, 50, 50];
+  const steady = () => ({ input_tokens: 100 });
+  const rise = (offset) => ({ input_tokens: offset ? 100 : 200, status: offset ? "completed" : "failed" });
+  const highlights = (turns) => section(renderPage({ now, turns }), "What stands out");
+  const byProject = highlights([
+    ...weeklyRuns("A & B", 0, weeks, rise),
+    ...weeklyRuns("Steady", 0, weeks, steady),
+    ...weeklyRuns("Sparse", null, [50, 50, 49, 50, 50], (offset) => ({ input_tokens: offset ? 1 : 50_000 })),
+    ...weeklyRuns("Too few last week", null, [49, 50, 50, 50, 50], (offset) => ({ input_tokens: offset ? 1 : 50_000 })),
+    turn({ started_at: "2026-02-10T12:00:00Z", input_tokens: 900_000_000 }),
+  ]);
+  assert.match(byProject, /Recorded tokens in A &amp; B rose 100% last week compared with the prior four-week average/);
+  assert.match(byProject, /Failures and interruptions rose to 50 of 199 runs.+up from 0 of 799 runs/);
+
+  const byOrigin = highlights(["A", "B"].flatMap((project) => [
+    ...weeklyRuns(project, 0, weeks, steady),
+    ...weeklyRuns(project, 1, weeks, (offset) => ({ input_tokens: offset ? 100 : 64 })),
+  ]));
+  assert.match(byOrigin, /Recorded tokens in agent-started threads fell 36% last week/);
+  assert.match(highlights(weeklyRuns("Growing", 0, [200, 50, 50, 50, 50], () => ({ usage_status: "partial" }))),
+    /Recorded runs in Growing rose 300% last week/);
+  assert.match(highlights(weeklyRuns("Sparse", 0, [50, 50, 49, 50, 50], rise)), /No highlights for the latest full week/);
+});
+
+test("orders model comparisons per role and folds only setups with fewer than ten threads", () => {
+  const setup = (model, size, role = "build") => Array.from({ length: size }, (_, index) => turn({
+    model, role, thread_id: `${model}-${index}`, input_tokens: 1_440_000,
+    completed_at: "2026-02-04T14:36:00Z",
+  }));
+  const costs = section(renderPage({ now, turns: [
+    ...setup("A ten", 10), ...setup("B twelve", 12), ...setup("C nine", 9),
+    ...setup("D one", 1), ...setup("E review", 10, "review"),
+  ] }), "Model and thinking costs");
+  const [build, review] = costs.split("<h3>Review</h3>");
+  const [common, few] = build.split("<details><summary>Few examples (2 setups)</summary>");
+  assert.match(common, /B twelve .*?<\/th><td>12<\/td>.*?A ten .*?<\/th><td>10<\/td>/s);
+  assert.doesNotMatch(common, /C nine|D one/);
+  assert.match(common, /<th scope="col">Median time<\/th><th scope="col">Median tokens<\/th>/);
+  assert.match(common, /<td>\s*2\.6 h.*?class="fill main" style="--width:100%".*?<td>\s*1\.44 M.*?class="fill main" style="--width:100%"/s);
+  assert.match(few, /C nine .*?<\/th><td>9<\/td>.*?D one .*?<\/th><td>1<\/td>/s);
+  assert.match(review, /E review .*?<\/th><td>10<\/td>/s);
+  assert.doesNotMatch(review, /Few examples/);
+});
+
+test("shows five newest tickets and problems and retains every older entry in closed details", () => {
+  const dates = Array.from({ length: 12 }, (_, index) => `2026-01-${String(index + 1).padStart(2, "0")}T10:00:00Z`);
+  const html = renderPage({
+    now,
+    tickets: dates.map((ended_at, index) => ticket({
+      run_id: `run-${index}`, number: index + 1, title: `Ticket ${index + 1}`, ended_at,
+      repair_count: 0, retried_step_count: 0,
+    })),
+    turns: dates.map((completed_at, index) => turn({
+      thread_title: `Problem ${index + 1}`, started_at: completed_at, completed_at, status: "failed",
+    })),
+  });
+  for (const [heading, noun] of [["Ticket outcomes", "ticket"], ["Problems", "problem"]]) {
+    const content = section(html, heading);
+    const [recent, older] = content.split(`<details><summary>7 older ${noun}s</summary>`);
+    const numbers = (list) => Array.from(list.matchAll(/<strong>\w+ (\d+)<\/strong>/g), ([, number]) => Number(number));
+    assert.deepEqual(numbers(recent), [12, 11, 10, 9, 8]);
+    assert.deepEqual(numbers(older.split("</details>")[0]), [7, 6, 5, 4, 3, 2, 1]);
+  }
 });
 
 test("writes an offline private report for a missing, empty or populated local store", (t) => {

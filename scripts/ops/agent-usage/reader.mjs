@@ -44,7 +44,8 @@ function readTurns(db) {
            CASE
              WHEN ${thread("lineage.relationshipToParent")} = 'subagent'
                OR ${thread("delegatedFrom.threadId")} IS NOT NULL
-               OR ${thread("launchedFrom.threadId")} IS NOT NULL THEN 1
+               OR ${thread("launchedFrom.threadId")} IS NOT NULL
+               OR json_type(thread.payload_json, '$.workflowRun') = 'object' THEN 1
              WHEN ${thread("lineage.relationshipToParent")} = 'fork'
                OR json_type(thread.payload_json, '$.lineage.relationshipToParent') = 'null' THEN 0
            END AS agent_started,
