@@ -42,3 +42,21 @@ and the collection exit status still reflects the server reads and writes.
 for each server. Readers run concurrently with a 60-second deadline each. A failed reader leaves
 its previous usage and workflow data intact while the remaining readers can still succeed.
 The command exits with 0 when all servers succeed, 1 when any server fails, or 2 when setup fails.
+
+## View the report
+
+```sh
+node scripts/ops/agent-usage/page.mjs
+```
+
+The command uses the same `AGENT_USAGE_CONFIG` and reads the local usage database without
+contacting any servers. Open the `.html` file the command prints. It appends `.html` to the
+database filename and replaces the report on each run. Keep the file private because it
+includes collected titles and server names.
+
+Highlights compare the last full UTC week with the four weeks before it. A server is overdue
+after 48 hours without a successful collection. The project view combines matching project
+titles across servers. Weekly time adds up individual runs. Ticket time measures elapsed time
+from start to finish, and ticket tokens cover all linked threads. The report groups ticket runs
+by their recorded build setup and counts repeat runs of the same issue once for the quality
+sample size.
