@@ -14,7 +14,7 @@ import {
 } from "../src/loop/index.ts";
 import { FakeT3CodeTransport, RuntimeError, T3CodeBridge, T3CodeRuntime, T3CodeTransportError, type RuntimeHandle } from "../src/runtime/index.ts";
 import type { Checkpoint } from "../src/loop/outbox.ts";
-import { GitHubCredentialUnavailable, GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskSourceBatch } from "../src/task-source/index.ts";
+import { GitHubCredentialUnavailable, GitHubRateLimitError, GitHubRequestError, GitHubTaskSource, StaleTaskSyncError, syncProjectTasks, type TaskSourceBatch } from "../src/task-source/index.ts";
 import { createApp } from "../src/server/app.ts";
 import { readBoardRows } from "../src/server/board-rows.ts";
 import { batchCommand, decide } from "../src/server/now-commands.ts";
@@ -4296,6 +4296,188 @@ test("a terminal delivery alerts once as soon as it fails and Stop checking canc
   assert.equal(db.getOutbox(conn, delivery)?.state, "cancelled");
   assert.ok(!db.listOpenNeedsOwner(conn).some(({ reason }) => reason.includes("comment")));
   assert.equal(notifications.filter((id) => id === entry!.id).length, 1);
+});
+
+test("short publication polls use only the waiting projects' PR lanes until the reported commit is visible", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first, card } = fixture(conn, clock, 2);
+  const second = card(2);
+  db.addCardToBatch(conn, { batch_id: batchId, card_id: second, position: 1 }, clock.now());
+  db.insertProject(conn, { name: "Other", repo: "example/other" }, clock.now());
+  const runtime = new FakeRuntime();
+  let healthChecks = 0;
+  runtime.health = async () => { healthChecks++; return { available: true }; };
+  const { loop, taskSource } = setup(conn, clock, runtime, { policy: defaultPolicy, safetyIntervalMs: 300_000 });
+  Object.assign(taskSource, { separatePolls: true });
+  const polls: string[] = [];
+  let published = false;
+  taskSource.readChanges = async (repo, _cursor, targets, _signal, _remaining, poll) => {
+    polls.push(`${repo}:${poll?.lane}`);
+    return { ...emptyTasks(), reportedPullRequests: published ? targets.reportedPullRequests?.map(({ number, commit }) => ({
+      number, commit, containsCommit: true, pull: { number, state: "open", headSha: commit },
+    })) : [] };
+  };
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  const fullPolls = ["example/tasks:pulls", "example/tasks:issues", "example/other:pulls", "example/other:issues"];
+  assert.deepEqual(polls.splice(0), fullPolls);
+  assert.equal(healthChecks, 2);
+  persistReport(conn, running(conn, first), { pr_number: 17, head_sha: SHA1, summary: "Work" });
+  loop.wake();
+  await drain();
+  persistReport(conn, running(conn, second), { pr_number: 18, head_sha: SHA2, summary: "More work" });
+  loop.wake();
+  await drain();
+
+  clock.advance(14_999);
+  await drain();
+  assert.deepEqual(polls, []);
+  clock.advance(1);
+  await drain();
+  assert.deepEqual(polls, ["example/tasks:pulls"], "both cards share one project poll");
+  assert.equal(db.getOpenRun(conn, first), undefined);
+  published = true;
+  clock.advance(15_000);
+  await drain();
+  assert.deepEqual(polls, ["example/tasks:pulls", "example/tasks:pulls"]);
+  assert.equal(running(conn, first).kind, "review");
+  assert.deepEqual(db.listPublicationDeadlines(conn), []);
+  assert.equal(healthChecks, 2);
+
+  clock.advance(269_999);
+  await drain();
+  assert.equal(polls.length, 2);
+  clock.advance(1);
+  await drain();
+  assert.deepEqual(polls.slice(2), fullPolls);
+  assert.equal(healthChecks, 4);
+});
+
+test("publication polling stops at the deadline and resumes after Check again and a restart", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const options = {
+    safetyIntervalMs: 300_000,
+    policy: (id: string) => {
+      const policy = defaultPolicy(id);
+      return { ...policy, deadlines: { ...policy.deadlines, unknown: 40_000 } };
+    },
+  };
+  const initial = setup(conn, clock, new FakeRuntime(), options);
+  let { loop } = initial;
+  const { taskSource } = initial;
+  const polls: number[] = [];
+  taskSource.readChanges = async () => { polls.push(clock.now()); return emptyTasks(); };
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  report(loop, running(conn, first), { pr_number: 17, head_sha: SHA1, summary: "Work" });
+  await drain();
+  for (const ms of [15_000, 15_000, 10_000, 20_000]) {
+    clock.advance(ms);
+    await drain();
+  }
+  assert.deepEqual(polls, [1_000, 16_000, 31_000]);
+  const [entry] = db.listOpenNeedsOwner(conn);
+  assert.equal(entry?.kind, "pr_not_observed");
+  const admin = session(conn, "owner", "admin", clock.now());
+  db.transaction(conn, () => decide(conn, entry.id, {
+    optionId: "check_publication", pullRequest: { number: 17, headSha: null },
+  }, admin.id, clock.now(), loop.policyFor));
+  loop.wake();
+  await drain();
+  assert.deepEqual(polls.slice(3), [61_000]);
+  assert.deepEqual(db.listOpenNeedsOwner(conn), []);
+
+  await loop.stop();
+  clock.advance(15_000);
+  ({ loop } = setup(conn, clock, new FakeRuntime(), { ...options, taskSource }));
+  loop.start();
+  await drain();
+  clock.advance(15_000);
+  await drain();
+  assert.deepEqual(polls.slice(3), [61_000, 76_000, 91_000]);
+  assert.equal(db.getCard(conn, first)?.publication_deadline_at, 101_000);
+});
+
+test("publication polls recover from a lost connection and respect GitHub's rate limit", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const requests: number[] = [];
+  const taskSource = new GitHubTaskSource("task-credential", { now: clock.now, fetch: async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/issues")) return Response.json([]);
+    if (path.endsWith("/issues/1")) return new Response(null, { status: 404 });
+    assert.equal(path, "/repos/example/tasks/pulls/17");
+    requests.push(clock.now());
+    if (requests.length === 1) throw new Error("Connection lost");
+    if (requests.length === 2) return new Response(null, { status: 429, headers: { "retry-after": "40" } });
+    return Response.json({ number: 17, state: "open", head: { sha: SHA1 } });
+  } });
+  const { loop, errors } = setup(conn, clock, new FakeRuntime(), { taskSource, policy: defaultPolicy, safetyIntervalMs: 300_000 });
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  report(loop, running(conn, first), { pr_number: 17, head_sha: SHA1, summary: "Work" });
+  await drain();
+  clock.advance(15_000);
+  await drain();
+  assert.deepEqual(requests, [16_000]);
+  const integrationWait = () => db.one<{ deadline_at: number | null }>(conn,
+    "SELECT deadline_at FROM wait_deadline WHERE key GLOB 'poll:source:*:pulls'")?.deadline_at;
+  assert.equal(integrationWait(), 616_000);
+  clock.advance(14_999);
+  loop.wake();
+  await drain();
+  assert.deepEqual(requests, [16_000]);
+  for (const ms of [1, 15_000, 15_000]) {
+    clock.advance(ms);
+    await drain();
+  }
+  assert.deepEqual(requests, [16_000, 31_000]);
+  assert.equal(errors.length, 4);
+  assert.ok(errors.slice(1).every((error) => error instanceof GitHubRateLimitError));
+  assert.equal(integrationWait(), 616_000);
+  clock.advance(15_000);
+  await drain();
+  assert.deepEqual(requests, [16_000, 31_000, 76_000]);
+  assert.equal(running(conn, first).kind, "review");
+  assert.equal(integrationWait(), null);
+});
+
+test("the five-minute check waits for an in-flight publication poll and its retry interval", async (t) => {
+  const clock = new FakeClock();
+  const conn = db.openDatabase(":memory:", { now: clock.now });
+  const { batchId, first } = fixture(conn, clock);
+  const { loop, taskSource } = setup(conn, clock, new FakeRuntime(), { policy: defaultPolicy, safetyIntervalMs: 300_000 });
+  const polls: number[] = [];
+  let failPoll!: (error: Error) => void;
+  taskSource.readChanges = async () => {
+    polls.push(clock.now());
+    return polls.length === 2 ? new Promise<TaskSourceBatch>((_resolve, reject) => { failPoll = reject; }) : emptyTasks();
+  };
+  t.after(async () => { await loop.stop(); conn.close(); });
+  startBatch(loop, batchId);
+  await drain();
+  clock.advance(290_000);
+  report(loop, running(conn, first), { pr_number: 17, head_sha: SHA1, summary: "Work" });
+  await drain();
+  assert.deepEqual(polls, [1_000, 291_000]);
+  clock.advance(10_000);
+  await drain();
+  assert.deepEqual(polls, [1_000, 291_000]);
+  failPoll(new Error("Connection lost"));
+  await drain();
+  clock.advance(14_999);
+  await drain();
+  assert.deepEqual(polls, [1_000, 291_000]);
+  clock.advance(1);
+  await drain();
+  assert.deepEqual(polls, [1_000, 291_000, 316_000]);
 });
 
 test("an armed publication deadline is the only deadline for the missing PR", async (t) => {
