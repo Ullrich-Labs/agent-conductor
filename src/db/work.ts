@@ -323,12 +323,13 @@ export function setCardPullRequest(
 
 export interface PublicationDeadline {
   card_id: number;
+  project_id: number;
   run_id: number;
   deadline_at: number;
 }
 
 export function listPublicationDeadlines(db: Db): PublicationDeadline[] {
-  return all<PublicationDeadline>(db, `SELECT id AS card_id, publication_run_id AS run_id,
+  return all<PublicationDeadline>(db, `SELECT id AS card_id, project_id, publication_run_id AS run_id,
     publication_deadline_at AS deadline_at FROM card
     WHERE publication_deadline_at IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM needs_owner n WHERE n.card_id = card.id AND n.run_id = card.publication_run_id

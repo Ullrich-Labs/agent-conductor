@@ -32,6 +32,7 @@ export class LoopLeaseBusy extends Error {
 
 const LANES = ["cancel", "delivery", "alert"] as const;
 const MAX_REPORT_ATTEMPTS = 4;
+const PUBLICATION_POLL_MS = 15_000;
 
 class LoopLeaseLost extends Error {
   constructor() { super("The engine loop lost its database lease"); }
@@ -82,6 +83,7 @@ export class EngineLoop {
   #portTimeout: number;
   #reportRetries = new Map<number, number>();
   #nextSafety = 0;
+  #nextPublicationPoll = 0;
   #scheduleRetryAt = 0;
   #failedDeadlines = new Map<number, { deadline: number; retryAt: number }>();
   #lanes: Record<db.OutboxLane, { pending?: Promise<void>; retryAt: number }> = {
@@ -90,7 +92,7 @@ export class EngineLoop {
   #active = false;
   #queued = false;
   #cancelTimer?: () => void;
-  #safety?: Promise<void>;
+  #checking?: Promise<void>;
   #ownerId = randomUUID();
   #leaseMs: number;
   #renewAt = 0;
@@ -158,6 +160,7 @@ export class EngineLoop {
     this.#wakeContext = new AsyncResource("EngineLoop");
     for (const lane of LANES) this.#lanes[lane].retryAt = 0;
     this.#nextSafety = this.#clock.now();
+    this.#nextPublicationPoll = this.#nextSafety;
     this.#scheduleRetryAt = 0;
     this.#failedDeadlines.clear();
     this.#reportRetries.clear();
@@ -175,7 +178,7 @@ export class EngineLoop {
     this.#stopping = this.#wakeContext!.runInAsyncScope(async () => {
       await Promise.resolve();
       try {
-        await Promise.allSettled([this.#safety, this.#pipeline.stop(), ...LANES.map((lane) => this.#lanes[lane].pending)]);
+        await Promise.allSettled([this.#checking, this.#pipeline.stop(), ...LANES.map((lane) => this.#lanes[lane].pending)]);
         releaseLoopOwner(this.#db, this.#ownerId);
       } finally {
         this.#wakeContext?.emitDestroy();
@@ -301,12 +304,20 @@ export class EngineLoop {
           if (!this.#active) return;
         }
       }
-      if (this.#safety === undefined && this.#nextSafety <= at) {
-        this.#safety = this.#check()
+      const publication = db.listPublicationDeadlines(this.#db);
+      const publicationProjects = new Set(publication.filter((wait) => wait.deadline_at > at).map((wait) => wait.project_id));
+      const nextPublication = this.#options.taskSource && publicationProjects.size > 0 ? this.#nextPublicationPoll : Infinity;
+      const safetyDue = this.#nextSafety <= at;
+      if (this.#checking === undefined && (safetyDue || nextPublication <= at)) {
+        this.#checking = (safetyDue ? this.#check() : this.#pollPublication(publicationProjects))
           .catch((error: unknown) => this.#reportError(error))
           .finally(() => {
-            this.#safety = undefined;
-            this.#nextSafety = Math.max(at + this.#safetyInterval, this.#clock.now());
+            this.#checking = undefined;
+            const now = this.#clock.now();
+            this.#nextPublicationPoll = now + PUBLICATION_POLL_MS;
+            // Avoid back-to-back GitHub reads when a short poll lands near the regular check.
+            this.#nextSafety = safetyDue ? Math.max(at + this.#safetyInterval, now)
+              : Math.max(this.#nextSafety, this.#nextPublicationPoll);
             this.wake();
           });
       }
@@ -316,7 +327,6 @@ export class EngineLoop {
         if (lane !== "alert" || (enabledSince !== null && alertReadyAt <= at)) this.#startSender(lane, at);
       }
       const open = db.listOpenRuns(this.#db);
-      const publication = db.listPublicationDeadlines(this.#db);
       const openIds = new Set([...open.map((run) => run.id), ...publication.map((wait) => wait.run_id)]);
       for (const id of this.#failedDeadlines.keys()) if (!openIds.has(id)) this.#failedDeadlines.delete(id);
       const deadline = Math.min(
@@ -330,10 +340,10 @@ export class EngineLoop {
         const nextAction = db.nextOutboxTime(this.#db, at, lane, this.#options.reviewPublication !== undefined);
         return Math.max(retryAt, nextAction ?? (retryAt || Infinity), lane === "alert" ? alertReadyAt : 0);
       }));
-      const nextSafety = this.#safety === undefined ? this.#nextSafety : Infinity;
+      const nextCheck = this.#checking === undefined ? Math.min(this.#nextSafety, nextPublication) : Infinity;
       const nextReport = Math.min(...this.#reportRetries.values());
       const next = Math.min(this.#scheduleRetryAt || Math.min(deadline, nextReport, nextWaitDeadline(this.#db), nextAlert),
-        nextSafety, nextSend, this.#renewAt, this.#scheduleRetryAt || this.#pipeline.nextWake());
+        nextCheck, nextSend, this.#renewAt, this.#scheduleRetryAt || this.#pipeline.nextWake());
       if (this.#active && Number.isFinite(next)) this.#arm(next);
     } catch (error) {
       this.#reportError(error);
@@ -427,9 +437,9 @@ export class EngineLoop {
     return db.transaction(this.#db, () => {
       this.#assertOwner();
       this.#processDeadlines(db.listOpenRuns(this.#db), at);
-      for (const wait of db.listPublicationDeadlines(this.#db)) {
-        if (this.#deadlineRetryAt(wait.run_id, wait.deadline_at) <= at) {
-          this.#applyDeadline({ type: "PublicationDeadlinePassed", ...wait }, wait.card_id, at);
+      for (const { card_id, run_id, deadline_at } of db.listPublicationDeadlines(this.#db)) {
+        if (this.#deadlineRetryAt(run_id, deadline_at) <= at) {
+          this.#applyDeadline({ type: "PublicationDeadlinePassed", card_id, run_id, deadline_at }, card_id, at);
         }
       }
       for (const run of db.listPendingReportRuns(this.#db)) this.#consumeReport(run, at);
@@ -553,7 +563,6 @@ export class EngineLoop {
   }
 
   async #check(): Promise<void> {
-    const { taskSource } = this.#options;
     // These reads have independent failures. A project or host that cannot answer must not hide the rest.
     const recent = recentlyFinishedRoutingRuns(this.#db, this.#clock.now() - 2 * this.#safetyInterval);
     for (const run of [...db.listOpenRuns(this.#db), ...recent]) {
@@ -571,38 +580,9 @@ export class EngineLoop {
         observedSettingsFact(run.id, found.handle.reference, found.observation));
       });
     }
-    for (const project of taskSource === undefined ? [] : db.listProjects(this.#db)) {
+    for (const project of this.#options.taskSource === undefined ? [] : db.listProjects(this.#db)) {
       if (!this.#active) return;
-      if (!project.enabled || taskSource === undefined) continue;
-      const intervalMs = this.#safetyInterval;
-      const polls = taskSource.separatePolls ? [{ lane: "pulls", intervalMs }, { lane: "issues", intervalMs }] as const : [undefined];
-      for (const poll of polls) await this.#checkIntegration(`poll:source:${project.id}:${poll?.lane ?? "all"}`,
-        `Task sync for ${project.name}: the ${poll?.lane === "issues" ? "issue poll"
-          : poll?.lane === "pulls" ? "pull request poll" : "combined poll"} has not completed successfully.`, this.policyFor(project.id).deadlines.unknown, async () => {
-        const at = this.#clock.now();
-        await syncProjectTasks(this.#db, project.id, {
-          readChanges: (repo, cursor, targets, _signal, _remainingMs, _poll, capturePull) => {
-            const deadline = this.#clock.now() + this.#portTimeout;
-            return this.#call((signal) => taskSource.readChanges(repo, cursor, targets, signal, () => deadline - this.#clock.now(), poll,
-              capturePull && ((number) => {
-                signal.throwIfAborted();
-                const observePull = capturePull(number);
-                return (pull) => {
-                  signal.throwIfAborted();
-                  observePull(pull);
-                };
-              })));
-          },
-        }, {
-          at,
-          beforeWrite: () => {
-            this.#shutdown!.signal.throwIfAborted();
-            this.#assertOwner();
-          },
-          applyFact: (fact) => applyTaskFact(this.#db, fact, at, this.policyFor),
-        });
-        return taskSource.isConfigured?.() ?? true;
-      });
+      await this.#syncProject(project);
     }
     for (const host of db.listHosts(this.#db)) {
       if (!this.#active) return;
@@ -622,6 +602,57 @@ export class EngineLoop {
           return Boolean(namedRun || (available && !warning && identityState !== "unpaired" && identityState !== "mismatch"));
         });
       });
+    }
+  }
+
+  async #pollPublication(projectIds: ReadonlySet<number>): Promise<void> {
+    for (const id of projectIds) {
+      if (!this.#active) return;
+      const project = db.getProject(this.#db, id);
+      if (!project?.enabled) continue;
+      const at = this.#clock.now();
+      if (db.listPublicationDeadlines(this.#db).some((wait) => wait.project_id === id && wait.deadline_at > at)) {
+        await this.#syncProject(project, "pulls");
+      }
+    }
+  }
+
+  async #syncProject(project: db.ProjectRow, mode: "all" | "pulls" = "all"): Promise<void> {
+    const { taskSource } = this.#options;
+    if (!project.enabled || taskSource === undefined) return;
+    const intervalMs = this.#safetyInterval;
+    const polls = taskSource.separatePolls ? [{ lane: "pulls", intervalMs }, { lane: "issues", intervalMs }] as const : [undefined];
+    for (const poll of polls) {
+      if (!this.#active) return;
+      if (mode === "pulls" && poll?.lane === "issues") continue;
+      await this.#checkIntegration(`poll:source:${project.id}:${poll?.lane ?? "all"}`,
+        `Task sync for ${project.name}: the ${poll?.lane === "issues" ? "issue poll"
+          : poll?.lane === "pulls" ? "pull request poll" : "combined poll"} has not completed successfully.`,
+        this.policyFor(project.id).deadlines.unknown, async () => {
+          const at = this.#clock.now();
+          await syncProjectTasks(this.#db, project.id, {
+            readChanges: (repo, cursor, targets, _signal, _remainingMs, _poll, capturePull) => {
+              const deadline = this.#clock.now() + this.#portTimeout;
+              return this.#call((signal) => taskSource.readChanges(repo, cursor, targets, signal, () => deadline - this.#clock.now(), poll,
+                capturePull && ((number) => {
+                  signal.throwIfAborted();
+                  const observePull = capturePull(number);
+                  return (pull) => {
+                    signal.throwIfAborted();
+                    observePull(pull);
+                  };
+                })));
+            },
+          }, {
+            at,
+            beforeWrite: () => {
+              this.#shutdown!.signal.throwIfAborted();
+              this.#assertOwner();
+            },
+            applyFact: (fact) => applyTaskFact(this.#db, fact, at, this.policyFor),
+          });
+          return taskSource.isConfigured?.() ?? true;
+        });
     }
   }
 
