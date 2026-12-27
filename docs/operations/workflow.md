@@ -37,3 +37,15 @@ Edit the `.tmpl` files and render them with `node scripts/dev/brand.mjs`.
   `--input '{"week":"2026-02-02"}'` to regenerate the week starting on that UTC Monday.
   The report step needs Claude Code on the workflow server's PATH with access to Opus.
   If a step fails, the run shows the error and the page still shows the last published report.
+
+## Compare builder setups
+
+List two entries in `BUILDERS` in `workflows/batch.ts.tmpl`, render, and install using the steps above.
+The batch assigns eligible tickets by hashing the repository and issue number after planning.
+With the same ordered list and risk assessment, a restarted ticket gets the same setup.
+Risky tickets use the first entry and stay out of the comparison.
+
+To change the comparison, replace an entry after the current tickets are finished.
+To end it, leave one entry. The usage page keeps results for previous pairs.
+Each ticket counts once across its compared runs. Repairs and builder turn costs include those runs.
+For an unmerged ticket, the latest run determines whether it counts as stopped or failed.

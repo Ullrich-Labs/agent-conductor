@@ -1,6 +1,7 @@
 import {
-  day, week, instant, elapsed, monday, groupBy, key, sum, measure, completeSum, problem, totals, usageRuns, label,
+  day, week, instant, elapsed, monday, groupBy, key, sum, measure, completeSum, problem, totals, usageRuns, label, ticketKey,
 } from "./metrics.mjs";
+import { comparisonFacts } from "./comparison.mjs";
 
 const overdueAfter = 2 * day;
 const integer = new Intl.NumberFormat("en", { maximumFractionDigits: 0 });
@@ -270,9 +271,8 @@ function ticketFacts(tickets, links, turns) {
     const varied = (index) => new Set(settings.map((setting) => setting[index]).filter(Boolean)).size > 1;
     const start = instant(ticket.started_at);
     const end = instant(ticket.ended_at);
-    const identity = ticket.number > 0 ? key(ticket.repository, ticket.repository ? null : ticket.server, ticket.number) : run;
     return {
-      ...ticket, identity, model, thinking, mixed: varied(0) || varied(1),
+      ...ticket, identity: ticketKey(ticket), model, thinking, mixed: varied(0) || varied(1),
       title: label(ticket.title) ?? "Untitled ticket", date: end ?? start, time: elapsed(start, end),
       tokens: [...threads].every((thread) => byThread.has(thread)) ? completeSum(runs, "tokens") : null,
     };
@@ -386,6 +386,32 @@ function weeklyReports(reports) {
   </section>`;
 }
 
+function builderComparison({ comparisons, unknownSetup }) {
+  if (!comparisons.length && !unknownSetup) return "<p>The comparison has not started.</p>";
+  const value = (amount, format, unknown = 0) =>
+    `${display(amount, format)}${unknown ? ` <span class="meta">${integer.format(unknown)} unknown</span>` : ""}`;
+  const sections = comparisons.map(({ sentence, setups }) => `
+    <p><strong>${escape(sentence)}</strong></p>
+    <div class="cards">${setups.map((setup) => `<article class="card">
+      <h3>${escape(setup.name)}</h3>
+      ${stats([
+        ["Started", integer.format(setup.started)],
+        ["Merged", integer.format(setup.merged)],
+        ["Stopped or failed", value(setup.stoppedOrFailed, integer.format, setup.unknownOutcome)],
+        ["Repairs", value(setup.repairs, integer.format, setup.unknownRepairs)],
+        ["Tickets with a later bug", value(setup.ticketsWithLaterBugs, integer.format, setup.unknownLaterBugs)],
+        ["Median building time", value(setup.timeMs.median, duration, setup.timeMs.unknown)],
+        ["Median build tokens", value(setup.tokens.median, tokens, setup.tokens.unknown)],
+        ["Sizes", Object.entries(setup.sizes).filter(([size, total]) => size !== "unknown" || total)
+          .map(([size, total]) => `${integer.format(total)} ${size}`).join(" · ")],
+      ])}
+    </article>`).join("")}</div>`).join("");
+  return `${sections}
+    ${unknownSetup ? `<p>${count(unknownSetup, "ticket")} with an unknown or conflicting setup.</p>` : ""}
+    ${comparisons.length ? `<p class="meta">Medians use finished tickets with complete measurements. Building time counts time spent in builder turns.
+      Small differences in repairs, failures and later bugs can be chance.</p>` : ""}`;
+}
+
 export function renderPage({
   turns = [], tickets = [], ticketThreads = [], collections = [], serverNames = [], reports = [], storeMissing = false, now,
 }) {
@@ -427,6 +453,7 @@ export function renderPage({
   .weekly-report p:not(.meta) { color: var(--ink); }
   .weekly-report ul { margin: 0 0 .5rem; padding-left: 1.25rem; }
   .weekly-report .card { margin-bottom: .5rem; }
+  .builder-comparison .cards { margin-bottom: .65rem; }
   details { margin: .35rem 0; }
   summary { cursor: pointer; padding: .3rem 0; color: var(--accent); }
   summary:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: .2rem; }
@@ -474,6 +501,7 @@ export function renderPage({
 <main>
   <header><h1>Agent usage</h1></header>
   ${weeklyReports(reports)}
+  <section class="builder-comparison"><h2>Comparison</h2>${builderComparison(comparisonFacts(tickets, ticketThreads, runs))}</section>
   <section>
     <h2>What stands out</h2>
     ${!runs.length && !results.length ? `<p>${empty}</p>` : ""}

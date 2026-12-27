@@ -26,6 +26,9 @@ export function groupBy(items, getKey) {
 
 export const key = (...parts) => JSON.stringify(parts);
 
+export const ticketKey = ({ number, repository, server, run_id }) =>
+  number > 0 ? key(repository, repository ? null : server, number) : key(server, run_id);
+
 export const label = (value) => value?.trim() || null;
 
 export const sum = (values) => values.reduce((total, value) => total + value, 0);

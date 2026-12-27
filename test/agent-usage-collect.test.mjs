@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { readStore } from "../scripts/ops/agent-usage/store.mjs";
 
 const cli = fileURLToPath(new URL("../scripts/ops/agent-usage/collect.mjs", import.meta.url));
 const reader = fileURLToPath(new URL("../scripts/ops/agent-usage/reader.mjs", import.meta.url));
@@ -247,7 +248,7 @@ test("records ticket outcomes and joins reused build threads once per server and
   const rows = () => tickets.all(local.name).map((row) => ({ ...row }));
   const old = {
     server: local.name, run_id: "ticket-old", number: 42, title: "Earlier ticket", type: null, size: null,
-    risky: 0, status: "running", started_at: "2026-01-01T12:00:00Z", ended_at: null, parent_run_id: null,
+    risky: 0, setup: null, compared: null, status: "running", started_at: "2026-01-01T12:00:00Z", ended_at: null, parent_run_id: null,
     repair_count: 0, review_fix_count: 0, owner_question_count: 0, retried_step_count: 0,
     pull_request: null, repository: null, later_bug_count: null,
   };
@@ -267,6 +268,7 @@ test("records ticket outcomes and joins reused build threads once per server and
   assert.deepEqual(usage(), [[another.name, 150], [local.name, 150]]);
   const threads = db.prepare("SELECT thread_id FROM ticket_threads WHERE server = ? ORDER BY thread_id");
   assert.deepEqual(threads.all(local.name).map(({ thread_id }) => thread_id), ["build-thread", "review-thread"]);
+  assert.equal(db.prepare("SELECT role FROM agent_usage WHERE server = ? AND turn_id = 'build-turn'").get(local.name).role, "build");
 
   const end = "2026-01-01T13:00:00Z";
   source.prepare("UPDATE workflow_runs SET status = 'completed', ended_at = ? WHERE run_id = 'ticket-one'").run(end);
@@ -275,6 +277,36 @@ test("records ticket outcomes and joins reused build threads once per server and
   assert.equal(rerun.status, 0, rerun.stderr);
   assert.deepEqual(rows(), [old, { ...current, status: "completed", ended_at: end, retried_step_count: 3 }]);
   assert.deepEqual(usage(), [[another.name, 150], [local.name, 150]]);
+});
+
+test("reads and upgrades an old usage database while preserving earlier tickets", (t) => {
+  const { source, outputPath, run } = setup(t);
+  workflowRun(source, "old", { number: 11, title: "Earlier ticket", size: "small" });
+  assert.equal(run().status, 0);
+  const db = new DatabaseSync(outputPath);
+  db.exec("ALTER TABLE ticket_outcomes DROP COLUMN setup; ALTER TABLE ticket_outcomes DROP COLUMN compared");
+  db.close();
+  source.exec("DELETE FROM workflow_runs WHERE run_id = 'old'");
+  const old = { ...readStore(outputPath).tickets[0] };
+  assert.equal(old.setup, null);
+  assert.equal(old.compared, null);
+  const setupValue = { model: "Example", effort: "medium", roster: ["Example · high", "Example · medium"] };
+  workflowRun(source, "compared", {
+    number: 12, repository: "Example/Tasks", title: "Assigned ticket", size: "large", risky: false, setup: setupValue, compared: true,
+  });
+  workflowRun(source, "excluded", {
+    number: 13, repository: "Example/Tasks", title: "Risky ticket", size: "medium", risky: true, setup: setupValue, compared: false,
+  });
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(run().status, 0);
+  const tickets = new Map(readStore(outputPath).tickets.map((row) => [row.run_id, { ...row }]));
+  assert.deepEqual(tickets.get("old"), old);
+  assert.deepEqual(JSON.parse(tickets.get("compared").setup), setupValue);
+  assert.equal(tickets.get("compared").compared, 1);
+  assert.equal(tickets.get("compared").repository, "example/tasks");
+  assert.equal(tickets.get("compared").size, "large");
+  assert.equal(tickets.get("excluded").compared, 0);
 });
 
 test("refreshes later bugs by repository and keeps earlier counts on GitHub failure", (t) => {

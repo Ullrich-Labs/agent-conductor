@@ -1,5 +1,6 @@
 // Label GitHub issues "next": they are planned, you answer the questions, and the batch runs to merged.
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 
@@ -7,16 +8,34 @@ const { workflow, agent, ask, step, stop, skip, sleep, title, within, invoke, is
 
 const PROJECT = `${homedir()}/projects/repos/{{brand.repo}}`;
 const REPO = "{{brand.repo}}";
-const BUILDER = { instanceId: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "high" }, { id: "serviceTier", value: "default" }] };
+const BUILDERS = [
+  { model: "gpt-6.2-sol", effort: "high" },
+  { model: "gpt-6.2-sol", effort: "medium" },
+];
 const THINKER = { instanceId: "claudeAgent", model: "claude-opus-5-5", options: [{ id: "effort", value: "medium" }, { id: "fastMode", value: false }] };
+
+const setupName = (setup: { model: string; effort: string }) => `${setup.model} · ${setup.effort}`;
+
+function assignBuilder(number: number, risky: boolean) {
+  const compared = !risky && BUILDERS.length > 1;
+  const index = compared
+    ? Number(BigInt("0x" + createHash("sha256").update(`${REPO}#${number}`).digest("hex")) % BigInt(BUILDERS.length))
+    : 0;
+  return {
+    setup: { ...BUILDERS[index], roster: compared ? BUILDERS.map(setupName) : [] },
+    compared,
+  };
+}
 
 const run = (cwd: string, command: string, ...args: string[]) => Effect.tryPromise({
   try: async () => (await promisify(execFile)(command, args, { cwd, maxBuffer: 1 << 24 })).stdout.trim(),
   catch: (error: Error & { stderr?: string }) => new Error(`${command} ${args[0]}: ${String(error.stderr || error.message).slice(-800)}`),
 });
 
-const Ticket = Schema.Struct({ number: Schema.Number, title: Schema.String, plan: Schema.String, risky: Schema.Boolean,
-  type: Schema.Literals(["bug", "feature", "refactor", "docs", "test", "chore"]), size: Schema.Literals(["small", "medium", "large"]) }); // type and size: for comparing models later
+const plannedFields = { number: Schema.Number, title: Schema.String, plan: Schema.String, risky: Schema.Boolean,
+  type: Schema.Literals(["bug", "feature", "refactor", "docs", "test", "chore"]), size: Schema.Literals(["small", "medium", "large"]) };
+const Ticket = Schema.Struct({ ...plannedFields, repository: Schema.String, compared: Schema.Boolean,
+  setup: Schema.Struct({ model: Schema.String, effort: Schema.String, roster: Schema.Array(Schema.String) }) });
 const Built = Schema.Struct({ folder: Schema.String, summary: Schema.String });
 
 const DESIGN = `How to choose a solution, in this order:
@@ -32,7 +51,7 @@ Do not remove or weaken what existing tests check, unless the ticket changes tha
 Before you submit, run git add -A and npm run check, and fix what it reports. Never change the privacy scan itself.
 Do the work yourself, without subagents. Submit the absolute path of your worktree and a summary for the pull request: what changed for the user, in at most 60 words, without test results or commit state.`;
 
-const ticket = workflow("ticket", { version: 4, payload: Ticket, returns: Schema.String }, Effect.fn(function* (t) {
+const ticket = workflow("ticket", { version: 5, payload: Ticket, returns: Schema.String }, Effect.fn(function* (t) {
   yield* title(`#${t.number} ${t.title}`);
   const url = `https://github.com/${REPO}/issues/${t.number}`;
   const branch = `task/issue-${t.number}`;
@@ -44,7 +63,9 @@ const ticket = workflow("ticket", { version: 4, payload: Ticket, returns: Schema
   }));
 
   const built = yield* within("builders", { limit: 2 }, agent("build", {
-    project: PROJECT, title: `Build #${t.number} ${t.title}`, model: BUILDER, runtimeMode: "full-access",
+    project: PROJECT, title: `Build #${t.number} ${t.title}`, runtimeMode: "full-access",
+    model: { instanceId: "codex", model: t.setup.model,
+      options: [{ id: "reasoningEffort", value: t.setup.effort }, { id: "serviceTier", value: "default" }] },
     workspace: { type: "worktree", baseRef: earlier ? `origin/${branch}` : "origin/main", startFromOrigin: true },
     brief: `Implement ${url} (read it with gh).${earlier ? " Your worktree starts with the work of an earlier, stopped run. Merge origin/main into it locally first, then keep, change or undo that work so the result follows the plan." : ""}\n\nPlan:\n${t.plan}\n\n${RULES}`, returns: Built, timeout: "2 hours",
   }));
@@ -118,11 +139,11 @@ Report only real problems (the issue is not met, or a person would hit it in nor
 const Plan = Schema.Struct({
   // Tickets in one group run one after another; groups run side by side.
   groups: Schema.Array(Schema.Array(Schema.Struct({
-    ...Ticket.fields, question: Schema.NullOr(Schema.Struct({ text: Schema.String, choices: Schema.Array(Schema.String) })),
+    ...plannedFields, question: Schema.NullOr(Schema.Struct({ text: Schema.String, choices: Schema.Array(Schema.String) })),
   }))),
 });
 
-workflow("batch", { version: 3, payload: Tick, triggers: [every("5 minutes")] }, Effect.fn(function* () {
+workflow("batch", { version: 4, payload: Tick, triggers: [every("5 minutes")] }, Effect.fn(function* () {
   const picked = yield* step("pick", { returns: Schema.Array(Issue) }, issues.list({ project: PROJECT, labels: ["next"] }));
   if (picked.length === 0) return yield* skip("no issue has the label next");
   const urls = picked.map((issue) => issue.url);
@@ -146,26 +167,27 @@ Put issues that change the same code or need each other in one group, in the rig
 ${DESIGN}`,
   })).value;
 
-  const answered = yield* Effect.forEach(groups.flat(), (t) => Effect.gen(function* () {
-    if (t.question === null) return t;
-    const answer = yield* ask(`question-${t.number}`, { title: `#${t.number} ${t.title}: ${t.question.text}`, choices: t.question.choices,
+  const answered = yield* Effect.forEach(groups.flat(), ({ question, ...plan }) => Effect.gen(function* () {
+    const t = { ...plan, repository: REPO, ...assignBuilder(plan.number, plan.risky) };
+    if (question === null) return t;
+    const answer = yield* ask(`question-${t.number}`, { title: `#${t.number} ${t.title}: ${question.text}`, choices: question.choices,
       links: [{ label: "Issue", url: `https://github.com/${REPO}/issues/${t.number}` }] });
     if (Option.isNone(answer) || answer.value.choice === "Drop this ticket") return null;
-    return { ...t, plan: `${t.plan}\n\nThe owner was asked: ${t.question.text}\nAnswer: ${answer.value.choice}${answer.value.reason ? `. ${answer.value.reason}` : ""}` };
+    return { ...t, plan: `${t.plan}\n\nThe owner was asked: ${question.text}\nAnswer: ${answer.value.choice}${answer.value.reason ? `. ${answer.value.reason}` : ""}` };
   }), { concurrency: "unbounded" });
   const go = groups.map((group) => group.flatMap((t) => answered.filter((a) => a?.number === t.number))).filter((group) => group.length > 0);
   if (go.length === 0) return yield* stop("every ticket was dropped");
 
   const list = go.flat().map((t) => `#${t.number} ${t.title}`);
   const start = yield* ask("start", { title: `Start this batch? ${list.join("; ")}`, choices: ["Start", "Not now"],
-    data: go.flat().map((t) => ({ ticket: `#${t.number} ${t.title}`, plan: t.plan, review: t.risky ? "yes, risky" : "no" })) });
+    data: go.flat().map((t) => ({ ticket: `#${t.number} ${t.title}`, plan: t.plan, setup: setupName(t.setup),
+      review: t.risky ? "yes, risky" : "no" })) });
   if (Option.isNone(start) || start.value.choice !== "Start") return yield* stop("not started; add the label next again to plan it later");
 
   return (yield* Effect.forEach(go, (group) => Effect.gen(function* () {
     const results: string[] = [];
     for (const t of group) {
-      const end = yield* invoke(`ticket-${t.number}`, ticket,
-        { number: t.number, title: t.title, plan: t.plan, risky: t.risky, type: t.type, size: t.size });
+      const end = yield* invoke(`ticket-${t.number}`, ticket, t);
       if (end.outcome === "completed") results.push(end.value);
       else { results.push(`#${t.number} ${end.outcome}: ${end.reason}. Later tickets in its group did not start.`); break; }
     }

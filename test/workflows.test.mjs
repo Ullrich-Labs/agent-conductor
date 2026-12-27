@@ -4,13 +4,19 @@ import { test } from "node:test";
 test("both workflow files load and register their workflows", async (t) => {
   const registered = [];
   let weekly;
+  let batch;
+  let ticket;
   const names = ["T3", "Effect", "Schema", "Option", "Schedule"];
   t.after(() => { for (const name of names) delete globalThis[name]; });
   // Only the T3 Code server provides these globals. The files use them while loading to declare payloads and bodies.
   const anything = new Proxy(function () {}, { get: () => anything, apply: () => anything });
   for (const name of names) globalThis[name] = anything;
   globalThis.Schema = { ...Object.fromEntries(["Struct", "Literals", "Array", "NullOr", "optional"].map((name) => [name, (fields) => ({ fields })])) };
-  globalThis.Effect = { fn: (body) => body, gen: (body) => body, tryPromise: (operation) => operation };
+  globalThis.Effect = {
+    fn: (body) => body, gen: (body) => body(), tryPromise: (operation) => operation,
+    forEach: function* (items, body) { return yield { items, body }; },
+  };
+  globalThis.Option = { isNone: (answer) => answer === null };
   globalThis.T3 = {
     every: (interval) => `every ${interval}`,
     daily: (time) => `daily ${time}`,
@@ -18,9 +24,18 @@ test("both workflow files load and register their workflows", async (t) => {
       registered.push([name, triggers]);
       assert.ok(Number.isInteger(version));
       if (name === "weekly") weekly = body;
+      if (name === "batch") batch = body;
+      if (name === "ticket") ticket = body;
+      return body;
     },
     skip: function* (message) { return yield message; },
     step: function* (name, options, effect) { return yield { name, effect }; },
+    title: function* (title) { yield title; },
+    issues: { list: () => "issues" },
+    agent: function* (name, options) { return yield { name, ...options }; },
+    ask: function* (name, options) { return yield { name, ...options }; },
+    invoke: function* (name, workflow, input) { return yield { name, workflow, input }; },
+    within: (_name, _options, effect) => effect,
   };
   await import("../workflows/batch.ts");
   await import("../workflows/usage.ts");
@@ -37,4 +52,53 @@ test("both workflow files load and register their workflows", async (t) => {
     assert.equal(run.next().value.name, "page");
     assert.equal(run.next().done, true);
   }
+
+  await t.test("assigns odd-numbered tickets to both setups and keeps the assignment when a batch restarts", () => {
+    function dispatch(numbers) {
+      const run = batch();
+      assert.equal(run.next().value.name, "pick");
+      run.next(numbers.map((number) => ({ url: `https://github.com/example/tasks/issues/${number}` })));
+      assert.equal(run.next().value.name, "take");
+      const planner = run.next().value;
+      assert.equal(planner.name, "plan");
+      assert.doesNotMatch(planner.brief, /gpt-6\.2-sol|compared/);
+      assert.ok(!Object.hasOwn(planner.returns.fields.groups.fields.fields.fields, "setup"));
+      const plans = numbers.map((number) => ({
+        number, title: "Example ticket", plan: "Make the change", risky: number === 3,
+        size: "small", type: "feature", question: null,
+      }));
+      const answering = run.next({ value: { groups: [plans] } }).value;
+      const confirmation = run.next(answering.items.map((item) => answering.body(item).next().value)).value;
+      assert.equal(confirmation.name, "start");
+      const dispatching = run.next({ value: { choice: "Start" } }).value;
+      const group = dispatching.body(dispatching.items[0]);
+      const inputs = [];
+      for (let result = group.next(); !result.done; result = group.next({ outcome: "completed", value: "merged" })) {
+        assert.equal(result.value.workflow, ticket);
+        inputs.push(result.value.input);
+      }
+      assert.deepEqual(confirmation.data.map(({ setup }) => setup),
+        inputs.map(({ setup }) => `${setup.model} · ${setup.effort}`));
+      return inputs;
+    }
+
+    const numbers = Array.from({ length: 40 }, (_, index) => 2 * index + 1);
+    const original = dispatch(numbers);
+    assert.deepEqual(dispatch(numbers.toReversed()).toReversed(), original);
+    for (const effort of ["high", "medium"]) {
+      assert.ok(original.filter(({ compared, setup }) => compared && setup.effort === effort).length > 5);
+    }
+    const risky = original.find(({ risky }) => risky);
+    assert.equal(risky.compared, false);
+    assert.equal(risky.setup.effort, "high");
+    const medium = original.find(({ setup }) => setup.effort === "medium");
+    const building = ticket(medium);
+    building.next();
+    assert.equal(building.next().value.name, "earlier-work");
+    const build = building.next("").value;
+    assert.equal(build.model.model, medium.setup.model);
+    assert.deepEqual(build.model.options, [
+      { id: "reasoningEffort", value: "medium" }, { id: "serviceTier", value: "default" },
+    ]);
+  });
 });
