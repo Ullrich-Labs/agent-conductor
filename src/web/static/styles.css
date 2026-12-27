@@ -197,7 +197,7 @@ a { color: var(--accent); }
 .weekly-toolbar, .weekly-picker, .weekly-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .weekly-toolbar { justify-content: space-between; }
 .weekly-picker input[type="date"] { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; font: inherit; }
-.weekly-metrics table { min-width: 460px; }
+.weekly-metrics table, .forecast-comparison table { min-width: 460px; }
 .weekly-group { background: var(--muted); }
 @media print {
   html:has(.weekly-report) { --bg: #fff; --fg: #111; --card: #fff; --dim: #444; --line: #ccc; --muted: #eee; color-scheme: light; }
