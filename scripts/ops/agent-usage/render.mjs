@@ -366,13 +366,15 @@ function weeklyReports(reports) {
     : "<p>Nothing to report.</p>";
   const content = ({ report_json }) => {
     const { wentWell, wentWrong, improveNext, lastSuggestion } = JSON.parse(report_json);
+    const { outcome, evidence } = lastSuggestion;
+    const outcomeLabel = outcome.charAt(0).toUpperCase() + outcome.slice(1);
     return `<h3>What went well</h3>${points(wentWell)}
       <h3>What went wrong</h3>${points(wentWrong)}
       <h3>Improve next</h3>${improveNext
         ? `<p><strong>${escape(improveNext.change)}</strong></p><p>${escape(improveNext.why)}</p>
           <p><strong>Check next week.</strong> ${escape(improveNext.measure)}</p>`
         : "<p>Too little data for a suggestion this week.</p>"}
-      <h3>Last suggestion</h3><p><strong>${escape(lastSuggestion.outcome)}.</strong> ${escape(lastSuggestion.evidence)}</p>`;
+      <h3>Last suggestion</h3><p><strong>${escape(outcomeLabel)}.</strong> ${escape(evidence)}</p>`;
   };
   return `<section class="weekly-report">
     <h2>Weekly report</h2>
@@ -422,6 +424,7 @@ export function renderPage({
   .stats dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
   .card { min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: .65rem; padding: .75rem; }
   .weekly-report h3 { margin-top: .7rem; }
+  .weekly-report p:not(.meta) { color: var(--ink); }
   .weekly-report ul { margin: 0 0 .5rem; padding-left: 1.25rem; }
   .weekly-report .card { margin-bottom: .5rem; }
   details { margin: .35rem 0; }
