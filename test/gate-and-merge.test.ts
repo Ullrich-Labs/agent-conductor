@@ -252,7 +252,10 @@ function setup(t: TestContext, opts: {
   };
 }
 
-test("failed gate dispatches fresh bounded triage through the report and read APIs", async (t) => {
+function setupTriage(t: TestContext) {
+  // Close the app before setup closes the shared database.
+  let closeApp: ReturnType<typeof createApp>["close"] = () => undefined;
+  t.after(() => closeApp());
   const requests: RuntimeStart[] = [];
   const transport = new FakeT3CodeTransport();
   const ensureRun = transport.ensureRun.bind(transport);
@@ -262,14 +265,35 @@ test("failed gate dispatches fresh bounded triage through the report and read AP
   };
   const f = setup(t, { runtime: new T3CodeRuntime(transport, () => undefined), parallelLimit: 2 });
   const host = db.insertHost(f.conn, { name: "Agent host" }, f.clock.now(), null);
-  const worker = db.addSlot(f.conn, host, "worker", f.clock.now(), null);
-  const operator = session(f.conn, "triage-operator", "operator", f.clock.now());
   const reports = createAgentReports(f.conn, Buffer.alloc(32, 91), f.clock.now);
   const app = createApp(f.conn, {
     origins: [ORIGIN], now: f.clock.now, bearerPost: reports.route,
     engine: { ...f.engineOptions(), reporting: { url: ORIGIN + REPORT_PATH, credential: reports.bridgeCredential } },
   });
-  t.after(() => app.close());
+  closeApp = app.close;
+
+  async function report(request: RuntimeStart, result: unknown) {
+    const run = db.getRunByLaunchKey(f.conn, request.launchKey);
+    assert.ok(run);
+    assert.ok(request.reporting);
+    const { launch_key } = run;
+    const body = { version: 1, report_id: randomUUID(), run_id: run.id, card_id: run.card_id,
+      launch_key, role: "triage", status: "done", result };
+    const response = await dispatch(app.handler, REPORT_PATH, {
+      method: "POST", body, headers: { authorization: "Bearer " + request.reporting.token }, sendOrigin: false,
+    });
+    assert.equal(response.statusCode, 204);
+    await drain();
+    return run.id;
+  }
+
+  return { f, app, host, requests, report };
+}
+
+test("failed gate dispatches fresh bounded triage through the report and read APIs", async (t) => {
+  const { f, app, host, requests, report } = setupTriage(t);
+  const worker = db.addSlot(f.conn, host, "worker", f.clock.now(), null);
+  const operator = session(f.conn, "triage-operator", "operator", f.clock.now());
   f.approve(1);
   await app.start();
   await drain();
@@ -309,14 +333,7 @@ test("failed gate dispatches fresh bounded triage through the report and read AP
   assert.equal(db.listOpenLeases(f.conn)[0]?.host_slot_id, reviewer);
 
   const advice = { category: "change_defect", confidence: "high", reason: "The card assertion failed.", next_step: "Inspect the card lookup." };
-  const { id: firstRun, launch_key } = db.getRunByLaunchKey(f.conn, requests[0]!.launchKey)!;
-  const body = { version: 1, report_id: randomUUID(), run_id: firstRun, card_id: 1,
-    launch_key, role: "triage", status: "done", result: advice };
-  const response = await dispatch(app.handler, REPORT_PATH, {
-    method: "POST", body, headers: { authorization: "Bearer " + requests[0]!.reporting!.token }, sendOrigin: false,
-  });
-  assert.equal(response.statusCode, 204);
-  await drain();
+  const firstRun = await report(requests[0]!, advice);
   assert.equal(db.getRun(f.conn, firstRun)?.state, "succeeded");
   assert.equal(db.getOpenLease(f.conn, firstRun), undefined);
   assert.deepEqual(JSON.parse(db.getRun(f.conn, firstRun)!.result!), advice);
@@ -352,7 +369,28 @@ test("failed gate dispatches fresh bounded triage through the report and read AP
   assert.equal(requests.length, 2, "one run per failure survives subsequent scheduling ticks");
   assert.equal(f.github.calls.length, 0);
   assert.deepEqual(f.errors, []);
-  await app.close();
+});
+
+test("the report API stores an unlisted triage category as unknown and discards raw text", async (t) => {
+  const { f, app, host, requests, report } = setupTriage(t);
+  db.addSlot(f.conn, host, "reviewer", f.clock.now(), null);
+  db.addSlot(f.conn, host, "reviewer", f.clock.now(), null);
+  f.approve(1);
+  await app.start();
+  await drain();
+  f.runner.fail(0);
+  await drain();
+  assert.equal(requests.length, 1);
+
+  const syntheticToken = "ghp_" + "b".repeat(36);
+  const runId = await report(requests[0]!, {
+    category: "unlisted", confidence: "high", reason: "The card assertion failed.",
+    next_step: "Inspect the card lookup.", raw: `Gate output included ${syntheticToken}`,
+  });
+  const storedResult = db.getRun(f.conn, runId)?.result;
+  assert.ok(storedResult);
+  assert.equal(JSON.parse(storedResult).category, "unknown");
+  assert.ok(!storedResult.includes(syntheticToken), "the stored result excludes the raw report token");
 });
 
 test("retrying a gate cancels its outstanding advice without waiting for a report", async (t) => {
