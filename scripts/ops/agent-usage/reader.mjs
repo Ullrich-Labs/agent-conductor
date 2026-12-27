@@ -22,7 +22,6 @@ function jsonScalar(column, path, type = "text") {
 const turn = (path) => jsonScalar("turn.payload_json", path);
 const token = (field) => jsonScalar("turn.payload_json", "turnTokenUsage." + field, "integer");
 const thread = (path) => jsonScalar("thread.payload_json", path);
-const effort = (field) => jsonScalar("run.payload_json", "modelSelection.options." + field);
 
 function roleFrom(label) {
   if (/(?:^|[^a-z0-9])review(?:er)?(?:[^a-z0-9]|$)/i.test(label)) return "review";
@@ -50,8 +49,10 @@ function readTurns(db) {
                OR json_type(thread.payload_json, '$.lineage.relationshipToParent') = 'null' THEN 0
            END AS agent_started,
            coalesce(steps.names, ${thread("workflowRun.step")}) AS step_names,
-           ${turn("model")} AS model,
-           coalesce(${effort("reasoningEffort")}, ${effort("effort")}, ${effort("thought_level")}) AS thinking_level,
+           coalesce(${turn("model")}, ${jsonScalar("run.payload_json", "modelSelection.model")}) AS model,
+           (SELECT json_extract(option.value, '$.value') FROM json_each(run.payload_json, '$.modelSelection.options') AS option
+            WHERE json_extract(option.value, '$.id') IN ('reasoningEffort', 'effort', 'thought_level')
+              AND json_type(option.value, '$.value') = 'text' LIMIT 1) AS thinking_level,
            ${turn("startedAt")} AS started_at, ${turn("completedAt")} AS completed_at,
            turn.status, ${turn("turnTokenUsage.usageStatus")} AS usage_status,
            ${token("inputTokens")} AS input_tokens,

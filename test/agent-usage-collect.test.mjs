@@ -97,7 +97,7 @@ test("collects only usage facts, keeps unknowns and upserts without dropping his
   ].entries()) {
     source.prepare(`INSERT INTO ${prefix}run_attempts VALUES (?, ?)`).run(`attempt-${index}`, `run-${index}`);
     source.prepare(`INSERT INTO ${prefix}runs VALUES (?, ?)`).run(`run-${index}`, JSON.stringify({
-      modelSelection: { options: { [field]: value } }, prompt: omitted,
+      modelSelection: { model: "selected-model", options: [{ id: "fastMode", value: false }, { id: field, value }] }, prompt: omitted,
     }));
   }
   turn(source, "turn-one", "review-thread", "attempt-0", "completed", {
@@ -139,7 +139,7 @@ test("collects only usage facts, keeps unknowns and upserts without dropping his
   assert.deepEqual(
     [unavailable.role, unavailable.agent_started, unavailable.model, unavailable.thinking_level,
       unavailable.usage_status, unavailable.input_tokens, unavailable.cached_input_tokens, unavailable.output_tokens],
-    ["other", 0, null, "low", "unavailable", null, null, null],
+    ["other", 0, "selected-model", "low", "unavailable", null, null, null],
   );
   const missing = byId["turn-four"];
   assert.deepEqual(

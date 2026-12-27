@@ -114,7 +114,11 @@ for (const bubblewrap of [false, true]) {
       assert.equal(processGroup(pid), group);
     }
     t.after(() => {
-      for (const [pid, started] of members) if (!processGone(pid, started)) process.kill(pid, "SIGKILL");
+      for (const [pid, started] of members) {
+        if (processGone(pid, started)) continue;
+        // The process can end between the check and the signal.
+        try { process.kill(pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+      }
     });
     parent.kill("SIGKILL");
     await diagnostic;
