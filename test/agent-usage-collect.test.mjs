@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -32,7 +32,14 @@ function setup(t) {
     CREATE TABLE ${prefix}runs (run_id TEXT PRIMARY KEY, payload_json TEXT);
     CREATE TABLE ${prefix}threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, payload_json TEXT);
     CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
-    CREATE TABLE workflow_steps (run_id TEXT, name TEXT, thread_id TEXT, said TEXT, PRIMARY KEY (run_id, name));
+    CREATE TABLE workflow_runs (
+      run_id TEXT PRIMARY KEY, workflow TEXT, input_json TEXT, status TEXT,
+      started_at TEXT, ended_at TEXT, parent_run_id TEXT
+    );
+    CREATE TABLE workflow_steps (
+      run_id TEXT, name TEXT, thread_id TEXT, said TEXT, attempts INTEGER, result_json TEXT,
+      PRIMARY KEY (run_id, name)
+    );
   `);
   const local = { name: "local-fixture", dbPath: sourcePath };
   return {
@@ -56,6 +63,16 @@ function turn(db, id, thread, attempt, state, payload) {
     .run(id, thread, attempt, state, JSON.stringify(payload));
 }
 
+function workflowRun(db, id, input, { workflow = "ticket", parent = null } = {}) {
+  db.prepare(`INSERT INTO workflow_runs VALUES (?, ?, ?, 'running', '2026-01-01T12:00:00Z', NULL, ?)`)
+    .run(id, workflow, JSON.stringify(input), parent);
+}
+
+function workflowStep(db, run, name, { thread = null, attempts = 1, result = null } = {}) {
+  db.prepare("INSERT INTO workflow_steps VALUES (?, ?, ?, ?, ?, ?)")
+    .run(run, name, thread, omitted, attempts, JSON.stringify(result));
+}
+
 test("collects only usage facts, keeps unknowns and upserts without dropping history", (t) => {
   const { source, sourcePath, run, output } = setup(t);
   source.prepare("INSERT INTO projection_projects VALUES ('project', 'Example project', ?)").run(omitted);
@@ -72,7 +89,7 @@ test("collects only usage facts, keeps unknowns and upserts without dropping his
   addThread.run("other-thread", "Side chat", JSON.stringify({
     lineage: { parentThreadId: "parent", rootThreadId: "root", relationshipToParent: "fork" },
   }));
-  const addStep = source.prepare("INSERT INTO workflow_steps VALUES (?, ?, 'review-thread', ?)");
+  const addStep = source.prepare("INSERT INTO workflow_steps (run_id, name, thread_id, said) VALUES (?, ?, 'review-thread', ?)");
   addStep.run("flow-one", "code_review", omitted);
   addStep.run("flow-two", "review", omitted);
   for (const [index, [field, value]] of [
@@ -98,7 +115,7 @@ test("collects only usage facts, keeps unknowns and upserts without dropping his
 
   const read = spawnSync(process.execPath, [reader, sourcePath], { encoding: "utf8" });
   assert.equal(read.status, 0, read.stderr);
-  assert.equal(JSON.parse(read.stdout).length, 4);
+  assert.equal(JSON.parse(read.stdout).turns.length, 4);
   assert.ok(!read.stdout.includes(omitted));
   const first = run();
   assert.equal(first.status, 0, first.stderr);
@@ -146,6 +163,133 @@ test("collects only usage facts, keeps unknowns and upserts without dropping his
   assert.equal(source.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name = 'agent_usage'").get().count, 0);
 });
 
+test("records ticket outcomes and joins reused build threads once per server and run", (t) => {
+  const { source, local, run, output } = setup(t);
+  const another = { ...local, name: "another-fixture" };
+  workflowRun(source, "batch", { number: 99, title: omitted }, { workflow: "batch" });
+  workflowRun(source, "ticket-one", {
+    number: 41, title: "Example ticket", type: "bug", size: "small", risky: true, plan: omitted,
+  }, { parent: "batch" });
+  workflowRun(source, "ticket-old", { number: 42, title: "Earlier ticket", risky: false });
+  workflowStep(source, "ticket-one", "build", { thread: "build-thread", attempts: 2 });
+  workflowStep(source, "ticket-one", "review", { thread: "review-thread" });
+  workflowStep(source, "ticket-one", "review-fixes", { thread: "build-thread" });
+  workflowStep(source, "ticket-one", "repair-1", { thread: "build-thread", attempts: 3 });
+  workflowStep(source, "ticket-one", "repair-2", { thread: "build-thread" });
+  workflowStep(source, "ticket-one", "stuck-2");
+  workflowStep(source, "ticket-one", "stuck-3");
+  workflowStep(source, "ticket-one", "checks-2");
+  workflowStep(source, "ticket-one", "publish-2", { result: "https://github.com/example/tasks/pull/4" });
+  const latest = "https://github.com/example/tasks/pull/5";
+  workflowStep(source, "ticket-one", "publish-10", { result: latest });
+  workflowStep(source, "ticket-one", "publish-11");
+  workflowStep(source, "batch", "repair-1", { thread: "unused-thread" });
+  turn(source, "build-turn", "build-thread", null, "completed", { turnTokenUsage: { inputTokens: 120 } });
+  turn(source, "review-turn", "review-thread", null, "completed", { turnTokenUsage: { inputTokens: 30 } });
+
+  const result = run([local, another]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!result.stdout.includes(latest) && !result.stdout.includes("Example ticket"));
+  const db = output();
+  const tickets = db.prepare("SELECT * FROM ticket_outcomes WHERE server = ? ORDER BY run_id");
+  const rows = () => tickets.all(local.name).map((row) => ({ ...row }));
+  const old = {
+    server: local.name, run_id: "ticket-old", number: 42, title: "Earlier ticket", type: null, size: null,
+    risky: 0, status: "running", started_at: "2026-01-01T12:00:00Z", ended_at: null, parent_run_id: null,
+    repair_count: 0, review_fix_count: 0, owner_question_count: 0, retried_step_count: 0,
+    pull_request: null, repository: null, later_bug_count: null,
+  };
+  const current = {
+    ...old, run_id: "ticket-one", number: 41, title: "Example ticket", type: "bug", size: "small", risky: 1,
+    parent_run_id: "batch", repair_count: 2, review_fix_count: 1, owner_question_count: 2,
+    retried_step_count: 2, pull_request: latest, repository: "example/tasks",
+  };
+  assert.deepEqual(rows(), [old, current]);
+  assert.equal(tickets.all(another.name).length, 2);
+  const linkedUsage = db.prepare(`
+    SELECT link.server, sum(usage.input_tokens) AS tokens
+    FROM ticket_threads AS link JOIN agent_usage AS usage USING (server, thread_id)
+    WHERE link.run_id = 'ticket-one' GROUP BY link.server ORDER BY link.server
+  `);
+  const usage = () => linkedUsage.all().map(({ server, tokens }) => [server, tokens]);
+  assert.deepEqual(usage(), [[another.name, 150], [local.name, 150]]);
+  const threads = db.prepare("SELECT thread_id FROM ticket_threads WHERE server = ? ORDER BY thread_id");
+  assert.deepEqual(threads.all(local.name).map(({ thread_id }) => thread_id), ["build-thread", "review-thread"]);
+
+  const end = "2026-01-01T13:00:00Z";
+  source.prepare("UPDATE workflow_runs SET status = 'completed', ended_at = ? WHERE run_id = 'ticket-one'").run(end);
+  source.exec("UPDATE workflow_steps SET attempts = 2 WHERE run_id = 'ticket-one' AND name = 'checks-2'");
+  const rerun = run();
+  assert.equal(rerun.status, 0, rerun.stderr);
+  assert.deepEqual(rows(), [old, { ...current, status: "completed", ended_at: end, retried_step_count: 3 }]);
+  assert.deepEqual(usage(), [[another.name, 150], [local.name, 150]]);
+});
+
+test("refreshes later bugs by repository and keeps earlier counts on GitHub failure", (t) => {
+  const { dir, source, local, run, output } = setup(t);
+  for (const [id, repo] of [["first", "tasks"], ["other", "other"], ["unpublished", null]]) {
+    workflowRun(source, id, { number: 41, title: "Example ticket" });
+    if (repo) workflowStep(source, id, "publish-1", { result: `https://github.com/example/${repo}/pull/4` });
+  }
+  workflowRun(source, "no-bugs", { number: 42, title: "Another ticket" });
+  workflowStep(source, "no-bugs", "publish-1", { result: "https://github.com/example/tasks/pull/6" });
+  writeFileSync(join(dir, "gh"), `#!/bin/sh
+set -eu
+[ "$GH_PROMPT_DISABLED" = 1 ] || exit 99
+[ "$*" = "issue list --repo $4 --label bug --state all --json number,body --limit 10000" ] || exit 99
+case "$4" in
+  github.com/example/tasks) repo=tasks ;;
+  github.com/example/other) repo=other ;;
+  *) exit 99 ;;
+esac
+base=$(/usr/bin/dirname "$0")
+printf '%s\\n' "$repo" >> "$base/calls"
+reply="$base/$repo.json"
+if [ ! -f "$reply" ]; then
+  printf '%s' '[]'
+  printf '%s' '${omitted}' >&2
+  exit 1
+fi
+exec /bin/cat "$reply"
+`, { mode: 0o700 });
+  const repositories = ["Example/Tasks", "example/other", "example/tasks"];
+  const save = (repo, issues) => writeFileSync(join(dir, `${repo}.json`), JSON.stringify(issues));
+  save("tasks", [
+    { number: 80, body: "Details\r\nCaused by #41\r\nCaused by #41\r\n" },
+    { number: 81, body: "Caused by #41\nMaybe Caused by #42\nCaused by #42 and more" },
+    { number: 82, body: null },
+  ]);
+  save("other", [{ number: 80, body: "Caused by #41" }]);
+  const first = run([local], { repositories });
+  assert.equal(first.status, 0, first.stderr);
+  const calls = readFileSync(join(dir, "calls"), "utf8").trim().split("\n").sort();
+  assert.deepEqual(calls, ["other", "tasks"]);
+  const counts = () => output().prepare("SELECT run_id, later_bug_count FROM ticket_outcomes ORDER BY run_id")
+    .all().map(({ run_id, later_bug_count }) => [run_id, later_bug_count]);
+  assert.deepEqual(counts(), [["first", 2], ["no-bugs", 0], ["other", 1], ["unpublished", null]]);
+
+  // The later lookup also updates a retained outcome whose source run was removed.
+  source.exec("DELETE FROM workflow_runs WHERE run_id = 'other'");
+  rmSync(join(dir, "tasks.json"));
+  save("other", []);
+  const refused = run([local], { repositories });
+  assert.equal(refused.status, 0, refused.stderr);
+  assert.match(refused.stderr, /example\/tasks: warning: cannot refresh GitHub bug counts. Keeping previous counts/);
+  assert.ok(!refused.stderr.includes(omitted));
+  assert.deepEqual(counts(), [["first", 2], ["no-bugs", 0], ["other", 0], ["unpublished", null]]);
+
+  save("tasks", [{ number: 80, body: "Caused by #41" }, { number: 81 }]);
+  const malformed = run([local], { repositories });
+  assert.equal(malformed.status, 0, malformed.stderr);
+  assert.match(malformed.stderr, /example\/tasks: warning/);
+  assert.deepEqual(counts(), [["first", 2], ["no-bugs", 0], ["other", 0], ["unpublished", null]]);
+
+  save("tasks", [{ number: 81, body: "Caused by #41" }]);
+  const recovered = run([local], { repositories: ["example/tasks"] });
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.deepEqual(counts(), [["first", 1], ["no-bugs", 0], ["other", 0], ["unpublished", 1]]);
+});
+
 test("handles SSH and schema failures independently and preserves the last good snapshot", (t) => {
   const { dir, source, sourcePath, local, run, output } = setup(t);
   const nodePath = join(dir, "example's Node");
@@ -179,10 +323,13 @@ esac
   const changed = new DatabaseSync(changedPath);
   changed.exec(`CREATE TABLE ${prefix}provider_turns (provider_turn_id TEXT)`);
   changed.close();
+  const changedWorkflow = setup(t);
+  changedWorkflow.source.exec("ALTER TABLE workflow_steps DROP COLUMN result_json");
   source.exec(`UPDATE ${prefix}provider_turns SET status = 'completed'`);
   const result = run([
     { ...remote, ssh: "dropped" },
     { ...remote, name: "bad-schema", dbPath: changedPath },
+    { name: "bad-workflow-schema", dbPath: changedWorkflow.sourcePath },
     { ...remote, name: "refused", ssh: "refused" },
     { ...remote, name: "interrupted", ssh: "interrupted" },
     { ...remote, name: "no-node", node: undefined },
@@ -191,6 +338,7 @@ esac
   ]);
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /bad-schema: Incompatible T3 Code database schema/);
+  assert.match(result.stderr, /bad-workflow-schema: Incompatible T3 Code database schema/);
   assert.match(result.stderr, /refused: SSH connection failed/);
   assert.match(result.stderr, /interrupted: Reader returned invalid or incomplete JSON/);
   assert.match(result.stderr, /no-node: Cannot run Node/);

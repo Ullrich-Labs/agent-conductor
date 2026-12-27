@@ -10,5 +10,6 @@
       "dbPath": "/data/example-t3/statev2.sqlite",
       "node": "/opt/example-node/bin/node"
     }
-  ]
+  ],
+  "repositories": ["example/tasks"]
 }
