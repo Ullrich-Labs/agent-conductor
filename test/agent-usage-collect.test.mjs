@@ -199,6 +199,22 @@ test("reclassifies previously collected workflow threads on the next collection"
   assert.deepEqual(rows(), corrected);
 });
 
+test("refreshes the store after a weekly report has been saved", (t) => {
+  const { outputPath, run, output } = setup(t);
+  const initial = run();
+  assert.equal(initial.status, 0, initial.stderr);
+  const writer = new DatabaseSync(outputPath);
+  try {
+    writer.exec(`CREATE TABLE weekly_reports (week_start TEXT PRIMARY KEY, report_json TEXT NOT NULL);
+      INSERT INTO weekly_reports VALUES ('2026-02-02', '{}');`);
+  } finally {
+    writer.close();
+  }
+  const refreshed = run();
+  assert.equal(refreshed.status, 0, refreshed.stderr);
+  assert.equal(output().prepare("SELECT week_start FROM weekly_reports").get().week_start, "2026-02-02");
+});
+
 test("records ticket outcomes and joins reused build threads once per server and run", (t) => {
   const { source, local, run, output } = setup(t);
   const another = { ...local, name: "another-fixture" };

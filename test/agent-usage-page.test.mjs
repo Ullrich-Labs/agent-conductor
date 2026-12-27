@@ -299,6 +299,7 @@ test("writes an offline private report for a missing, empty or populated local s
     const empty = run();
     assert.equal(empty.status, 0, empty.stderr);
     assert.match(read(), /The usage database has no runs or tickets yet/);
+    assert.doesNotMatch(read(), /<h2>Weekly report<\/h2>/);
 
     for (const [table, row] of [
       ["agent_usage", turn()], ["collection_status", collection],
@@ -308,6 +309,16 @@ test("writes an offline private report for a missing, empty or populated local s
       db.exec(`CREATE TABLE ${table} (${columns.join(", ")})`);
       db.prepare(`INSERT INTO ${table} VALUES (${columns.map(() => "?").join(", ")})`).run(...Object.values(row));
     }
+    db.exec("CREATE TABLE weekly_reports (week_start TEXT PRIMARY KEY, report_json TEXT NOT NULL)");
+    const save = db.prepare("INSERT INTO weekly_reports VALUES (?, ?)");
+    const lastSuggestion = { outcome: "cannot be judged yet", evidence: inventedTitle };
+    save.run("2026-02-02", JSON.stringify({
+      wentWell: [inventedTitle], wentWrong: [inventedTitle], lastSuggestion,
+      improveNext: { change: inventedTitle, why: inventedTitle, measure: inventedTitle },
+    }));
+    save.run("2026-01-26", JSON.stringify({
+      wentWell: ["An older point"], wentWrong: [], lastSuggestion, improveNext: null,
+    }));
   } finally {
     db.close();
   }
@@ -317,6 +328,16 @@ test("writes an offline private report for a missing, empty or populated local s
   assert.match(read(), /Latest collection failed/);
   assert.ok(read().includes(escapedTitle));
   assert.match(read(), /Median run tokens<\/dt><dd>120/);
+  const html = read();
+  const weekly = section(html, "Weekly report");
+  assert.ok(html.indexOf(weekly) < html.indexOf("<h2>What stands out</h2>"));
+  const [latest, earlier] = weekly.split("<details><summary>Older weekly reports</summary>");
+  assert.match(latest, /2 Feb 2026<\/time> to 8 Feb 2026 UTC/);
+  assert.equal(latest.split(escapedTitle).length - 1, 6);
+  assert.doesNotMatch(latest, /An older point/);
+  assert.match(earlier, /26 Jan 2026.*An older point/s);
+  assert.match(earlier, /Too little data for a suggestion this week/);
+  assert.doesNotMatch(weekly, /<img/);
   assert.deepEqual(readFileSync(store), contents);
 
   const previous = read();

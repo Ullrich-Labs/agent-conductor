@@ -163,7 +163,7 @@ function openOutput(path) {
     db.exec("PRAGMA busy_timeout = 5000");
     // Refuse a source database or any other SQLite file accidentally supplied as the output.
     if (db.prepare(`SELECT 1 FROM sqlite_schema
-      WHERE type = 'table' AND name NOT IN ('agent_usage', 'collection_status', 'ticket_outcomes', 'ticket_threads')
+      WHERE type = 'table' AND name NOT IN ('agent_usage', 'collection_status', 'ticket_outcomes', 'ticket_threads', 'weekly_reports')
       LIMIT 1`).get()) {
       throw new Error("The output path points to another SQLite database.");
     }

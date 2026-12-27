@@ -1,5 +1,7 @@
-const day = 86_400_000;
-const week = 7 * day;
+import {
+  day, week, instant, elapsed, monday, groupBy, key, sum, measure, completeSum, problem, totals, usageRuns, label,
+} from "./metrics.mjs";
+
 const overdueAfter = 2 * day;
 const integer = new Intl.NumberFormat("en", { maximumFractionDigits: 0 });
 const decimal = new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
@@ -19,41 +21,16 @@ const ticketStatuses = new Map([
 const escape = (value) => String(value).replace(/[&<>"']/g, (ch) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[ch]);
-const label = (value) => value?.trim() || null;
 const count = (n, noun) => `${integer.format(n)} ${noun}${n === 1 ? "" : "s"}`;
 const percent = (part, whole) => `${integer.format(100 * part / whole)}%`;
 const tokens = (n) => compact.format(n).replace(/([KMBT])$/, " $1");
-function instant(value) {
-  const time = Date.parse(value);
-  return Number.isFinite(time) ? time : null;
-}
-
-const elapsed = (start, end) => start !== null && end !== null && end >= start ? end - start : null;
 const when = (time) => time === null ? "Unknown date" : `${timestamp.format(time)} UTC`;
-const key = (...parts) => JSON.stringify(parts);
-const sum = (values) => values.reduce((total, value) => total + value, 0);
 
 function duration(ms) {
   const seconds = ms / 1000;
   if (seconds < 60) return `${decimal.format(seconds)} s`;
   if (seconds < 3600) return `${decimal.format(seconds / 60)} min`;
   return `${decimal.format(seconds / 3600)} h`;
-}
-
-function monday(time) {
-  if (time === null) return null;
-  const midnight = Math.floor(time / day) * day;
-  return midnight - ((new Date(midnight).getUTCDay() + 6) % 7) * day;
-}
-
-function groupBy(items, getKey) {
-  const groups = new Map();
-  for (const item of items) {
-    const group = getKey(item);
-    if (!groups.has(group)) groups.set(group, []);
-    groups.get(group).push(item);
-  }
-  return groups;
 }
 
 function compareNewest(left, right) {
@@ -66,11 +43,6 @@ function median(values) {
   return ordered.length % 2 ? ordered[middle] : (ordered[middle - 1] + ordered[middle]) / 2;
 }
 
-function measure(values, summarize) {
-  const known = values.filter((value) => value !== null);
-  return known.length ? summarize(known) : null;
-}
-
 function display(value, format) {
   return value === null ? "—" : format(value);
 }
@@ -78,22 +50,6 @@ function display(value, format) {
 function unknownCount(rows, values) {
   const missing = sum(rows.map((row) => values(row).filter((value) => value == null).length));
   return `<p class="meta">${count(missing, "unknown value")}.</p>`;
-}
-
-function completeSum(items, field) {
-  return items.length && items.every((item) => item[field] !== null) ? sum(items.map((item) => item[field])) : null;
-}
-
-function tokenTotal(turn) {
-  if (["partial", "unavailable"].includes(turn.usage_status)) return null;
-  const parts = [turn.input_tokens, turn.output_tokens];
-  return parts.every((part) => Number.isSafeInteger(part) && part >= 0) ? sum(parts) : null;
-}
-
-function problem(status) {
-  if (status === "failed") return "Failed";
-  if (["interrupted", "cancelled", "canceled", "aborted"].includes(status)) return "Interrupted";
-  return null;
 }
 
 function workflowStatus(status) {
@@ -172,14 +128,6 @@ function highlights(turns, projects, collections, now) {
 
 function stats(pairs) {
   return `<dl class="stats">${pairs.map(([name, value]) => `<div><dt>${name}</dt><dd>${value}</dd></div>`).join("")}</dl>`;
-}
-
-function totals(runs) {
-  return {
-    runs: runs.length,
-    time: runs.length ? measure(runs.map(({ time }) => time), sum) : 0,
-    tokens: runs.length ? measure(runs.map(({ tokens }) => tokens), sum) : 0,
-  };
 }
 
 function weeklyTotals(turns) {
@@ -407,12 +355,39 @@ function collectionStatus(collections) {
   </li>`).join("")}</ul>`;
 }
 
-export function renderPage({ turns = [], tickets = [], ticketThreads = [], collections = [], serverNames = [], storeMissing = false, now }) {
-  const runs = turns.map((turn) => {
-    const start = instant(turn.started_at);
-    const end = instant(turn.completed_at);
-    return { ...turn, start, end, time: elapsed(start, end), tokens: tokenTotal(turn) };
-  });
+function weeklyReports(reports) {
+  if (!reports.length) return "";
+  const [latest, ...older] = reports.toSorted((a, b) => b.week_start.localeCompare(a.week_start));
+  const dates = ({ week_start }) => {
+    const start = instant(week_start);
+    return `<time datetime="${escape(week_start)}">${date.format(start)}</time> to ${date.format(start + 6 * day)} UTC`;
+  };
+  const points = (items) => items.length ? `<ul>${items.map((point) => `<li>${escape(point)}</li>`).join("")}</ul>`
+    : "<p>Nothing to report.</p>";
+  const content = ({ report_json }) => {
+    const { wentWell, wentWrong, improveNext, lastSuggestion } = JSON.parse(report_json);
+    return `<h3>What went well</h3>${points(wentWell)}
+      <h3>What went wrong</h3>${points(wentWrong)}
+      <h3>Improve next</h3>${improveNext
+        ? `<p><strong>${escape(improveNext.change)}</strong></p><p>${escape(improveNext.why)}</p>
+          <p><strong>Check next week.</strong> ${escape(improveNext.measure)}</p>`
+        : "<p>Too little data for a suggestion this week.</p>"}
+      <h3>Last suggestion</h3><p><strong>${escape(lastSuggestion.outcome)}.</strong> ${escape(lastSuggestion.evidence)}</p>`;
+  };
+  return `<section class="weekly-report">
+    <h2>Weekly report</h2>
+    <p class="meta">${dates(latest)}</p>
+    ${content(latest)}
+    ${older.length ? `<details><summary>Older weekly reports</summary>
+      ${older.map((report) => `<article class="card"><h3>${dates(report)}</h3>${content(report)}</article>`).join("")}
+    </details>` : ""}
+  </section>`;
+}
+
+export function renderPage({
+  turns = [], tickets = [], ticketThreads = [], collections = [], serverNames = [], reports = [], storeMissing = false, now,
+}) {
+  const runs = usageRuns(turns);
   const collected = collectionFacts(collections, serverNames, now);
   const results = ticketFacts(tickets, ticketThreads, runs);
   const projects = [...groupBy(runs, ({ project_title }) => label(project_title))]
@@ -446,6 +421,9 @@ export function renderPage({ turns = [], tickets = [], ticketThreads = [], colle
   .stats dt, .meta { font-size: .875rem; }
   .stats dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
   .card { min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: .65rem; padding: .75rem; }
+  .weekly-report h3 { margin-top: .7rem; }
+  .weekly-report ul { margin: 0 0 .5rem; padding-left: 1.25rem; }
+  .weekly-report .card { margin-bottom: .5rem; }
   details { margin: .35rem 0; }
   summary { cursor: pointer; padding: .3rem 0; color: var(--accent); }
   summary:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: .2rem; }
@@ -492,6 +470,7 @@ export function renderPage({ turns = [], tickets = [], ticketThreads = [], colle
 <body>
 <main>
   <header><h1>Agent usage</h1></header>
+  ${weeklyReports(reports)}
   <section>
     <h2>What stands out</h2>
     ${!runs.length && !results.length ? `<p>${empty}</p>` : ""}
