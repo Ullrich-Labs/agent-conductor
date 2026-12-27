@@ -41,6 +41,7 @@ export interface RoutingBatchPreview {
 export interface BatchInsight {
   id: number;
   name: string;
+  projectId: number;
   project: string;
   state: BatchState;
   startedAt: number | null;
@@ -51,6 +52,14 @@ export interface BatchInsight {
   score: ReturnType<typeof scoreBatchForecast>;
 }
 
+interface ForecastComparison {
+  project: string;
+  latestAbsMs: number | null;
+  previousAbsMs: number | null;
+  changeMs: number | null;
+  scoredSamples: number;
+}
+
 export interface InsightsSnapshot {
   timezone: string;
   from: number;
@@ -59,6 +68,7 @@ export interface InsightsSnapshot {
   ownerAlerts: OwnerAlertHealth;
   minimumSamples: number;
   batches: BatchInsight[];
+  forecastComparisons: ForecastComparison[];
   triageCounts: { completed: number; unknown: number };
   triage: (TriageAdvice & { cardTitle: string; project: string; finishedAt: number })[];
   routing: {

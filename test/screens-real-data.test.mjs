@@ -504,7 +504,12 @@ test("production screens render SQLite snapshots and live changes from the compi
     assert.equal(started.actualFinishAt, null);
     assert.equal(started.score, null);
 
-    app.write(() => pastBatch(project, "Late-arriving history", 25, 2));
+    app.write(() => {
+      pastBatch(project, "Late-arriving history", 25, 2);
+      const previous = pastBatch(project, "Previous recorded batch", 20, 0, "running");
+      recordBatchForecast(db, previous);
+      setBatchState(db, previous, "done", now - 10 * minute);
+    });
     at = now + minute;
     assert.equal((await command({ command: "pause" })).statusCode, 202);
     at = now + 2 * minute;
@@ -557,6 +562,11 @@ test("production screens render SQLite snapshots and live changes from the compi
     const page = mountBrowser(ctx, browserOptions(request));
     await compiled.load("web/insights-main.js", "?measured");
     await page.settled();
+    const comparison = page.root.html.match(/id="forecast-comparison-title">.*?<\/table>/s)?.[0] ?? "";
+    assert.match(comparison, /Forecast error by project/);
+    assert.match(comparison, /<th scope="row">Forecast project<\/th><td>2 min<\/td>\s*<td>4 min<\/td>\s*<td>−2 min<\/td><td>2<\/td>/);
+    assert.match(comparison, /<th scope="row">Other project<\/th><td>—<\/td>\s*<td>—<\/td>\s*<td>Insufficient data<\/td><td>0<\/td>/);
+    assert.match(page.root.html, /id="forecast-comparison-title".*?aria-labelledby="forecasts-title" tabindex="0"/s);
     assert.match(page.root.html, /New &lt;batch&gt;/);
     assert.match(page.root.html, /Recorded at start/);
     assert.match(page.root.html, /2 min late/);

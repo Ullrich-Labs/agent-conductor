@@ -60,19 +60,44 @@ function readTriage(db: Db, window: { from: number; until: number }): Pick<Insig
   };
 }
 
+function compareForecasts(batches: BatchInsight[]): InsightsSnapshot["forecastComparisons"] {
+  type ScoredBatch = { id: number; actualFinishAt: number; absoluteErrorMs: number };
+  const projects = new Map<number, { project: string; scored: ScoredBatch[] }>();
+  for (const batch of batches) {
+    let group = projects.get(batch.projectId);
+    if (group === undefined) {
+      group = { project: batch.project, scored: [] };
+      projects.set(batch.projectId, group);
+    }
+    if (batch.score !== null) {
+      group.scored.push({ id: batch.id, actualFinishAt: batch.actualFinishAt!, absoluteErrorMs: batch.score.absoluteErrorMs });
+    }
+  }
+  return [...projects.values()].map(({ project, scored }) => {
+    const [latest, previous] = scored.sort((a, b) => b.actualFinishAt - a.actualFinishAt || b.id - a.id);
+    const latestAbsMs = latest?.absoluteErrorMs ?? null;
+    const previousAbsMs = previous?.absoluteErrorMs ?? null;
+    return {
+      project, latestAbsMs, previousAbsMs, scoredSamples: scored.length,
+      changeMs: latestAbsMs === null || previousAbsMs === null ? null : latestAbsMs - previousAbsMs,
+    };
+  });
+}
+
 export function readInsights(db: Db, until: number, timezone: string, policyFor: (projectId?: number) => Policy,
   previewChoice: string | null, alertsEnabled = false, routingProfile?: RoutingProfileForHost): InsightsSnapshot {
   const from = until - ACTIVITY_WINDOW_MS;
   return readTransaction(db, () => {
     const window = { from, until };
     const activity = readActivity(db, window);
-    const batches = all<RecentBatch>(db, `${BATCH_ROWS}
+    const rows = all<RecentBatch>(db, `${BATCH_ROWS}
       WHERE b.state <> 'draft' AND b.started_at <= :until
       ORDER BY b.started_at DESC, b.id DESC LIMIT :limit`, { until, limit: RECENT_BATCH_LIMIT });
+    const batches = rows.map((batch) => ({ ...batchInsight(db, batch, until), state: batch.state }));
     return {
       timezone, ...window, activity, minimumSamples: MINIMUM_SAMPLES,
       ownerAlerts: readOwnerAlertHealth(db, alertsEnabled),
-      batches: batches.map((batch) => ({ ...batchInsight(db, batch, until), state: batch.state })),
+      batches, forecastComparisons: compareForecasts(batches),
       ...readTriage(db, window),
       routing: readRoutingPreview(db, policyFor, window, previewChoice, routingProfile),
     };
@@ -80,7 +105,7 @@ export function readInsights(db: Db, until: number, timezone: string, policyFor:
 }
 
 function batchInsight(db: Db, batch: RecentBatch, through: number): Omit<BatchInsight, "state"> {
-  const { id, name, project, state, started_at, finished_at } = batch;
+  const { id, name, project_id, project, state, started_at, finished_at } = batch;
   const result = readBatchForecast(db, batch);
   const actualFinishAt = state === "done" && started_at !== null && finished_at !== null
     && finished_at >= started_at && finished_at <= through
@@ -88,7 +113,7 @@ function batchInsight(db: Db, batch: RecentBatch, through: number): Omit<BatchIn
   const score = result.source === "recorded" && result.forecast !== null && actualFinishAt !== null
     ? scoreBatchForecast(result.forecast, batch) : null;
   return {
-    id, name, project, startedAt: started_at, actualFinishAt, ...result, score,
+    id, name, projectId: project_id, project, startedAt: started_at, actualFinishAt, ...result, score,
   };
 }
 

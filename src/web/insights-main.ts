@@ -111,6 +111,10 @@ function duration(ms: number): string {
   return ms > 0 && ms < 1000 ? "&lt;1 s" : span(ms);
 }
 
+function formatChange(change: number, display: (value: number) => string): string {
+  return change === 0 ? "No change" : `${change > 0 ? "+" : "−"}${display(Math.abs(change))}`;
+}
+
 function renderActivity({ activity: a }: InsightsSnapshot): string {
   const findings = Object.values(a.reviewFindings).reduce((total, count) => total + count, 0);
   return `<section class="insight-section" aria-labelledby="activity-title">
@@ -158,6 +162,21 @@ function renderBatch(
   </tr>`;
 }
 
+function forecastComparisonTable(comparisons: InsightsSnapshot["forecastComparisons"]): string {
+  return `<h3 id="forecast-comparison-title">Forecast error by project</h3>
+  <div class="panel insight-table forecast-comparison" role="region" aria-labelledby="forecast-comparison-title" tabindex="0">
+    <table>
+      <thead><tr><th scope="col">Project</th><th scope="col">Latest absolute error</th><th scope="col">Previous absolute error</th>
+        <th scope="col">Change</th><th scope="col">Scored forecasts</th></tr></thead>
+      <tbody>${comparisons.map(({ project, latestAbsMs, previousAbsMs, changeMs, scoredSamples }) => `<tr>
+        <th scope="row">${h(project)}</th><td>${latestAbsMs === null ? "—" : duration(latestAbsMs)}</td>
+        <td>${previousAbsMs === null ? "—" : duration(previousAbsMs)}</td>
+        <td>${changeMs === null ? "Insufficient data" : formatChange(changeMs, duration)}</td><td>${scoredSamples}</td>
+      </tr>`).join("")}</tbody>
+    </table>
+  </div>`;
+}
+
 function batchTable(batches: readonly (BatchInsight | WeeklyBatch)[], minimumSamples: number, time: (at: number) => string): string {
   return `<div class="panel insight-table" role="region" aria-labelledby="forecasts-title" tabindex="0">
     <table>
@@ -202,6 +221,7 @@ function renderInsights(snapshot: InsightsSnapshot, choice: string | null): stri
       ${snapshot.batches.length === 0
         ? `<p class="panel insight-empty">Not enough data · 0 completed batches</p>`
         : `<p class="dim">Forecasts use earlier completed batches from the same project. Error is measured against the median forecast recorded at start.</p>
+          ${forecastComparisonTable(snapshot.forecastComparisons)}
           ${batchTable(snapshot.batches, snapshot.minimumSamples, time)}`}
     </section>
   </main>`;
@@ -229,7 +249,7 @@ function comparisonRow(
   label: string, current: number | null, previous: number | null, display: (value: number) => string,
 ): string {
   const delta = current === null || previous === null ? null : current - previous;
-  const change = delta === null ? "Not enough data" : delta === 0 ? "No change" : `${delta > 0 ? "+" : "−"}${display(Math.abs(delta))}`;
+  const change = delta === null ? "Not enough data" : formatChange(delta, display);
   return `<tr><th scope="row">${label}</th><td>${current === null ? "Unknown" : display(current)}</td>
     <td>${previous === null ? "Unknown" : display(previous)}</td><td>${change}</td></tr>`;
 }
