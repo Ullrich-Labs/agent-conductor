@@ -163,6 +163,42 @@ test("collects only usage facts, keeps unknowns and upserts without dropping his
   assert.equal(source.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name = 'agent_usage'").get().count, 0);
 });
 
+test("reclassifies previously collected workflow threads on the next collection", (t) => {
+  const { source, outputPath, run, output } = setup(t);
+  const addThread = source.prepare(`INSERT INTO ${prefix}threads VALUES (?, NULL, 'Example thread', ?)`);
+  for (const [id, payload] of [
+    ["workflow-root", { lineage: { relationshipToParent: null }, workflowRun: { step: "build" } }],
+    ["workflow-no-lineage", { workflowRun: { step: "review" } }],
+    ["main-root", { lineage: { relationshipToParent: null }, workflowRun: null }],
+    ["launched-root", { lineage: { relationshipToParent: null }, launchedFrom: { threadId: "launcher" } }],
+  ]) {
+    addThread.run(id, JSON.stringify(payload));
+    turn(source, id, id, null, "completed", {});
+  }
+  const first = run();
+  assert.equal(first.status, 0, first.stderr);
+  const rows = () => output().prepare("SELECT thread_id, agent_started, role FROM agent_usage ORDER BY thread_id").all()
+    .map(({ thread_id, agent_started, role }) => [thread_id, agent_started, role]);
+  const corrected = [
+    ["launched-root", 1, "other"], ["main-root", 0, "other"],
+    ["workflow-no-lineage", 1, "review"], ["workflow-root", 1, "build"],
+  ];
+  assert.deepEqual(rows(), corrected);
+
+  const writer = new DatabaseSync(outputPath);
+  try {
+    writer.exec(`
+      UPDATE agent_usage SET agent_started = 0 WHERE thread_id = 'workflow-root';
+      UPDATE agent_usage SET agent_started = NULL WHERE thread_id = 'workflow-no-lineage';
+    `);
+  } finally {
+    writer.close();
+  }
+  const next = run();
+  assert.equal(next.status, 0, next.stderr);
+  assert.deepEqual(rows(), corrected);
+});
+
 test("records ticket outcomes and joins reused build threads once per server and run", (t) => {
   const { source, local, run, output } = setup(t);
   const another = { ...local, name: "another-fixture" };

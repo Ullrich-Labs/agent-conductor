@@ -22,7 +22,9 @@ node scripts/ops/agent-usage/collect.mjs
 and preserves previously collected turns that T3 Code has since removed. Missing values are SQL
 `NULL`. Input tokens already include cached input tokens. Use `usage_status` to identify partial
 or unavailable reports. The role guess uses workflow step names first and thread titles as a
-fallback. An agent start is inferred from subagent lineage or T3 Code's delegation or launch link.
+fallback. Subagent lineage, delegation and launch links, and the `workflowRun` marker on a T3
+Code thread all count as agent starts. The next collection corrects older rows for turns still
+in the source database.
 
 `ticket_outcomes` holds one row per server and `ticket` workflow run, including its status and
 the latest published pull request. Older tickets with no type or size have SQL `NULL` for those
@@ -54,9 +56,21 @@ contacting any servers. Open the `.html` file the command prints. It appends `.h
 database filename and replaces the report on each run. Keep the file private because it
 includes collected titles and server names.
 
-Highlights compare the last full UTC week with the four weeks before it. A server is overdue
-after 48 hours without a successful collection. The project view combines matching project
-titles across servers. Weekly time adds up individual runs. Ticket time measures elapsed time
-from start to finish, and ticket tokens cover all linked threads. The report groups ticket runs
-by their recorded build setup and counts repeat runs of the same issue once for the quality
-sample size.
+Highlights name the biggest change in runs, time or tokens for a project or thread origin.
+They compare the last full UTC week with the previous four-week average when the group has
+at least 50 runs in each week. Time and token comparisons require complete measurements.
+A server is overdue after 48 hours without a successful collection.
+
+Weekly usage starts on All projects. Use the project selector to change both the token chart
+and the weekly table. Matching project titles are combined across servers. The All projects view
+also works with JavaScript disabled. Solid bars show main threads and hatched bars show
+agent-started threads. Open **Weekly table** for run counts, summed run time, tokens, and shares
+of recorded values. The table also includes rows whose week or origin is unknown.
+The report rounds displayed numbers and counts missing values once for each view or section.
+
+Model comparisons show median time and tokens per thread for each role and setup, using
+complete measurements. Open **Few examples** for setups with fewer than 10 threads.
+Tickets and problems show the five newest entries first. Expand the older entries or open
+**Outcomes by build setup** for ticket totals and medians. Ticket time includes waits and
+ticket tokens cover all linked threads. Repeat runs of the same issue count once for a
+setup's quality sample size.
