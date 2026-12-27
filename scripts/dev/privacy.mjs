@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { containsPrivateName, privateNamePatterns, privacyRules, privacyUrls } from "../../src/privacy-patterns.ts";
+import { containsPrivateName, privateNamePatterns, privacyRules, privacyUrls } from "./privacy-patterns.mjs";
 import { readRepositoryText, repositoryFiles } from "./repository-files.mjs";
 
 // Public references used by the project and its package lock.

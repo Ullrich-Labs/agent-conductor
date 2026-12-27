@@ -1,1 +1,2 @@
 {"at":"2026-12-06T08:39:59Z","event":"project.skeleton","summary":"Set up the source tree, TypeScript build and repository checks."}
+{"at":"2026-12-27T16:36:45Z","event":"project.application_removed","summary":"Removed the application. The T3 Code workflows and the agent usage page replace it. The last full version is tagged app-archive-2026-12-27."}
