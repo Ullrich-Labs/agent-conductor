@@ -308,21 +308,15 @@ test("failed gate dispatches fresh bounded triage through the report and read AP
   }
   assert.equal(db.listOpenLeases(f.conn)[0]?.host_slot_id, reviewer);
 
-  async function report(request: RuntimeStart, result: unknown) {
-    const run = db.getRunByLaunchKey(f.conn, request.launchKey)!;
-    const { launch_key } = run;
-    const body = { version: 1, report_id: randomUUID(), run_id: run.id, card_id: 1,
-      launch_key, role: "triage", status: "done", result };
-    const send = () => dispatch(app.handler, REPORT_PATH, {
-      method: "POST", body, headers: { authorization: "Bearer " + request.reporting!.token }, sendOrigin: false,
-    });
-    assert.equal((await send()).statusCode, 204);
-    await drain();
-    return run.id;
-  }
-
   const advice = { category: "change_defect", confidence: "high", reason: "The card assertion failed.", next_step: "Inspect the card lookup." };
-  const firstRun = await report(requests[0]!, advice);
+  const { id: firstRun, launch_key } = db.getRunByLaunchKey(f.conn, requests[0]!.launchKey)!;
+  const body = { version: 1, report_id: randomUUID(), run_id: firstRun, card_id: 1,
+    launch_key, role: "triage", status: "done", result: advice };
+  const response = await dispatch(app.handler, REPORT_PATH, {
+    method: "POST", body, headers: { authorization: "Bearer " + requests[0]!.reporting!.token }, sendOrigin: false,
+  });
+  assert.equal(response.statusCode, 204);
+  await drain();
   assert.equal(db.getRun(f.conn, firstRun)?.state, "succeeded");
   assert.equal(db.getOpenLease(f.conn, firstRun), undefined);
   assert.deepEqual(JSON.parse(db.getRun(f.conn, firstRun)!.result!), advice);
@@ -344,10 +338,13 @@ test("failed gate dispatches fresh bounded triage through the report and read AP
   assert.equal(requests[1]?.resume, undefined);
   assert.notEqual(requests[1]?.launchKey, requests[0]?.launchKey);
   assert.match(requests[1]!.prompt, /"prior_attempts":\[\{"candidate_sha":/);
-  const secondRun = await report(requests[1]!, { category: "unlisted", raw: syntheticToken });
+  // Store a legacy result directly so report validation cannot normalize it before Insights reads it.
+  const secondRun = db.getRunByLaunchKey(f.conn, requests[1]!.launchKey)!.id;
+  const lowConfidence = { ...advice, confidence: "low" };
+  app.write(() => db.writeRunReport(f.conn, secondRun, randomUUID(), Buffer.alloc(32), lowConfidence, false));
+  await drain();
   assert.notEqual(db.getRun(f.conn, secondRun)?.external_ref, db.getRun(f.conn, firstRun)?.external_ref);
-  assert.equal(JSON.parse(db.getRun(f.conn, secondRun)!.result!).category, "unknown");
-  assert.ok(!db.getRun(f.conn, secondRun)!.result!.includes(syntheticToken));
+  assert.deepEqual(JSON.parse(db.getRun(f.conn, secondRun)!.result!), lowConfidence);
   const insights = (await dispatch(app.handler, "/api/insights", operator)).json<InsightsSnapshot>();
   assert.deepEqual(insights.triage.map(({ category }) => category), ["unknown", "change_defect"]);
   assert.deepEqual(insights.triageCounts, { completed: 2, unknown: 1 });

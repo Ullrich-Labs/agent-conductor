@@ -1,4 +1,4 @@
-import { all, readTransaction, type BatchRow, type Db, type RunRow } from "../db/index.ts";
+import { all, readTransaction, type BatchRow, type Db } from "../db/index.ts";
 import { triageAdvice } from "../db/gate.ts";
 import type { Policy } from "../engine/index.ts";
 import { emptyActivity, summarizeActivity } from "../insights/activity.ts";
@@ -15,6 +15,7 @@ const RECENT_TRIAGE_LIMIT = 20;
 
 type ActivityFacts = Parameters<typeof summarizeActivity>[1];
 type RecentBatch = BatchTiming & Pick<BatchRow, "name" | "project_id"> & { project: string };
+type TriageRun = Parameters<typeof triageAdvice>[0];
 const BATCH_ROWS = `SELECT b.id, b.name, b.project_id, b.state, b.started_at, b.finished_at, p.name AS project
   FROM batch b JOIN project p ON p.id = b.project_id`;
 
@@ -35,17 +36,23 @@ function readActivity(db: Db, window: Parameters<typeof summarizeActivity>[0]) {
 }
 
 function readTriage(db: Db, window: { from: number; until: number }): Pick<InsightsSnapshot, "triage" | "triageCounts"> {
-  const rows = all<Pick<RunRow, "kind" | "state" | "result" | "base_sha"> & {
-    cardTitle: string; project: string; finishedAt: number; completed: number; unknown: number;
-  }>(db, `SELECT r.kind, r.state, r.result, r.base_sha, c.title AS cardTitle, p.name AS project, r.ended_at AS finishedAt,
-    count(*) OVER () AS completed,
-    sum(CASE WHEN json_valid(r.result) THEN
-      coalesce(json_extract(r.result, '$.category'), 'unknown') = 'unknown' ELSE 1 END) OVER () AS unknown
+  const completedInWindow = "r.state = 'succeeded' AND r.ended_at >= :from AND r.ended_at <= :until";
+  const results = all<TriageRun>(db, `SELECT r.kind, r.state, r.result, r.base_sha
+    FROM gate_triage t JOIN run r ON r.id = t.run_id WHERE ${completedInWindow}`, window);
+  const triageCounts = { completed: 0, unknown: 0 };
+  for (const row of results) {
+    const advice = triageAdvice(row);
+    if (!advice) continue;
+    triageCounts.completed++;
+    if (advice.category === "unknown") triageCounts.unknown++;
+  }
+  const rows = all<TriageRun & { cardTitle: string; project: string; finishedAt: number }>(db,
+    `SELECT r.kind, r.state, r.result, r.base_sha, c.title AS cardTitle, p.name AS project, r.ended_at AS finishedAt
     FROM gate_triage t JOIN run r ON r.id = t.run_id JOIN card c ON c.id = r.card_id JOIN project p ON p.id = c.project_id
-    WHERE r.state = 'succeeded' AND r.ended_at >= :from AND r.ended_at <= :until
+    WHERE ${completedInWindow}
     ORDER BY r.ended_at DESC, r.id DESC LIMIT :limit`, { ...window, limit: RECENT_TRIAGE_LIMIT });
   return {
-    triageCounts: { completed: rows[0]?.completed ?? 0, unknown: rows[0]?.unknown ?? 0 },
+    triageCounts,
     triage: rows.flatMap((row) => {
       const advice = triageAdvice(row);
       return advice ? [{ ...advice, cardTitle: row.cardTitle, project: row.project, finishedAt: row.finishedAt }] : [];
