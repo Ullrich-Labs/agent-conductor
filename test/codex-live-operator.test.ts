@@ -160,7 +160,7 @@ for (const expected of ["live-disabled", "approval-missing", "approval-mismatch"
 
 test("the CLI reports a specific refusal without printing config paths", (t) => {
   const f = fixture(t);
-  const result = spawnSync(process.execPath, [entry, "run-live-codex", f.config], {
+  const result = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", entry, "run-live-codex", f.config], {
     env: { PATH: "/usr/bin:/bin", LANG: "C" }, encoding: "utf8", timeout: 5000,
   });
   assert.equal(result.status, 1);
