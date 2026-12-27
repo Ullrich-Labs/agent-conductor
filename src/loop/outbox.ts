@@ -168,7 +168,7 @@ function readAction(conn: db.Db, row: db.OutboxRow, run: db.RunRow | undefined):
           launchKey: run.launch_key, project: project.repo, prompt: instructions.join("\n\n"), resume,
           ...(evidence && { reportOnly: true }),
           worktree: !evidence && resume === undefined ? { base: run.base_sha ?? project.default_branch } : undefined,
-          model: runtimeModel(run.model, run.effort),
+          ...(resume === undefined && { model: runtimeModel(run.model, run.effort) }),
         },
       };
     }
