@@ -1,0 +1,14 @@
+{
+  "outputPath": "/data/example-usage/turns.sqlite",
+  "servers": [
+    {
+      "name": "local-workstation"
+    },
+    {
+      "name": "example-worker",
+      "ssh": "example-worker-ssh",
+      "dbPath": "/data/example-t3/statev2.sqlite",
+      "node": "/opt/example-node/bin/node"
+    }
+  ]
+}
