@@ -1577,6 +1577,37 @@ test("E24: wrong-commit reports spend attempts and authentic stale verdicts reac
   }
 });
 
+test("a work start uses the project model or inherits the global model", async (t) => {
+  for (const [name, rules, model] of [
+    ["project work model", { workModel: "codex/project-worker" }, "project-worker"],
+    ["no saved rules", undefined, "global-worker"],
+    ["rules saved without a work model", { parallelLimit: 1, maxFixRounds: 3 }, "global-worker"],
+  ] as const) {
+    await t.test(name, async (t) => {
+      const clock = new FakeClock();
+      const conn = db.openDatabase(":memory:");
+      const { batchId, first } = fixture(conn, clock);
+      if (rules) db.setSetting(conn, projectRulesKey(db.getCard(conn, first)!.project_id), rules, clock.now(), null);
+
+      const runtime = new FakeRuntime();
+      const models: RuntimeStart["model"][] = [];
+      runtime.onStart = (request, key) => { models.push(request.model); return runtime.create(key); };
+      const { loop, errors } = setup(conn, clock, runtime, { policy: (id, project) => {
+        const base = defaultPolicy(id);
+        base.routing.work.model = "codex/global-worker";
+        return projectPolicy(conn, base, project);
+      } });
+      t.after(async () => { await loop.stop(); conn.close(); });
+      startBatch(loop, batchId);
+      await drain();
+
+      assert.equal(running(conn, first).kind, "work");
+      assert.deepEqual(models.map((model) => model?.name), [model]);
+      assert.deepEqual(errors, []);
+    });
+  }
+});
+
 test("a review starts with the project's reviewer model instead of the global model", async (t) => {
   const clock = new FakeClock();
   const conn = db.openDatabase(":memory:");
@@ -1857,8 +1888,10 @@ for (const unavailable of [false, true]) {
     const clock = new FakeClock();
     const conn = db.openDatabase(":memory:", { now: clock.now });
     const { batchId, first } = fixture(conn, clock);
+    const projectId = db.getCard(conn, first)!.project_id;
+    db.setSetting(conn, projectRulesKey(projectId), { workModel: "codex/project-worker" }, clock.now(), null);
     const runtime = new FakeRuntime();
-    const { loop, errors } = setup(conn, clock, runtime);
+    const { loop, errors } = setup(conn, clock, runtime, { policy: (id, project) => projectPolicy(conn, defaultPolicy(id), project) });
     t.after(async () => {
       await loop.stop();
       conn.close();
@@ -1871,13 +1904,15 @@ for (const unavailable of [false, true]) {
     await drain();
     const review = running(conn, first);
     const findings = [{ severity: "major", title: "Handle the empty list" }];
+    let firstFixRequest: RuntimeStart | undefined;
+    runtime.onStart = (request) => {
+      firstFixRequest = request;
+      return unavailable ? { state: "unclear" } : { state: "refused", error_class: "permanent" };
+    };
     if (unavailable) {
-      runtime.onStart = () => ({ state: "unclear" });
       runtime.onLookup = () => { throw new RuntimeError("permanent", {
         reason: "resume-unavailable", retainedStartRefusal: true,
       }); };
-    } else {
-      runtime.onStart = () => ({ state: "refused", error_class: "permanent" });
     }
     report(loop, review, { reviewed_sha: SHA1, verdict: "changes", findings });
     await drain();
@@ -1889,6 +1924,9 @@ for (const unavailable of [false, true]) {
     const [need] = db.listOpenNeedsOwner(conn);
     assert.equal(need?.kind, "run_failed");
     assert.equal(need.run_id, failed.id);
+    const parent = { launchKey: work.launch_key, reference: work.external_ref };
+    assert.deepEqual(firstFixRequest?.resume, parent);
+    assert.equal(firstFixRequest?.model, undefined);
 
     let retryRequest: RuntimeStart | undefined;
     runtime.onLookup = undefined;
@@ -1907,8 +1945,9 @@ for (const unavailable of [false, true]) {
     assert.equal(newSend?.state, "sent");
     assert.equal(db.getOutbox(conn, oldSend.id)?.state, "failed");
     assert.deepEqual(JSON.parse(newSend.payload).findings, JSON.parse(oldSend.payload).findings);
-    assert.deepEqual(retryRequest?.resume, unavailable ? undefined : { launchKey: work.launch_key, reference: work.external_ref });
+    assert.deepEqual(retryRequest?.resume, unavailable ? undefined : parent);
     assert.deepEqual(retryRequest?.worktree, unavailable ? { base: SHA1 } : undefined);
+    assert.equal(retryRequest?.model?.name, unavailable ? "project-worker" : undefined);
     assert.match(retryRequest?.prompt ?? "", /Handle the empty list/);
     assert.deepEqual(errors, []);
   });

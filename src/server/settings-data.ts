@@ -46,7 +46,12 @@ export function projectPolicy(db: Db, base: Policy, projectId?: number): Policy 
   const rules = getSettingValue<Partial<RulesDefaults>>(db, projectRulesKey(projectId));
   return rules === undefined || rules === null ? base : {
     ...base, max_fix_rounds: rules.maxFixRounds ?? base.max_fix_rounds,
-    routing: { ...base.routing, review: { ...base.routing.review, model: rules.reviewModel ?? base.routing.review.model } },
+    routing: {
+      ...base.routing,
+      work: { ...base.routing.work, model: rules.workModel ?? base.routing.work.model },
+      fix: { ...base.routing.fix, model: rules.workModel ?? base.routing.fix.model },
+      review: { ...base.routing.review, model: rules.reviewModel ?? base.routing.review.model },
+    },
   };
 }
 
