@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { renderPage } from "../scripts/ops/agent-usage/render.mjs";
+import { readStore } from "../scripts/ops/agent-usage/store.mjs";
 
 const command = fileURLToPath(new URL("../scripts/ops/agent-usage/weekly.mjs", import.meta.url));
 const dayMs = 86_400_000;
@@ -104,6 +105,7 @@ test("computes the full UTC week against four prior weeks and flags gaps without
     timeMs: 30_000, repairs: 2, ownerQuestions: 1, retries: 3, laterBugs: 4,
   });
   assert.equal(facts.lastSuggestion, null);
+  assert.deepEqual(facts.comparison, { unknownSetup: 0, comparisons: [] });
   assert.deepEqual(facts.missing.unknownTokensByWeek, [1, 0, 0, 0, 0]);
   assert.deepEqual(facts.missing.unknownTimeByWeek, [1, 0, 0, 0, 0]);
   assert.equal(facts.missing.runsWithoutWeek, 1);
@@ -154,6 +156,33 @@ test("renders weekly report paragraphs in the normal text color and capitalizes 
   assert.match(html, /section > p, \.meta \{ color: var\(--muted\); \}/);
   assert.match(html, /<p class="meta"><time datetime="2026-02-02">/);
   assert.match(html, /<h3>Last suggestion<\/h3><p><strong>Cannot be judged yet\.<\/strong>/);
+  assert.match(html, /<h2>Weekly report<\/h2>.*?<h2>Comparison<\/h2>/s);
+});
+
+test("weekly facts and the page carry the same comparison and state", (t) => {
+  const { path, run } = fixture(t);
+  populate(path);
+  const db = new DatabaseSync(path);
+  db.exec(`
+    ALTER TABLE ticket_outcomes ADD COLUMN setup;
+    ALTER TABLE ticket_outcomes ADD COLUMN compared;
+    CREATE TABLE ticket_threads (server, run_id, thread_id);
+    INSERT INTO ticket_threads VALUES ('one', 'current', 'missing-usage'), ('one', 'rerun', 'missing-usage');
+  `);
+  db.prepare("UPDATE ticket_outcomes SET setup = ?, compared = 1 WHERE run_id IN ('current', 'rerun')").run(JSON.stringify({
+    model: "Example", effort: "high", roster: ["Example · high", "Example · medium"],
+  }));
+  db.close();
+  const result = run(["facts", "--week", week]);
+  assert.equal(result.status, 0, result.stderr);
+  const [{ sentence, setups }] = JSON.parse(result.stdout).comparison.comparisons;
+  assert.equal(setups[0].started, 1);
+  assert.equal(setups[0].repairs, 3);
+  assert.equal(setups[0].timeMs.unknown, 1);
+  assert.equal(setups[1].started, 0);
+  const html = renderPage({ ...readStore(path), now: start });
+  assert.ok(html.includes(sentence));
+  assert.match(html, /<dt>Median building time<\/dt><dd>— <span class="meta">1 unknown<\/span>/);
 });
 
 test("validates before writing, replaces only an exact week and feeds its suggestion into the next report", (t) => {

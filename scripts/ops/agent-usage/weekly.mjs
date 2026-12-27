@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { day, elapsed, groupBy, instant, key, label, monday, problem, sum, totals, usageRuns, week } from "./metrics.mjs";
+import { comparisonFacts } from "./comparison.mjs";
+import { day, elapsed, groupBy, instant, key, label, monday, problem, sum, ticketKey, totals, usageRuns, week } from "./metrics.mjs";
 import { readStore, requireUsageStore, storeConfig, tableNames } from "./store.mjs";
 
 const date = (time) => new Date(time).toISOString().slice(0, 10);
@@ -50,8 +51,7 @@ function ticketRows(tickets) {
     const start = instant(ticket.started_at);
     const end = instant(ticket.ended_at);
     return {
-      identity: ticket.number > 0
-        ? key(ticket.repository, ticket.repository ? null : ticket.server, ticket.number) : key(ticket.server, ticket.run_id),
+      identity: ticketKey(ticket),
       date: end ?? start, number: ticket.number, title: ticket.title, repository: ticket.repository, status: ticket.status,
       timeMs: elapsed(start, end), repairs: ticket.repair_count, retries: ticket.retried_step_count,
       ownerQuestions: ticket.owner_question_count, laterBugs: ticket.later_bug_count,
@@ -69,7 +69,7 @@ function rankThreads(runs) {
   return { largest: top("tokens"), longest: top("timeMs") };
 }
 
-function weeklyFacts({ turns, tickets, collections, reports }, serverNames, start) {
+function weeklyFacts({ turns, tickets, ticketThreads, collections, reports }, serverNames, start) {
   const starts = Array.from({ length: 5 }, (_, index) => start - index * week);
   const end = start + week;
   const runs = usageRuns(turns);
@@ -98,6 +98,7 @@ function weeklyFacts({ turns, tickets, collections, reports }, serverNames, star
     origins: cohorts(({ agent_started }) => agent_started)
       .map(({ name, weeks }) => ({ origin: name === 0 ? "Main" : name === 1 ? "Agent-started" : "Unknown", ...compare(weeks, runTotals) })),
     setups,
+    comparison: comparisonFacts(tickets, ticketThreads, runs),
     threads: {
       ...current,
       previousAverageLargestTokens: average(earlier.map(({ largest }) => largest[0]?.tokens ?? null)),

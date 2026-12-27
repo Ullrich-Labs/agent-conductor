@@ -67,6 +67,9 @@ More or less use is neither good nor bad on its own. Mention data completeness, 
 only where they limit another point.
 Compare only like tasks. Never claim one model is better from these usage data, especially when tasks differ or
 any compared setup has fewer than 10 threads. Clearly label possible causes as guesses.
+The comparison field is the same cumulative snapshot shown on the usage page. If you mention
+a builder comparison, repeat its sentence as written. Treat repairs, failures and bugs as counts
+that can differ by chance, and never use the comparison to recommend a setup.
 
 - wentWell and wentWrong: zero to three points each. Empty lists are fine. Prefer results, failures, waste, rework
   and waiting. One short sentence per point with the number it relies on.
@@ -79,7 +82,7 @@ Keep each text field under 300 characters on one line.`;
 
 const weeklyScript = "scripts/ops/agent-usage/weekly.mjs";
 const WeeklyInput = Schema.Struct({ scheduledAt: Schema.optional(Schema.String), week: Schema.optional(Schema.String) });
-workflow("weekly", { version: 1, payload: WeeklyInput, triggers: [daily("07:00")] }, Effect.fn(function* (input: {
+workflow("weekly", { version: 2, payload: WeeklyInput, triggers: [daily("07:00")] }, Effect.fn(function* (input: {
   scheduledAt?: string; week?: string;
 }) {
   let week = input.week;

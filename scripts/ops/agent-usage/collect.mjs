@@ -33,6 +33,8 @@ const ticketColumns = {
   type: "TEXT",
   size: "TEXT",
   risky: "INTEGER",
+  setup: "TEXT",
+  compared: "INTEGER",
   status: "TEXT",
   started_at: "TEXT",
   ended_at: "TEXT",
@@ -168,6 +170,7 @@ function openOutput(path) {
       throw new Error("The output path points to another SQLite database.");
     }
     db.exec(`
+      BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS agent_usage (
         server TEXT NOT NULL,
         ${Object.entries(turnColumns).map(([name, type]) => `${name} ${type}`).join(",\n        ")},
@@ -195,6 +198,11 @@ function openOutput(path) {
         FOREIGN KEY (server, run_id) REFERENCES ticket_outcomes (server, run_id)
       ) STRICT;
     `);
+    const columns = new Set(db.prepare("PRAGMA table_info(ticket_outcomes)").all().map(({ name }) => name));
+    for (const name of ["setup", "compared"]) {
+      if (!columns.has(name)) db.exec(`ALTER TABLE ticket_outcomes ADD COLUMN ${name} ${ticketColumns[name]}`);
+    }
+    db.exec("COMMIT");
     return db;
   } catch (error) {
     db.close();

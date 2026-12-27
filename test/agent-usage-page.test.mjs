@@ -85,8 +85,9 @@ test("renders weekly shares, thread medians, ticket outcomes and problems from c
   assert.doesNotMatch(html, /<script\s|<img|<link|url\(|\bfetch\(|XMLHttpRequest|private-thread-key|private-run-key/);
   assert.doesNotMatch(html, /<details[^>]*\bopen\b/);
   assert.deepEqual([...html.matchAll(/<h2>(.*?)<\/h2>/g)].map((match) => match[1]), [
-    "What stands out", "Weekly usage", "Model and thinking costs", "Ticket outcomes", "Problems", "Server collections",
+    "Comparison", "What stands out", "Weekly usage", "Model and thinking costs", "Ticket outcomes", "Problems", "Server collections",
   ]);
+  assert.match(section(html, "Comparison"), /The comparison has not started/);
 
   const highlights = section(html, "What stands out");
   assert.equal([...highlights.matchAll(/<p>/g)].length, 1);

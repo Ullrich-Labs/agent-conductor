@@ -30,7 +30,8 @@ function roleFrom(label) {
 }
 
 function guessRole(stepNames, title) {
-  const roles = new Set((stepNames ?? "").split("\n").map(roleFrom).filter(Boolean));
+  const roles = new Set((stepNames ?? "").split("\n").map((name) =>
+    name === "review-fixes" || /^repair-\d+$/.test(name) ? "build" : roleFrom(name)).filter(Boolean));
   if (roles.size > 1) return "other";
   return roles.values().next().value ?? (title === null ? null : roleFrom(title) ?? "other");
 }
@@ -77,6 +78,9 @@ function readTickets(db) {
            ${jsonScalar("input_json", "title")} AS title,
            ${jsonScalar("input_json", "type")} AS type,
            ${jsonScalar("input_json", "size")} AS size,
+           ${jsonScalar("input_json", "repository")} AS input_repo,
+           ${jsonScalar("input_json", "setup", "object")} AS setup,
+           CASE json_type(input_json, '$.compared') WHEN 'true' THEN 1 WHEN 'false' THEN 0 END AS compared,
            CASE json_type(input_json, '$.risky') WHEN 'true' THEN 1 WHEN 'false' THEN 0 END AS risky,
            status, started_at, ended_at, parent_run_id
     FROM workflow_runs WHERE workflow = 'ticket'
@@ -90,7 +94,7 @@ function readTickets(db) {
     ORDER BY CAST(substr(name, 9) AS INTEGER) DESC
   `);
 
-  return tickets.map((ticket) => {
+  return tickets.map(({ input_repo, ...ticket }) => {
     const runSteps = steps.all(ticket.run_id);
     const published = runSteps.map(({ publish_result }) => (
       /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/[1-9]\d*$/.exec(publish_result ?? "")
@@ -98,7 +102,7 @@ function readTickets(db) {
     return {
       ...ticket,
       pull_request: published?.[0] ?? null,
-      repository: published?.[1].toLowerCase() ?? null,
+      repository: (published?.[1] ?? (/^[\w.-]+\/[\w.-]+$/.test(input_repo ?? "") ? input_repo : null))?.toLowerCase() ?? null,
       repair_count: runSteps.filter(({ name }) => /^repair-\d+$/.test(name)).length,
       review_fix_count: runSteps.filter(({ name }) => name === "review-fixes").length,
       owner_question_count: runSteps.filter(({ name }) => /^stuck-\d+$/.test(name)).length,

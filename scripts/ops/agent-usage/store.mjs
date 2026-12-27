@@ -56,12 +56,15 @@ export function readStore(path) {
     const tables = tableNames(db);
     requireUsageStore(tables);
     const rows = (table, columns) => tables.has(table) ? db.prepare(`SELECT ${columns} FROM ${table}`).all() : [];
+    const ticketColumns = new Set(db.prepare("PRAGMA table_info(ticket_outcomes)").all().map(({ name }) => name));
+    const comparisonFields = ["size", "risky", "setup", "compared"]
+      .map((name) => ticketColumns.has(name) ? name : `NULL AS ${name}`).join(", ");
     return {
       turns: rows("agent_usage", `server, project_title, thread_id, thread_title, agent_started, role, model,
         thinking_level, started_at, completed_at, status, usage_status, input_tokens, output_tokens`),
       collections: rows("collection_status", "server, last_attempt_at, last_success_at, last_error"),
       tickets: rows("ticket_outcomes", `server, run_id, number, title, status, started_at, ended_at, repository,
-        repair_count, owner_question_count, retried_step_count, later_bug_count`),
+        repair_count, owner_question_count, retried_step_count, later_bug_count, ${comparisonFields}`),
       ticketThreads: rows("ticket_threads", "server, run_id, thread_id"),
       reports: rows("weekly_reports", "week_start, report_json"),
     };
