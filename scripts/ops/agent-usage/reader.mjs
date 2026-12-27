@@ -10,7 +10,8 @@ const sourceColumns = {
   [prefix + "runs"]: ["run_id", "payload_json"],
   [prefix + "threads"]: ["thread_id", "project_id", "title", "payload_json"],
   projection_projects: ["project_id", "title"],
-  workflow_steps: ["thread_id", "name"],
+  workflow_runs: ["workflow", "run_id", "input_json", "status", "started_at", "ended_at", "parent_run_id"],
+  workflow_steps: ["run_id", "thread_id", "name", "attempts", "result_json"],
 };
 
 function jsonScalar(column, path, type = "text") {
@@ -36,13 +37,6 @@ function guessRole(stepNames, title) {
 }
 
 function readTurns(db) {
-  // Check the schema and read the rows from the same snapshot.
-  db.exec("BEGIN");
-  for (const [table, columns] of Object.entries(sourceColumns)) {
-    const available = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(({ name }) => name));
-    if (!columns.every((column) => available.has(column))) return null;
-  }
-
   return db.prepare(`
     SELECT turn.provider_turn_id AS turn_id, turn.thread_id,
            thread.project_id, project.title AS project_title, thread.title AS thread_title,
@@ -75,6 +69,43 @@ function readTurns(db) {
   `).all().map(({ step_names, ...row }) => ({ ...row, role: guessRole(step_names, row.thread_title) }));
 }
 
+function readTickets(db) {
+  const tickets = db.prepare(`
+    SELECT run_id, ${jsonScalar("input_json", "number", "integer")} AS number,
+           ${jsonScalar("input_json", "title")} AS title,
+           ${jsonScalar("input_json", "type")} AS type,
+           ${jsonScalar("input_json", "size")} AS size,
+           CASE json_type(input_json, '$.risky') WHEN 'true' THEN 1 WHEN 'false' THEN 0 END AS risky,
+           status, started_at, ended_at, parent_run_id
+    FROM workflow_runs WHERE workflow = 'ticket'
+  `).all();
+  const steps = db.prepare(`
+    SELECT name, attempts, thread_id,
+           CASE WHEN name GLOB 'publish-[0-9]*' AND substr(name, 9) NOT GLOB '*[^0-9]*'
+                     AND json_type(result_json) = 'text'
+                THEN json_extract(result_json, '$') END AS publish_result
+    FROM workflow_steps WHERE run_id = ?
+    ORDER BY CAST(substr(name, 9) AS INTEGER) DESC
+  `);
+
+  return tickets.map((ticket) => {
+    const runSteps = steps.all(ticket.run_id);
+    const published = runSteps.map(({ publish_result }) => (
+      /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/[1-9]\d*$/.exec(publish_result ?? "")
+    )).find(Boolean);
+    return {
+      ...ticket,
+      pull_request: published?.[0] ?? null,
+      repository: published?.[1].toLowerCase() ?? null,
+      repair_count: runSteps.filter(({ name }) => /^repair-\d+$/.test(name)).length,
+      review_fix_count: runSteps.filter(({ name }) => name === "review-fixes").length,
+      owner_question_count: runSteps.filter(({ name }) => /^stuck-\d+$/.test(name)).length,
+      retried_step_count: runSteps.filter(({ attempts }) => attempts > 1).length,
+      thread_ids: [...new Set(runSteps.map(({ thread_id }) => thread_id).filter(Boolean))],
+    };
+  });
+}
+
 function main() {
   const path = process.argv[2] ?? join(homedir(), ".t3", "userdata", "statev2.sqlite");
   let db;
@@ -86,13 +117,16 @@ function main() {
   }
 
   try {
-    db.exec("PRAGMA busy_timeout = 5000");
-    const rows = readTurns(db);
-    if (rows === null) {
-      console.error("Incompatible T3 Code database schema. A required table or column is missing.");
-      return 42;
+    // Check the schema and read both sets of facts from the same snapshot.
+    db.exec("PRAGMA busy_timeout = 5000; BEGIN");
+    for (const [table, columns] of Object.entries(sourceColumns)) {
+      const available = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(({ name }) => name));
+      if (!columns.every((column) => available.has(column))) {
+        console.error("Incompatible T3 Code database schema. A required table or column is missing.");
+        return 42;
+      }
     }
-    console.log(JSON.stringify(rows));
+    console.log(JSON.stringify({ turns: readTurns(db), tickets: readTickets(db) }));
     return 0;
   } catch {
     console.error("Cannot read the T3 Code database.");
