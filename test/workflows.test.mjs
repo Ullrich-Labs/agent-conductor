@@ -32,7 +32,8 @@ test("both workflow files load and register their workflows", async (t) => {
     step: function* (name, options, effect) { return yield { name, effect }; },
     title: function* (title) { yield title; },
     issues: { list: () => "issues" },
-    agent: function* (name, options) { return yield { name, ...options }; },
+    agent: Object.assign(function* (name, options) { return yield { name, ...options }; },
+      { try: function* (name, options) { return yield { name, ...options }; } }),
     ask: function* (name, options) { return yield { name, ...options }; },
     invoke: function* (name, workflow, input) { return yield { name, workflow, input }; },
     within: (_name, _options, effect) => effect,
@@ -61,7 +62,7 @@ test("both workflow files load and register their workflows", async (t) => {
       assert.equal(run.next().value.name, "take");
       const planner = run.next().value;
       assert.equal(planner.name, "plan");
-      assert.doesNotMatch(planner.brief, /gpt-6\.2-sol|compared/);
+      assert.doesNotMatch(planner.brief, /claude-opus|compared/);
       assert.ok(!Object.hasOwn(planner.returns.fields.groups.fields.fields.fields, "setup"));
       const plans = numbers.map((number) => ({
         number, title: "Example ticket", plan: "Make the change", risky: number === 3,
@@ -97,8 +98,24 @@ test("both workflow files load and register their workflows", async (t) => {
     assert.equal(building.next().value.name, "earlier-work");
     const build = building.next("").value;
     assert.equal(build.model.model, medium.setup.model);
-    assert.deepEqual(build.model.options, [
-      { id: "reasoningEffort", value: "medium" }, { id: "serviceTier", value: "default" },
-    ]);
+    assert.deepEqual(build.model.options, [{ id: "effort", value: "medium" }]);
+
+    const built = (input) => {
+      const run = ticket({ ...medium, risky: false, ...input });
+      run.next(); run.next(); run.next("");
+      return [run, run.next({ value: { folder: "/worktree", summary: "Done" }, thread: "builder" }).value];
+    };
+    assert.equal(built({ size: "small" })[1].name, "publish-1");
+    for (const input of [{ size: "large" }, { size: "small", risky: true }]) {
+      const [run, review] = built(input);
+      assert.equal(review.name, "review");
+      assert.notEqual(review.model.instanceId, build.model.instanceId);
+      assert.equal(run.next({ outcome: "completed", value: { findings: [] } }).value.name, "publish-1");
+    }
+    const [run] = built({ size: "large" });
+    const fallback = run.next({ outcome: "failed", reason: "usage limit" }).value;
+    assert.equal(fallback.name, "review-by-claude");
+    assert.equal(fallback.model.instanceId, "claudeAgent");
+    assert.equal(run.next({ value: { findings: ["A real problem"] } }).value.name, "review-fixes");
   });
 });
