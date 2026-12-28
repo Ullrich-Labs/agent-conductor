@@ -98,7 +98,7 @@ workflow("weekly", { version: 2, payload: WeeklyInput, triggers: [daily("07:00")
   const report = yield* step("report", { returns: Schema.String }, Effect.gen(function* () {
     // T3.agent does not expose a tool policy. Claude Code can disable native tools and MCP while returning structured output.
     const response = yield* execute("claude", [
-      "--print", "--model", "claude-opus-5-5", "--effort", "medium", "--settings", '{"fastMode":false}',
+      "--print", "--model", "claude-opus-5-6", "--effort", "medium",
       "--safe-mode", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
       "--permission-mode", "dontAsk", "--no-session-persistence", "--output-format", "json",
       "--json-schema", JSON.stringify(reportSchema), "--system-prompt", reportBrief,
