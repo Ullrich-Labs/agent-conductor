@@ -14,7 +14,7 @@ test("both workflow files load and register their workflows", async (t) => {
   globalThis.Schema = { ...Object.fromEntries(["Struct", "Literals", "Array", "NullOr", "optional"].map((name) => [name, (fields) => ({ fields })])) };
   const effect = (value) => ({ ...value, pipe: () => effect(value), [Symbol.iterator]: function* () { return yield value; } });
   globalThis.Effect = {
-    fn: (body) => body, gen: (body) => body(), tryPromise: effect, catch: () => {}, as: () => {}, succeed: effect,
+    fn: (body) => body, gen: (body) => Object.assign(body(), { pipe: () => {} }), tryPromise: effect, catch: () => {}, as: () => {}, succeed: effect,
     forEach: function* (items, body) { return yield { items, body }; },
   };
   globalThis.Option = { isNone: (answer) => answer === null, isSome: (answer) => answer !== null };
@@ -155,12 +155,12 @@ test("both workflow files load and register their workflows", async (t) => {
     const merged = ["merged-", { value: { state: "merged" } }];
     const accepted = ["merge-", ""];
     for (const kind of ["queue", "direct"]) {
-      assert.deepEqual(steps([checks("passing"), ["queue-", `${kind} id commit SQUASH`], accepted, merged]), ["publish-1", "merge-1"]);
+      assert.deepEqual(steps([checks("passing"), ["queue-", `${kind} id SQUASH`], accepted, merged]), ["publish-1", "merge-1"]);
     }
-    assert.deepEqual(steps([checks("passing"), ["queue-", ["behind", "behind", "direct id commit SQUASH"]], accepted, merged]),
-      ["publish-1", "publish-2", "publish-3", "merge-1"]);
-    assert.deepEqual(steps([checks("passing"), ["queue-", ["conflict", "direct id commit SQUASH"]], accepted, merged]),
-      ["publish-1", "repair-1", "publish-2", "merge-1"]);
-    assert.match(steps([checks("none"), ["queue-", "direct id commit SQUASH"]]).at(-1), /ran no checks/);
+    assert.deepEqual(steps([checks("passing"), ["queue-", "direct id SQUASH"], ["merge-", ["behind", "behind", ""]], merged]),
+      ["publish-1", "merge-1", "publish-2", "merge-2", "publish-3", "merge-3"]);
+    assert.deepEqual(steps([checks("passing"), ["queue-", ["conflict", "direct id SQUASH"]], accepted, merged]),
+      ["publish-1", "repair-1", "publish-2", "merge-2"]);
+    assert.match(steps([checks("none"), ["queue-", "direct id SQUASH"]]).at(-1), /ran no checks/);
   });
 });

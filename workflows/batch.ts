@@ -57,9 +57,9 @@ Before you submit, run git add -A and ${check}, and fix what it reports.${before
 Do the work yourself, without subagents. Submit the absolute path of your worktree and a summary for the pull request: what changed for the user, in at most 60 words, without test results or commit state.`;
 
 const LOOK = `query($url: URI!) { resource(url: $url) { ... on PullRequest {
-  id state mergeable headRefOid isInMergeQueue isMergeQueueEnabled repository { viewerDefaultMergeMethod } } } }`;
+  id state mergeable isInMergeQueue isMergeQueueEnabled repository { viewerDefaultMergeMethod } } } }`;
 const PLACE = `.data.resource | if .state != "OPEN" or .isInMergeQueue then "wait" elif .mergeable == "CONFLICTING" then "conflict"
-  else "\\(if .isMergeQueueEnabled then "queue" else "direct" end) \\(.id) \\(.headRefOid) \\(.repository.viewerDefaultMergeMethod)" end`;
+  else "\\(if .isMergeQueueEnabled then "queue" else "direct" end) \\(.id) \\(.repository.viewerDefaultMergeMethod)" end`;
 const JOIN_QUEUE = `mutation($id: ID!, $commit: GitObjectID!) {
   enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $commit }) { clientMutationId } }`;
 const MERGE = `mutation($id: ID!, $commit: GitObjectID!, $method: PullRequestMergeMethod!) {
@@ -114,11 +114,11 @@ Report only real problems (the issue is not met, or a person would hit it in nor
       const [own, shared] = (yield* run(folder, "git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")).split("\n");
       if (own === shared || shared !== `${t.project}/.git`) yield* Effect.fail(new Error(`not a worktree of ${t.project}: ${folder}`));
       yield* run(folder, "git", "add", "-A");
-      if (t.beforePush) yield* run(folder, "sh", "-c", t.beforePush);
       if (yield* run(folder, "git", "status", "--porcelain")) yield* run(folder, "git", "commit", "-m", `${t.title} (#${t.number})`);
       // GitHub's checks should see the change together with the current main. A conflict is repaired below.
       yield* run(folder, "git", "fetch", "--quiet", "origin");
       yield* run(folder, "git", "merge", "--no-edit", "origin/main").pipe(Effect.catch(() => run(folder, "git", "merge", "--abort")));
+      if (t.beforePush) yield* run(folder, "sh", "-c", t.beforePush);
       yield* run(folder, "git", "push", "origin", `HEAD:refs/heads/${branch}`);
       const open = yield* run(folder, "gh", "pr", "list", "-R", t.repository, "--head", branch, "--json", "url", "--jq", ".[0].url // empty");
       return open || (yield* run(folder, "gh", "pr", "create", "-R", t.repository, "--base", "main", "--head", branch,
@@ -133,29 +133,31 @@ Report only real problems (the issue is not met, or a person would hit it in nor
     while (ready || unchecked) {
       looks++;
       const place = yield* step(`queue-${looks}`, { returns: Schema.String, retry: { times: 3, schedule: Schedule.spaced("20 seconds") } },
-        Effect.gen(function* () {
-          const now = yield* run(t.project, "gh", "api", "graphql", "-f", `url=${pr}`, "-f", `query=${LOOK}`, "--jq", PLACE);
-          if (!now.startsWith("direct ")) return now;
-          // Without a merge queue nothing else tests the change together with the current main.
-          const behindBy = yield* run(t.project, "gh", "api", `repos/${t.repository}/compare/main...${now.split(" ")[2]}`, "--jq", ".behind_by");
-          return behindBy === "0" ? now : "behind";
-        }));
+        run(t.project, "gh", "api", "graphql", "-f", `url=${pr}`, "-f", `query=${LOOK}`, "--jq", PLACE));
       if (place === "conflict") break; // main moved on: repair below
       if (unchecked) return yield* stop(`GitHub ran no checks on ${pr}. Add checks that run on pull requests, then label the issue next again`);
-      behind = place === "behind";
-      if (behind) break; // publish again with the current main
       if (place !== "wait") {
         if (joins > 0 && joins % 3 === 0) { // the usage collector counts steps named stuck-<number> as owner questions
-          const answer = yield* ask(`stuck-${100 + joins}`, { title: `${name}: still not merged after three tries. GitHub says: ${refused || "removed from the merge queue"}. Try again?`,
+          const answer = yield* ask(`stuck-${100 + looks}`, { title: `${name}: still not merged after three tries. GitHub says: ${refused || "removed from the merge queue"}. Try again?`,
             choices: ["Try again", "Stop this ticket"], links: [{ label: "Pull request", url: pr }] });
           if (Option.isNone(answer) || answer.value.choice !== "Try again") return yield* stop(`not merged: ${pr}`);
         }
+        const [kind, id, method] = place.split(" ");
+        // One at a time for each repository: a ticket that merges first puts the others behind main.
+        refused = yield* within(`merge-${t.repository}`, { limit: 1 }, step(`merge-${looks}`, { returns: Schema.String }, Effect.gen(function* () {
+          const commit = yield* run(folder, "git", "rev-parse", "HEAD"); // GitHub refuses if somebody pushed after the checks
+          if (kind === "direct") { // without a merge queue nothing else tests the change together with the current main
+            const behindBy = yield* run(folder, "gh", "api", `repos/${t.repository}/compare/main...${commit}`, "--jq", ".behind_by");
+            if (behindBy !== "0") return "behind";
+          }
+          // "gh pr merge" needs auto-merge to join a queue, so use the API.
+          yield* run(folder, "gh", "api", "graphql", "-f", `id=${id}`, "-f", `commit=${commit}`,
+            ...(kind === "queue" ? ["-f", `query=${JOIN_QUEUE}`] : ["-f", `method=${method}`, "-f", `query=${MERGE}`]));
+          return "";
+        }).pipe(Effect.catch((error: Error) => Effect.succeed(error.message)))));
+        behind = refused === "behind";
+        if (behind) break; // publish again with the current main
         joins++;
-        // "gh pr merge" needs auto-merge to join a queue, so use the API. GitHub refuses if the branch is no longer at this commit.
-        const [kind, id, commit, method] = place.split(" ");
-        refused = yield* step(`merge-${joins}`, { returns: Schema.String }, run(t.project, "gh", "api", "graphql", "-f", `id=${id}`, "-f", `commit=${commit}`,
-          ...(kind === "queue" ? ["-f", `query=${JOIN_QUEUE}`] : ["-f", `method=${method}`, "-f", `query=${MERGE}`])).pipe(
-          Effect.as(""), Effect.catch((error: Error) => Effect.succeed(error.message))));
         if (refused) { yield* sleep(`refused-${joins}`, "1 minute"); continue; } // look again: it may be a conflict
       }
       const end = yield* pullRequests.wait(`merged-${looks}`, { project: t.project, url: pr }, { until: "merged", timeout: "15 minutes" });
