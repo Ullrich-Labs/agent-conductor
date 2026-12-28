@@ -12,11 +12,12 @@ test("both workflow files load and register their workflows", async (t) => {
   const anything = new Proxy(function () {}, { get: () => anything, apply: () => anything });
   for (const name of names) globalThis[name] = anything;
   globalThis.Schema = { ...Object.fromEntries(["Struct", "Literals", "Array", "NullOr", "optional"].map((name) => [name, (fields) => ({ fields })])) };
+  const effect = (value) => ({ ...value, pipe: () => effect(value), [Symbol.iterator]: function* () { return yield value; } });
   globalThis.Effect = {
-    fn: (body) => body, gen: (body) => body(), tryPromise: (operation) => operation,
+    fn: (body) => body, gen: (body) => Object.assign(body(), { pipe: () => {} }), tryPromise: effect, catch: () => {}, as: () => {}, succeed: effect,
     forEach: function* (items, body) { return yield { items, body }; },
   };
-  globalThis.Option = { isNone: (answer) => answer === null };
+  globalThis.Option = { isNone: (answer) => answer === null, isSome: (answer) => answer !== null };
   globalThis.T3 = {
     every: (interval) => `every ${interval}`,
     daily: (time) => `daily ${time}`,
@@ -31,7 +32,10 @@ test("both workflow files load and register their workflows", async (t) => {
     skip: function* (message) { return yield message; },
     step: function* (name, options, effect) { return yield { name, effect }; },
     title: function* (title) { yield title; },
-    issues: { list: () => "issues" },
+    stop: function* (reason) { return yield { stopped: reason }; },
+    sleep: function* (name) { return yield { name }; },
+    pullRequests: { wait: function* (name) { return yield { name }; } },
+    issues: { list: ({ project }) => effect({ project }) },
     agent: Object.assign(function* (name, options) { return yield { name, ...options }; },
       { try: function* (name, options) { return yield { name, ...options }; } }),
     ask: function* (name, options) { return yield { name, ...options }; },
@@ -58,7 +62,8 @@ test("both workflow files load and register their workflows", async (t) => {
     function dispatch(numbers) {
       const run = batch();
       assert.equal(run.next().value.name, "pick");
-      run.next(numbers.map((number) => ({ url: `https://github.com/example/tasks/issues/${number}` })));
+      run.next({ problems: [], found: { project: "/tasks", check: "make check", beforePush: null,
+        issues: numbers.map((number) => ({ url: `https://github.com/example/tasks/issues/${number}` })) } });
       assert.equal(run.next().value.name, "take");
       const planner = run.next().value;
       assert.equal(planner.name, "plan");
@@ -117,5 +122,45 @@ test("both workflow files load and register their workflows", async (t) => {
     assert.equal(fallback.name, "review-by-claude");
     assert.equal(fallback.model.instanceId, "claudeAgent");
     assert.equal(run.next({ value: { findings: ["A real problem"] } }).value.name, "review-fixes");
+  });
+
+  await t.test("serves the listed projects and reports the ones it cannot read", () => {
+    const run = batch();
+    const picking = run.next().value.effect;
+    picking.next();
+    assert.equal(picking.next([{ project: "/no-check" }, { project: "/idle", check: "x" }, { project: "/busy", check: "make check" }]).value.project, "/idle");
+    assert.equal(picking.next([]).value.project, "/busy");
+    const { found, problems } = picking.next([{ url: "https://github.com/example/busy/issues/1" }]).value;
+    assert.deepEqual([found.project, found.check, found.beforePush], ["/busy", "make check", null]);
+    assert.equal(problems.length, 1);
+    assert.match(run.next({ found: null, problems: ["/gone: no such folder"] }).value.stopped, /no such folder/);
+  });
+
+  await t.test("merges with and without a merge queue, and only with the current main", () => {
+    // Runs a small ticket. The answers are what GitHub reports at each step.
+    function steps(answers) {
+      const run = ticket({ number: 1, title: "Example", plan: "", risky: false, size: "small", repository: "example/tasks",
+        project: "/tasks", check: "make check", beforePush: null, setup: { model: "m", effort: "e" } });
+      const seen = [];
+      for (let result = run.next(); !result.done;) {
+        const { name, stopped } = result.value;
+        if (stopped) return [...seen, `stopped: ${stopped}`];
+        if (name) seen.push(name);
+        const [, answer] = answers.find(([prefix]) => name?.startsWith(prefix)) ?? [];
+        result = run.next(Array.isArray(answer) ? answer.shift() : answer ?? { value: { folder: "/worktree", summary: "Done" }, thread: "builder" });
+      }
+      return seen.filter((name) => /^(publish|merge-|repair|stuck)/.test(name));
+    }
+    const checks = (state) => ["checks-", { value: { state: "open", checks: state } }];
+    const merged = ["merged-", { value: { state: "merged" } }];
+    const accepted = ["merge-", ""];
+    for (const kind of ["queue", "direct"]) {
+      assert.deepEqual(steps([checks("passing"), ["queue-", `${kind} id SQUASH`], accepted, merged]), ["publish-1", "merge-1"]);
+    }
+    assert.deepEqual(steps([checks("passing"), ["queue-", "direct id SQUASH"], ["merge-", ["behind", "behind", ""]], merged]),
+      ["publish-1", "merge-1", "publish-2", "merge-2", "publish-3", "merge-3"]);
+    assert.deepEqual(steps([checks("passing"), ["queue-", ["conflict", "direct id SQUASH"]], accepted, merged]),
+      ["publish-1", "repair-1", "publish-2", "merge-2"]);
+    assert.match(steps([checks("none"), ["queue-", "direct id SQUASH"]]).at(-1), /ran no checks/);
   });
 });

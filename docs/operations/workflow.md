@@ -2,17 +2,17 @@
 
 T3 Code loads two workflow files from this repository:
 
-- `workflows/batch.ts` picks up open issues labeled `next` every five minutes, plans them, asks its questions and
-  takes each issue to a merged pull request.
+- `workflows/batch.ts` looks for open issues labeled `next` in your listed projects every five minutes, plans them,
+  asks its questions and takes each issue to a merged pull request.
 - `workflows/usage.ts` refreshes the [agent usage page](agent-usage.md) at 06:00. Its `weekly`
   workflow checks for Monday at 07:00 and reports on the previous full UTC week.
 
 ## Set up
 
 1. In T3 Code, turn on **Settings → Labs → Workflows**.
-2. Clone this repository to the folder named in `PROJECT` at the top of both files, and add it as a T3 Code project.
+2. Clone this repository to the folder named in `PROJECT` at the top of `workflows/usage.ts`.
    `gh` must be signed in with permission to push, open pull requests and merge.
-3. Create the issue label `next`.
+3. [Add at least one project](#add-a-project).
 4. Copy the files. T3 Code loads them within seconds.
 
 ```sh
@@ -25,14 +25,43 @@ manual on purpose, so an agent that changes a workflow cannot change the one tha
 
 Edit the `.tmpl` files and render them with `node scripts/dev/brand.mjs`.
 
+## Add a project
+
+New or existing, a project needs:
+
+- A GitHub repository with the default branch `main`.
+- One command that runs all checks, and GitHub Actions that run it on every pull request. Without checks on GitHub,
+  the workflow opens the pull request and stops.
+- An `AGENTS.md` that tells an agent what it cannot see in the code.
+- The issue label `next`. Turn on **Automatically delete head branches** in the repository settings, because a
+  ticket started again continues from a branch that is left over.
+- A clone on the workflow server, added as a T3 Code project.
+
+Then add it to `~/.config/ticket-workflow/projects.json` on the workflow server. The next check reads the file, so
+there is nothing to restart. The list is private: keep it out of this repository.
+
+```json
+[
+  { "project": "/absolute/path/to/clone", "check": "npm run check" },
+  { "project": "/absolute/path/to/another", "check": "make check", "beforePush": "node scripts/privacy.mjs" }
+]
+```
+
+`beforePush` is optional. It must pass before anything leaves the server, for example a scan for private data in a
+public repository. If a project cannot be read, `t3 workflow list` shows a stopped batch with the reason and the
+other projects continue. For the usage page, see [agent usage](agent-usage.md).
+
+Start with one small ticket before you label several.
+
 ## Use
 
 - Label issues `next`, then answer the questions and choose Start under **Workflows → Needs you**.
 - A paused run keeps its finished steps. Fix the cause, then run `t3 workflow resume <run>`.
 - Risky and large tickets get one review by a model from another family than the builder. If that review fails, for
   example because its plan is used up, a fresh Claude agent reviews instead.
-- Changes merge through the GitHub merge queue. The workflow repairs a conflict with `main`, joins the queue again
-  when a check fails there, and asks after three tries. A ticket started again continues from its unmerged branch.
+- Changes merge through the GitHub merge queue if the project has one, otherwise directly with the repository's
+  default merge method once the checks passed together with the current `main`. The workflow repairs a conflict with
+  `main`, tries again when a check fails in the queue, and asks after three tries. A ticket started again continues from its unmerged branch.
 - For a bug caused by an earlier ticket, use the label `bug` and add a line `Caused by #<number>`. The usage page
   counts it.
 - Start `weekly` by hand with `t3 workflow start weekly --key <new-key>`. Add
