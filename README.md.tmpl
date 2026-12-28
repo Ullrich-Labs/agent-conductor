@@ -4,8 +4,8 @@
 
 It has two parts, both built on [T3 Code](https://github.com/pingdotgg/t3code):
 
-- **A workflow that works through GitHub issues.** Label issues `next`. One agent plans them and collects the
-  questions that need a person. After you press Start, each issue is built by a fresh agent in its own worktree,
+- **A workflow that works through GitHub issues.** Label issues `next` in any project you list. One agent plans them and
+  collects the questions that need a person. After you press Start, each issue is built by a fresh agent in its own worktree,
   checked by GitHub and merged. Failed checks get one repair, then the workflow asks you.
 - **A private page about how you use agents.** It reads what T3 Code records on each of your servers and shows
   usage, typical time and tokens for each model and thinking level, ticket results and problems.
