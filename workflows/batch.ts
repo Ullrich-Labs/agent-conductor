@@ -74,6 +74,7 @@ const ticket = workflow("ticket", { version: 6, payload: Ticket, returns: Schema
   const rework = (name: string, brief: string) => within("builders", { limit: 2 }, agent(name, {
     thread: built.thread, brief: `${brief}\n\n${RULES}`, returns: Built, timeout: "2 hours" }));
 
+  let note = "";
   if (t.risky || t.size === "large") {
     const reviewBy = (model: typeof PLANNER) => ({
       project: PROJECT, title: `Review #${t.number}`, model, runtimeMode: "full-access", timeout: "1 hour",
@@ -84,6 +85,7 @@ Report only real problems (the issue is not met, or a person would hit it in nor
     const outside = yield* agent.try("review", reviewBy(REVIEWER));
     // The OpenAI plan can be used up for hours. A fresh Claude reviewer is better than waiting.
     const review = outside.outcome === "failed" ? yield* agent("review-by-claude", reviewBy(PLANNER)) : outside;
+    if (outside.outcome === "failed") note = ` (reviewed by Claude, because the other reviewer failed: ${outside.reason})`;
     if (review.value.findings.length > 0) yield* rework("review-fixes",
       `Make the smallest change that resolves these review findings. If one is wrong, leave the code as it is and say so.\n- ${review.value.findings.join("\n- ")}`);
   }
@@ -128,7 +130,7 @@ Report only real problems (the issue is not met, or a person would hit it in nor
         if (refused) { yield* sleep(`refused-${joins}`, "1 minute"); continue; } // look again: it may be a conflict
       }
       const end = yield* pullRequests.wait(`merged-${looks}`, { project: PROJECT, url: pr }, { until: "merged", timeout: "15 minutes" });
-      if (Option.isSome(end) && end.value.state === "merged") return `#${t.number} merged: ${summary}`;
+      if (Option.isSome(end) && end.value.state === "merged") return `#${t.number} merged: ${summary}${note}`;
       if (Option.isSome(end) && end.value.state === "closed") return yield* stop(`closed without merging: ${pr}`);
     }
     if (round > 1) {
