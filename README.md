@@ -1,8 +1,8 @@
 # agent-conductor
 
-**A control room for coding agents on your own servers.**
+**A ticket workflow and usage page for coding agents, built on T3 Code.**
 
-It has two parts, both built on [T3 Code](https://github.com/pingdotgg/t3code):
+[T3 Code](https://github.com/pingdotgg/t3code) runs both parts:
 
 - **A workflow that works through GitHub issues.** Label issues `next` in any project you list. One agent plans them and
   collects the questions that need a person. After you press Start, each issue is built by a fresh agent in its own worktree,
