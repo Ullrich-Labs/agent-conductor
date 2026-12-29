@@ -38,7 +38,8 @@ const run = (cwd: string, command: string, ...args: string[]) => Effect.tryPromi
 const plannedFields = { number: Schema.Number, title: Schema.String, plan: Schema.String, risky: Schema.Boolean,
   type: Schema.Literals(["bug", "feature", "refactor", "docs", "test", "chore"]), size: Schema.Literals(["small", "medium", "large"]) };
 // project is the folder of the clone, check runs all checks, and beforePush must pass before anything is published.
-const projectFields = { project: Schema.String, check: Schema.String, beforePush: Schema.NullOr(Schema.String) };
+// gate checks a pushed commit, for a project whose checks do not run on GitHub.
+const projectFields = { project: Schema.String, check: Schema.String, beforePush: Schema.NullOr(Schema.String), gate: Schema.NullOr(Schema.String) };
 const Ticket = Schema.Struct({ ...plannedFields, ...projectFields, repository: Schema.String, compared: Schema.Boolean,
   setup: Schema.Struct({ model: Schema.String, effort: Schema.String, roster: Schema.Array(Schema.String) }) });
 const Built = Schema.Struct({ folder: Schema.String, summary: Schema.String });
@@ -65,12 +66,14 @@ const JOIN_QUEUE = `mutation($id: ID!, $commit: GitObjectID!) {
 const MERGE = `mutation($id: ID!, $commit: GitObjectID!, $method: PullRequestMergeMethod!) {
   mergePullRequest(input: { pullRequestId: $id, expectedHeadOid: $commit, mergeMethod: $method }) { clientMutationId } }`;
 
-const ticket = workflow("ticket", { version: 7, payload: Ticket, returns: Schema.String }, Effect.fn(function* (t) {
+const ticket = workflow("ticket", { version: 8, payload: Ticket, returns: Schema.String }, Effect.fn(function* (t) {
   const name = `${t.repository.split("/")[1]} #${t.number} ${t.title}`;
   yield* title(name);
   const RULES = rules(t);
   const url = `https://github.com/${t.repository}/issues/${t.number}`;
   const branch = `task/issue-${t.number}`;
+  // With a gate, main receives exactly the checked commit, so the branch has to sit on top of main.
+  const UPDATE = t.gate ? "rebase your branch onto origin/main locally" : "merge origin/main into your branch locally";
 
   // A stopped earlier run may have published work. Continue from it, because GitHub refuses a push that drops it.
   const earlier = yield* step("earlier-work", { returns: Schema.String, retry: { times: 3, schedule: Schedule.spaced("20 seconds") } }, Effect.gen(function* () {
@@ -82,7 +85,7 @@ const ticket = workflow("ticket", { version: 7, payload: Ticket, returns: Schema
     project: t.project, title: `Build #${t.number} ${t.title}`, runtimeMode: "full-access",
     model: { instanceId: "claudeAgent", model: t.setup.model, options: [{ id: "effort", value: t.setup.effort }] },
     workspace: { type: "worktree", baseRef: earlier ? `origin/${branch}` : "origin/main", startFromOrigin: true },
-    brief: `Implement ${url} (read it with gh).${earlier ? " Your worktree starts with the work of an earlier, stopped run. Merge origin/main into it locally first, then keep, change or undo that work so the result follows the plan." : ""}\n\nPlan:\n${t.plan}\n\n${RULES}`, returns: Built, timeout: "2 hours",
+    brief: `Implement ${url} (read it with gh).${earlier ? " Your worktree starts with the work of an earlier, stopped run. First ${UPDATE}, then keep, change or undo that work so the result follows the plan." : ""}\n\nPlan:\n${t.plan}\n\n${RULES}`, returns: Built, timeout: "2 hours",
   }));
   const { folder, summary } = built.value;
   const rework = (step: string, brief: string) => within("builders", { limit: 2 }, agent(step, {
@@ -104,26 +107,69 @@ Report only real problems (the issue is not met, or a person would hit it in nor
       `Make the smallest change that resolves these review findings. If one is wrong, leave the code as it is and say so.\n- ${review.value.findings.join("\n- ")}`);
   }
 
+  const publish = (round: number) => step(`publish-${round}`, { returns: Schema.String, retry: { times: 3, schedule: Schedule.spaced("20 seconds") } }, Effect.gen(function* () {
+    // The agent reports the folder. Publish only from a separate worktree of this repository, never from the main checkout.
+    const [own, shared] = (yield* run(folder, "git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")).split("\n");
+    if (own === shared || shared !== `${t.project}/.git`) yield* Effect.fail(new Error(`not a worktree of ${t.project}: ${folder}`));
+    yield* run(folder, "git", "add", "-A");
+    if (yield* run(folder, "git", "status", "--porcelain")) yield* run(folder, "git", "commit", "-m", `${t.title} (#${t.number})`);
+    // GitHub's checks should see the change together with the current main. A conflict is repaired below.
+    yield* run(folder, "git", "fetch", "--quiet", "origin");
+    const update = t.gate ? "rebase" : "merge";
+    yield* run(folder, "git", update, ...(t.gate ? [] : ["--no-edit"]), "origin/main").pipe(Effect.catch(() => run(folder, "git", update, "--abort")));
+    if (t.beforePush) yield* run(folder, "sh", "-c", t.beforePush);
+    yield* run(folder, "git", "push", ...(t.gate ? ["--force-with-lease"] : []), "origin", `HEAD:refs/heads/${branch}`);
+    const open = yield* run(folder, "gh", "pr", "list", "-R", t.repository, "--head", branch, "--json", "url", "--jq", ".[0].url // empty");
+    return open || (yield* run(folder, "gh", "pr", "create", "-R", t.repository, "--base", "main", "--head", branch,
+      "--title", t.title, "--body", `${summary}\n\nCloses #${t.number}`));
+  }));
+
+  let repairs = 0;
+  const repair = Effect.fn(function* (pr: string, problem: string) {
+    if (++repairs > 1) {
+      const answer = yield* ask(`stuck-${repairs}`, { title: `${name}: the checks fail or it conflicts with main, also after a repair. Try again?`,
+        choices: ["Try again", "Stop this ticket"], links: [{ label: "Pull request", url: pr }] });
+      if (Option.isNone(answer) || answer.value.choice !== "Try again") return yield* stop("the checks fail or it conflicts with main");
+    }
+    yield* rework(`repair-${repairs}`, `${problem} Find the cause and fix it. For a conflict, ${UPDATE}.`);
+  });
+
+  for (let round = 1; t.gate; round++) {
+    const gate = t.gate;
+    // Hold the place from the update to the merge, so no other ticket of this repository moves main during the checks.
+    const { pr, failed, refused } = yield* within(`merge-${t.repository}`, { limit: 1 }, Effect.gen(function* () {
+      const pr = yield* publish(round);
+      const checked = yield* step.try(`gate-${round}`, { returns: Schema.String }, Effect.gen(function* () {
+        yield* run(folder, "git", "merge-base", "--is-ancestor", "origin/main", "HEAD").pipe(
+          Effect.catch(() => Effect.fail(new Error("the branch conflicts with origin/main"))));
+        yield* run(folder, "sh", "-c", gate);
+        return yield* run(folder, "git", "rev-parse", "HEAD");
+      }));
+      if (checked.outcome === "failed") return { pr, failed: checked.reason, refused: "" };
+      const refused = yield* step(`merge-${round}`, { returns: Schema.String }, run(folder, "git", "push", "origin", `${checked.value}:refs/heads/main`).pipe(
+        Effect.as(""),
+        Effect.catch((error: Error) => run(folder, "git", "fetch", "--quiet", "origin").pipe(
+          Effect.andThen(run(folder, "git", "merge-base", "--is-ancestor", "origin/main", checked.value)),
+          Effect.as(error.message),
+          Effect.catch(() => Effect.succeed("behind"))))));
+      return { pr, failed: "", refused };
+    }));
+    if (failed) { yield* repair(pr, `The checks for ${pr} failed: ${failed}\nIf the failure has nothing to do with this ticket, leave the code as it is and say so.`); continue; }
+    if (refused === "behind") continue; // somebody else changed main: check again on top of it
+    if (refused) {
+      const answer = yield* ask(`stuck-${100 + round}`, { title: `${name}: the checks passed, but GitHub refused the merge: ${refused}. Try again?`,
+        choices: ["Try again", "Stop this ticket"], links: [{ label: "Pull request", url: pr }] });
+      if (Option.isNone(answer) || answer.value.choice !== "Try again") return yield* stop(`not merged: ${pr}`);
+      continue;
+    }
+    return `#${t.number} merged: ${summary}${note}`;
+  }
+
   let looks = 0;
   let joins = 0;
   let refused = "";
-  let repairs = 0;
   for (let round = 1; ; round++) {
-    const pr = yield* step(`publish-${round}`, { returns: Schema.String, retry: { times: 3, schedule: Schedule.spaced("20 seconds") } }, Effect.gen(function* () {
-      // The agent reports the folder. Publish only from a separate worktree of this repository, never from the main checkout.
-      const [own, shared] = (yield* run(folder, "git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")).split("\n");
-      if (own === shared || shared !== `${t.project}/.git`) yield* Effect.fail(new Error(`not a worktree of ${t.project}: ${folder}`));
-      yield* run(folder, "git", "add", "-A");
-      if (yield* run(folder, "git", "status", "--porcelain")) yield* run(folder, "git", "commit", "-m", `${t.title} (#${t.number})`);
-      // GitHub's checks should see the change together with the current main. A conflict is repaired below.
-      yield* run(folder, "git", "fetch", "--quiet", "origin");
-      yield* run(folder, "git", "merge", "--no-edit", "origin/main").pipe(Effect.catch(() => run(folder, "git", "merge", "--abort")));
-      if (t.beforePush) yield* run(folder, "sh", "-c", t.beforePush);
-      yield* run(folder, "git", "push", "origin", `HEAD:refs/heads/${branch}`);
-      const open = yield* run(folder, "gh", "pr", "list", "-R", t.repository, "--head", branch, "--json", "url", "--jq", ".[0].url // empty");
-      return open || (yield* run(folder, "gh", "pr", "create", "-R", t.repository, "--base", "main", "--head", branch,
-        "--title", t.title, "--body", `${summary}\n\nCloses #${t.number}`));
-    }));
+    const pr = yield* publish(round);
     yield* sleep(`checks-start-${round}`, "1 minute"); // GitHub needs a moment to register its checks
     const checks = yield* pullRequests.wait(`checks-${round}`, { project: t.project, url: pr }, { until: "checks", timeout: "1 hour" });
     const ready = Option.isSome(checks) && (checks.value.state !== "open" || checks.value.checks === "passing");
@@ -165,12 +211,7 @@ Report only real problems (the issue is not met, or a person would hit it in nor
       if (Option.isSome(end) && end.value.state === "closed") return yield* stop(`closed without merging: ${pr}`);
     }
     if (behind) continue;
-    if (++repairs > 1) {
-      const answer = yield* ask(`stuck-${repairs}`, { title: `${name}: GitHub's checks fail or it conflicts with main, also after a repair. Try again?`,
-        choices: ["Try again", "Stop this ticket"], links: [{ label: "Pull request", url: pr }] });
-      if (Option.isNone(answer) || answer.value.choice !== "Try again") return yield* stop("GitHub's checks fail or it conflicts with main");
-    }
-    yield* rework(`repair-${repairs}`, `GitHub's checks on ${pr} fail or did not finish, or the branch conflicts with main. Find the cause with gh and fix it. For a conflict, merge origin/main into your branch locally.`);
+    yield* repair(pr, `GitHub's checks on ${pr} fail or did not finish, or the branch conflicts with main. Use gh to see them.`);
   }
 }));
 
@@ -184,19 +225,19 @@ const Plan = Schema.Struct({
 const Picked = Schema.Struct({ problems: Schema.Array(Schema.String),
   found: Schema.NullOr(Schema.Struct({ ...projectFields, issues: Schema.Array(Issue) })) });
 
-workflow("batch", { version: 5, payload: Tick, triggers: [every("5 minutes")] }, Effect.fn(function* () {
+workflow("batch", { version: 6, payload: Tick, triggers: [every("5 minutes")] }, Effect.fn(function* () {
   // One project per batch. A second project with labeled issues gets its own batch five minutes later.
   const { found, problems } = yield* step("pick", { returns: Picked }, Effect.gen(function* () {
     const problems: string[] = [];
     const listed = yield* Effect.tryPromise({
-      try: async () => JSON.parse(await readFile(PROJECTS, "utf8")) as { project: string; check: string; beforePush?: string }[],
+      try: async () => JSON.parse(await readFile(PROJECTS, "utf8")) as { project: string; check: string; beforePush?: string; gate?: string }[],
       catch: (error: Error) => new Error(`${PROJECTS}: ${error.message}`),
     }).pipe(Effect.catch((error: Error) => { problems.push(error.message); return Effect.succeed([]); }));
-    for (const { project, check, beforePush = null } of listed) {
+    for (const { project, check, beforePush = null, gate = null } of listed) {
       if (!project || !check) { problems.push(`${PROJECTS}: every entry needs "project" and "check"`); continue; }
       const labeled = yield* issues.list({ project, labels: ["next"] }).pipe(
         Effect.catch((error: Error) => { problems.push(`${project}: ${error.message}`); return Effect.succeed([]); }));
-      if (labeled.length > 0) return { problems, found: { project, check, beforePush, issues: labeled } };
+      if (labeled.length > 0) return { problems, found: { project, check, beforePush, gate, issues: labeled } };
     }
     return { problems, found: null };
   }));
