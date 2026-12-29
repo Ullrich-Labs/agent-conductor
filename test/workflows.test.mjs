@@ -30,7 +30,8 @@ test("both workflow files load and register their workflows", async (t) => {
       return body;
     },
     skip: function* (message) { return yield message; },
-    step: function* (name, options, effect) { return yield { name, effect }; },
+    step: Object.assign(function* (name, options, effect) { return yield { name, effect }; },
+      { try: function* (name, options, effect) { return yield { name, effect }; } }),
     title: function* (title) { yield title; },
     stop: function* (reason) { return yield { stopped: reason }; },
     sleep: function* (name) { return yield { name }; },
@@ -62,7 +63,7 @@ test("both workflow files load and register their workflows", async (t) => {
     function dispatch(numbers) {
       const run = batch();
       assert.equal(run.next().value.name, "pick");
-      run.next({ problems: [], found: { project: "/tasks", check: "make check", beforePush: null,
+      run.next({ problems: [], found: { project: "/tasks", check: "make check", beforePush: null, gate: null,
         issues: numbers.map((number) => ({ url: `https://github.com/example/tasks/issues/${number}` })) } });
       assert.equal(run.next().value.name, "take");
       const planner = run.next().value;
@@ -131,16 +132,16 @@ test("both workflow files load and register their workflows", async (t) => {
     assert.equal(picking.next([{ project: "/no-check" }, { project: "/idle", check: "x" }, { project: "/busy", check: "make check" }]).value.project, "/idle");
     assert.equal(picking.next([]).value.project, "/busy");
     const { found, problems } = picking.next([{ url: "https://github.com/example/busy/issues/1" }]).value;
-    assert.deepEqual([found.project, found.check, found.beforePush], ["/busy", "make check", null]);
+    assert.deepEqual([found.project, found.check, found.beforePush, found.gate], ["/busy", "make check", null, null]);
     assert.equal(problems.length, 1);
     assert.match(run.next({ found: null, problems: ["/gone: no such folder"] }).value.stopped, /no such folder/);
   });
 
   await t.test("merges with and without a merge queue, and only with the current main", () => {
     // Runs a small ticket. The answers are what GitHub reports at each step.
-    function steps(answers) {
+    function steps(answers, project = {}) {
       const run = ticket({ number: 1, title: "Example", plan: "", risky: false, size: "small", repository: "example/tasks",
-        project: "/tasks", check: "make check", beforePush: null, setup: { model: "m", effort: "e" } });
+        project: "/tasks", check: "make check", beforePush: null, setup: { model: "m", effort: "e" }, ...project });
       const seen = [];
       for (let result = run.next(); !result.done;) {
         const { name, stopped } = result.value;
@@ -149,7 +150,7 @@ test("both workflow files load and register their workflows", async (t) => {
         const [, answer] = answers.find(([prefix]) => name?.startsWith(prefix)) ?? [];
         result = run.next(Array.isArray(answer) ? answer.shift() : answer ?? { value: { folder: "/worktree", summary: "Done" }, thread: "builder" });
       }
-      return seen.filter((name) => /^(publish|merge-|repair|stuck)/.test(name));
+      return seen.filter((name) => /^(publish|gate|merge-|repair|stuck)/.test(name));
     }
     const checks = (state) => ["checks-", { value: { state: "open", checks: state } }];
     const merged = ["merged-", { value: { state: "merged" } }];
@@ -162,5 +163,16 @@ test("both workflow files load and register their workflows", async (t) => {
     assert.deepEqual(steps([checks("passing"), ["queue-", ["conflict", "direct id SQUASH"]], accepted, merged]),
       ["publish-1", "repair-1", "publish-2", "merge-2"]);
     assert.match(steps([checks("none"), ["queue-", "direct id SQUASH"]]).at(-1), /ran no checks/);
+
+    // A project with its own gate: no GitHub checks, and only the checked commit reaches main.
+    const own = { gate: "make gate" };
+    const passed = { outcome: "done", value: "commit" };
+    const failed = { outcome: "failed", reason: "a test failed" };
+    assert.deepEqual(steps([["gate-", passed], accepted], own), ["publish-1", "gate-1", "merge-1"]);
+    assert.deepEqual(steps([["gate-", passed], ["merge-", ["behind", ""]]], own),
+      ["publish-1", "gate-1", "merge-1", "publish-2", "gate-2", "merge-2"]);
+    assert.deepEqual(steps([["gate-", [failed, passed]], accepted], own), ["publish-1", "gate-1", "repair-1", "publish-2", "gate-2", "merge-2"]);
+    assert.match(steps([["gate-", failed], ["stuck-", null]], own).at(-1), /checks fail/);
+    assert.match(steps([["gate-", passed], ["merge-", "protected"], ["stuck-", null]], own).at(-1), /not merged/);
   });
 });

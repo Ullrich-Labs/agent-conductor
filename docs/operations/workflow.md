@@ -31,7 +31,7 @@ New or existing, a project needs:
 
 - A GitHub repository with the default branch `main`.
 - One command that runs all checks, and GitHub Actions that run it on every pull request. Without checks on GitHub,
-  the workflow opens the pull request and stops.
+  the workflow opens the pull request and stops, unless the project has [its own gate](#checks-on-your-own-machine).
 - An `AGENTS.md` that tells an agent what it cannot see in the code.
 - The issue label `next`. Turn on **Automatically delete head branches** in the repository settings, because a
   ticket started again continues from a branch that is left over.
@@ -51,6 +51,24 @@ there is nothing to restart. The list is private: keep it out of this repository
 public repository. If a project cannot be read, `t3 workflow list` shows a stopped batch with the reason and the
 other projects continue. For the usage page, see [agent usage](agent-usage.md).
 
+### Checks on your own machine
+
+Add `gate` when a project's checks run on your own machine and not on GitHub:
+
+```json
+{ "project": "/absolute/path/to/clone", "check": "make quick-check", "gate": "make gate" }
+```
+
+The workflow puts the ticket on top of the current `main`, pushes its branch, opens the pull request and runs `gate` in
+the worktree of the ticket. The command checks the pushed commit (`HEAD`), exits with 0 only when everything passed, and
+prints the reason for a failure last. It may run for a long time, and it has to cope with being started again after a
+restart of the server.
+
+When it passes, the workflow pushes exactly that commit to `main`, without force. One ticket per repository is checked
+and merged at a time. If the command also reports a commit status to GitHub, require that status on `main`. Then
+GitHub refuses a commit that was not checked. The workflow updates a ticket branch with a rebase and a forced push, so
+do not add commits to it yourself.
+
 Start with one small ticket before you label several.
 
 ## Use
@@ -59,7 +77,7 @@ Start with one small ticket before you label several.
 - A paused run keeps its finished steps. Fix the cause, then run `t3 workflow resume <run>`.
 - Risky and large tickets get one review by a model from another family than the builder. If that review fails, for
   example because its plan is used up, a fresh Claude agent reviews instead.
-- Changes merge through the GitHub merge queue if the project has one, otherwise directly with the repository's
+- Changes merge through the project's `gate` or the GitHub merge queue if it has one, otherwise directly with the repository's
   default merge method once the checks passed together with the current `main`. The workflow repairs a conflict with
   `main`, tries again when a check fails in the queue, and asks after three tries. A ticket started again continues from its unmerged branch.
 - For a bug caused by an earlier ticket, use the label `bug` and add a line `Caused by #<number>`. The usage page
