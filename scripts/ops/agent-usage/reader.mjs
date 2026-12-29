@@ -33,6 +33,9 @@ function guessRole(stepNames, title) {
   const roles = new Set((stepNames ?? "").split("\n").map((name) =>
     name === "review-fixes" || /^repair-\d+$/.test(name) ? "build" : roleFrom(name)).filter(Boolean));
   if (roles.size > 1) return "other";
+  // A ticket agent on a helper server has no workflow step there, but its title starts with its job.
+  const [, job] = /^(Build|Review) #\d/.exec(title ?? "") ?? [];
+  if (!roles.size && job) return job.toLowerCase();
   return roles.values().next().value ?? (title === null ? null : roleFrom(title) ?? "other");
 }
 

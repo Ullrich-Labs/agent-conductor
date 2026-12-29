@@ -2,10 +2,10 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { promisify } from "node:util";
 
-const { workflow, agent, ask, step, stop, skip, sleep, title, within, invoke, issues, pullRequests, every, Tick, Issue } = T3;
+const { workflow, agent, ask, step, stop, skip, sleep, title, within, invoke, store, issues, pullRequests, every, Tick, Issue } = T3;
 
 // The projects to serve. The list stays outside this public repository, see docs/operations/workflow.md.
 const PROJECTS = `${homedir()}/.config/ticket-workflow/projects.json`;
@@ -13,6 +13,8 @@ const BUILDERS = [
   { model: "claude-opus-5-6", effort: "high" },
   { model: "claude-opus-5-6", effort: "medium" },
 ];
+// Tickets in progress on this server before the project's helper gets one, and the most the helper gets.
+const TICKETS_PER_SERVER = 2;
 const PLANNER = { instanceId: "claudeAgent", model: "claude-opus-5-6", options: [{ id: "effort", value: "medium" }] };
 // Another model family than the builder, because it notices other mistakes. Reviews fit the small OpenAI plan.
 const REVIEWER = { instanceId: "codex", model: "gpt-6.3-astra", options: [{ id: "reasoningEffort", value: "medium" }, { id: "serviceTier", value: "default" }] };
@@ -35,11 +37,19 @@ const run = (cwd: string, command: string, ...args: string[]) => Effect.tryPromi
   catch: (error: Error & { stderr?: string }) => new Error(`${command} ${args[0]}: ${String(error.stderr || error.message).slice(-800)}`),
 });
 
+const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
+// A login shell, because gh and node are often only on its PATH.
+const runOver = (ssh: string, cwd: string, command: string, ...args: string[]) => run(homedir(), "ssh",
+  "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "--", ssh,
+  `bash -lc ${quote(`cd ${quote(cwd)} && ${[command, ...args].map(quote).join(" ")}`)}`);
+
 const plannedFields = { number: Schema.Number, title: Schema.String, plan: Schema.String, risky: Schema.Boolean,
   type: Schema.Literals(["bug", "feature", "refactor", "docs", "test", "chore"]), size: Schema.Literals(["small", "medium", "large"]) };
 // project is the folder of the clone, check runs all checks, and beforePush must pass before anything is published.
 // gate checks a pushed commit, for a project whose checks do not run on GitHub.
-const projectFields = { project: Schema.String, check: Schema.String, beforePush: Schema.NullOr(Schema.String), gate: Schema.NullOr(Schema.String) };
+// helper is a second server for the project: its T3 Code environment, SSH name, clone, checks and the clean-up after a merge.
+const Helper = Schema.Struct({ environment: Schema.String, ssh: Schema.String, project: Schema.String, check: Schema.String, cleanup: Schema.NullOr(Schema.String) });
+const projectFields = { helper: Schema.NullOr(Helper), project: Schema.String, check: Schema.String, beforePush: Schema.NullOr(Schema.String), gate: Schema.NullOr(Schema.String) };
 const Ticket = Schema.Struct({ ...plannedFields, ...projectFields, repository: Schema.String, compared: Schema.Boolean,
   setup: Schema.Struct({ model: Schema.String, effort: Schema.String, roster: Schema.Array(Schema.String) }) });
 const Built = Schema.Struct({ folder: Schema.String, summary: Schema.String });
@@ -66,10 +76,12 @@ const JOIN_QUEUE = `mutation($id: ID!, $commit: GitObjectID!) {
 const MERGE = `mutation($id: ID!, $commit: GitObjectID!, $method: PullRequestMergeMethod!) {
   mergePullRequest(input: { pullRequestId: $id, expectedHeadOid: $commit, mergeMethod: $method }) { clientMutationId } }`;
 
-const ticket = workflow("ticket", { version: 8, payload: Ticket, returns: Schema.String }, Effect.fn(function* (t) {
+const serverOf = (run: string) => store.entry(`ticket-server/${run}`, Schema.String);
+
+const ticket = workflow("ticket", { version: 9, payload: Ticket, returns: Schema.String,
+  onEnd: (_: unknown, end: { id: string }) => serverOf(end.id).delete }, Effect.fn(function* (t, self) {
   const name = `${t.repository.split("/")[1]} #${t.number} ${t.title}`;
   yield* title(name);
-  const RULES = rules(t);
   const url = `https://github.com/${t.repository}/issues/${t.number}`;
   const branch = `task/issue-${t.number}`;
   // With a gate, main receives exactly the checked commit, so the branch has to sit on top of main.
@@ -81,20 +93,44 @@ const ticket = workflow("ticket", { version: 8, payload: Ticket, returns: Schema
     return yield* run(t.project, "git", "branch", "--remotes", "--no-merged", "origin/main", "--list", `origin/${branch}`);
   }));
 
-  const built = yield* within("builders", { limit: 2 }, agent("build", {
-    project: t.project, title: `Build #${t.number} ${t.title}`, runtimeMode: "full-access",
+  // Chosen now and not while planning, because only now it is known what is busy.
+  const helped = yield* step("server", { returns: Schema.Boolean }, Effect.gen(function* () {
+    const reachable = t.helper !== null && (yield* runOver(t.helper.ssh, t.helper.project, "git", "fetch", "--quiet", "--prune", "origin").pipe(
+      Effect.as(true), Effect.catch(() => Effect.succeed(false))));
+    return yield* store.transaction(Effect.gen(function* () {
+      const others = (yield* store.entries("ticket-server/", Schema.String)).filter(({ key }) => !key.endsWith(self.id));
+      const free = (server: string) => others.filter(({ value }) => value === server).length < TICKETS_PER_SERVER;
+      const server = reachable && !free("main") && free("helper") ? "helper" : "main";
+      yield* serverOf(self.id).set(server);
+      return server === "helper";
+    }));
+  }));
+
+  type Place = typeof t.helper;
+  const at = (place: Place) => place ? { environment: place.environment, project: place.project } : { project: t.project };
+  const rulesAt = (place: Place) => rules({ check: (place ?? t).check, beforePush: t.beforePush });
+  const build = (place: Place) => ({
+    ...at(place), title: `Build #${t.number} ${t.title}`, runtimeMode: "full-access",
     model: { instanceId: "claudeAgent", model: t.setup.model, options: [{ id: "effort", value: t.setup.effort }] },
     workspace: { type: "worktree", baseRef: earlier ? `origin/${branch}` : "origin/main", startFromOrigin: true },
-    brief: `Implement ${url} (read it with gh).${earlier ? " Your worktree starts with the work of an earlier, stopped run. First ${UPDATE}, then keep, change or undo that work so the result follows the plan." : ""}\n\nPlan:\n${t.plan}\n\n${RULES}`, returns: Built, timeout: "2 hours",
-  }));
+    brief: `Implement ${url} (read it with gh).${earlier ? ` Your worktree starts with the work of an earlier, stopped run. First ${UPDATE}, then keep, change or undo that work so the result follows the plan.` : ""}\n\nPlan:\n${t.plan}\n\n${rulesAt(place)}`, returns: Built, timeout: "2 hours",
+  });
+  if (helped) yield* title(`${name} (on the helper)`);
+  const away = helped ? yield* agent.try("build-on-helper", build(t.helper)) : null;
+  const helper = away?.outcome === "done" ? t.helper : null;
+  if (helped && !helper) yield* title(name);
+  const here = <A>(work: A) => helper ? work : within("builders", { limit: TICKETS_PER_SERVER }, work);
+  const built = away?.outcome === "done" ? away : yield* here(agent("build", build(null)));
   const { folder, summary } = built.value;
-  const rework = (step: string, brief: string) => within("builders", { limit: 2 }, agent(step, {
-    thread: built.thread, brief: `${brief}\n\n${RULES}`, returns: Built, timeout: "2 hours" }));
+  // Everything after the build works on this folder, on the server that holds it.
+  const inFolder = (command: string, ...args: string[]) => helper ? runOver(helper.ssh, folder, command, ...args) : run(folder, command, ...args);
+  const rework = (step: string, brief: string) => here(agent(step, {
+    thread: built.thread, brief: `${brief}\n\n${rulesAt(helper)}`, returns: Built, timeout: "2 hours" }));
 
   let note = "";
   if (t.risky || t.size === "large") {
     const reviewBy = (model: typeof PLANNER) => ({
-      project: t.project, title: `Review #${t.number}`, model, runtimeMode: "full-access", timeout: "1 hour",
+      ...at(helper), title: `Review #${t.number}`, model, runtimeMode: "full-access", timeout: "1 hour",
       brief: `Review the change in ${folder} for ${url}: everything that differs from its merge base with origin/main, committed or not. Do not change any file.
 Report only real problems (the issue is not met, or a person would hit it in normal use: say who and how), failures in normal use that are not handled, and code that breaks rule 3 below. Leave out style, small differences in size, theoretical cases and problems only a synthetic test could trigger. An empty list is a good result.\n\n${DESIGN}`,
       returns: Schema.Struct({ findings: Schema.Array(Schema.String) }),
@@ -109,20 +145,34 @@ Report only real problems (the issue is not met, or a person would hit it in nor
 
   const publish = (round: number) => step(`publish-${round}`, { returns: Schema.String, retry: { times: 3, schedule: Schedule.spaced("20 seconds") } }, Effect.gen(function* () {
     // The agent reports the folder. Publish only from a separate worktree of this repository, never from the main checkout.
-    const [own, shared] = (yield* run(folder, "git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")).split("\n");
-    if (own === shared || shared !== `${t.project}/.git`) yield* Effect.fail(new Error(`not a worktree of ${t.project}: ${folder}`));
-    yield* run(folder, "git", "add", "-A");
-    if (yield* run(folder, "git", "status", "--porcelain")) yield* run(folder, "git", "commit", "-m", `${t.title} (#${t.number})`);
+    const [own, shared] = (yield* inFolder("git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")).split("\n");
+    if (own === shared || shared !== `${(helper ?? t).project}/.git`) yield* Effect.fail(new Error(`not a worktree of ${(helper ?? t).project}: ${folder}`));
+    yield* inFolder("git", "add", "-A");
+    if (yield* inFolder("git", "status", "--porcelain")) yield* inFolder("git", "commit", "-m", `${t.title} (#${t.number})`);
     // GitHub's checks should see the change together with the current main. A conflict is repaired below.
-    yield* run(folder, "git", "fetch", "--quiet", "origin");
+    yield* inFolder("git", "fetch", "--quiet", "origin");
     const update = t.gate ? "rebase" : "merge";
-    yield* run(folder, "git", update, ...(t.gate ? [] : ["--no-edit"]), "origin/main").pipe(Effect.catch(() => run(folder, "git", update, "--abort")));
-    if (t.beforePush) yield* run(folder, "sh", "-c", t.beforePush);
-    yield* run(folder, "git", "push", ...(t.gate ? ["--force-with-lease"] : []), "origin", `HEAD:refs/heads/${branch}`);
-    const open = yield* run(folder, "gh", "pr", "list", "-R", t.repository, "--head", branch, "--json", "url", "--jq", ".[0].url // empty");
-    return open || (yield* run(folder, "gh", "pr", "create", "-R", t.repository, "--base", "main", "--head", branch,
+    yield* inFolder("git", update, ...(t.gate ? [] : ["--no-edit"]), "origin/main").pipe(Effect.catch(() => inFolder("git", update, "--abort")));
+    if (t.beforePush) yield* inFolder("sh", "-c", t.beforePush);
+    yield* inFolder("git", "push", ...(t.gate ? ["--force-with-lease"] : []), "origin", `HEAD:refs/heads/${branch}`);
+    const open = yield* inFolder("gh", "pr", "list", "-R", t.repository, "--head", branch, "--json", "url", "--jq", ".[0].url // empty");
+    return open || (yield* inFolder("gh", "pr", "create", "-R", t.repository, "--base", "main", "--head", branch,
       "--title", t.title, "--body", `${summary}\n\nCloses #${t.number}`));
   }));
+
+  // The gate belongs to this server, so a ticket built on the helper gets a temporary worktree here for it.
+  const gateHere = Effect.fn(function* (gate: string, commit: string) {
+    const copy = `${tmpdir()}/gate-${t.number}-${commit.slice(0, 12)}`;
+    const drop = run(t.project, "git", "worktree", "remove", "--force", copy).pipe(Effect.catch(() => Effect.succeed("")));
+    yield* run(t.project, "git", "fetch", "--quiet", "origin");
+    yield* drop; // left over when the server restarted during the gate
+    yield* run(t.project, "git", "worktree", "add", "--quiet", "--force", "--detach", copy, commit);
+    yield* run(copy, "sh", "-c", gate).pipe(Effect.ensuring(drop));
+  });
+  const merged = Effect.fn(function* () {
+    if (helper?.cleanup) yield* step.try("cleanup", { returns: Schema.String }, inFolder("sh", "-c", helper.cleanup));
+    return `#${t.number} merged: ${summary}${note}`;
+  });
 
   let repairs = 0;
   const repair = Effect.fn(function* (pr: string, problem: string) {
@@ -140,16 +190,17 @@ Report only real problems (the issue is not met, or a person would hit it in nor
     const { pr, failed, refused } = yield* within(`merge-${t.repository}`, { limit: 1 }, Effect.gen(function* () {
       const pr = yield* publish(round);
       const checked = yield* step.try(`gate-${round}`, { returns: Schema.String }, Effect.gen(function* () {
-        yield* run(folder, "git", "merge-base", "--is-ancestor", "origin/main", "HEAD").pipe(
+        yield* inFolder("git", "merge-base", "--is-ancestor", "origin/main", "HEAD").pipe(
           Effect.catch(() => Effect.fail(new Error("the branch conflicts with origin/main"))));
-        yield* run(folder, "sh", "-c", gate);
-        return yield* run(folder, "git", "rev-parse", "HEAD");
+        const commit = yield* inFolder("git", "rev-parse", "HEAD");
+        yield* helper ? gateHere(gate, commit) : run(folder, "sh", "-c", gate);
+        return commit;
       }));
       if (checked.outcome === "failed") return { pr, failed: checked.reason, refused: "" };
-      const refused = yield* step(`merge-${round}`, { returns: Schema.String }, run(folder, "git", "push", "origin", `${checked.value}:refs/heads/main`).pipe(
+      const refused = yield* step(`merge-${round}`, { returns: Schema.String }, inFolder("git", "push", "origin", `${checked.value}:refs/heads/main`).pipe(
         Effect.as(""),
-        Effect.catch((error: Error) => run(folder, "git", "fetch", "--quiet", "origin").pipe(
-          Effect.andThen(run(folder, "git", "merge-base", "--is-ancestor", "origin/main", checked.value)),
+        Effect.catch((error: Error) => inFolder("git", "fetch", "--quiet", "origin").pipe(
+          Effect.andThen(inFolder("git", "merge-base", "--is-ancestor", "origin/main", checked.value)),
           Effect.as(error.message),
           Effect.catch(() => Effect.succeed("behind"))))));
       return { pr, failed: "", refused };
@@ -162,7 +213,7 @@ Report only real problems (the issue is not met, or a person would hit it in nor
       if (Option.isNone(answer) || answer.value.choice !== "Try again") return yield* stop(`not merged: ${pr}`);
       continue;
     }
-    return `#${t.number} merged: ${summary}${note}`;
+    return yield* merged();
   }
 
   let looks = 0;
@@ -191,13 +242,13 @@ Report only real problems (the issue is not met, or a person would hit it in nor
         const [kind, id, method] = place.split(" ");
         // One at a time for each repository: a ticket that merges first puts the others behind main.
         refused = yield* within(`merge-${t.repository}`, { limit: 1 }, step(`merge-${looks}`, { returns: Schema.String }, Effect.gen(function* () {
-          const commit = yield* run(folder, "git", "rev-parse", "HEAD"); // GitHub refuses if somebody pushed after the checks
+          const commit = yield* inFolder("git", "rev-parse", "HEAD"); // GitHub refuses if somebody pushed after the checks
           if (kind === "direct") { // without a merge queue nothing else tests the change together with the current main
-            const behindBy = yield* run(folder, "gh", "api", `repos/${t.repository}/compare/main...${commit}`, "--jq", ".behind_by");
+            const behindBy = yield* inFolder("gh", "api", `repos/${t.repository}/compare/main...${commit}`, "--jq", ".behind_by");
             if (behindBy !== "0") return "behind";
           }
           // "gh pr merge" needs auto-merge to join a queue, so use the API.
-          yield* run(folder, "gh", "api", "graphql", "-f", `id=${id}`, "-f", `commit=${commit}`,
+          yield* inFolder("gh", "api", "graphql", "-f", `id=${id}`, "-f", `commit=${commit}`,
             ...(kind === "queue" ? ["-f", `query=${JOIN_QUEUE}`] : ["-f", `method=${method}`, "-f", `query=${MERGE}`]));
           return "";
         }).pipe(Effect.catch((error: Error) => Effect.succeed(error.message)))));
@@ -207,7 +258,7 @@ Report only real problems (the issue is not met, or a person would hit it in nor
         if (refused) { yield* sleep(`refused-${joins}`, "1 minute"); continue; } // look again: it may be a conflict
       }
       const end = yield* pullRequests.wait(`merged-${looks}`, { project: t.project, url: pr }, { until: "merged", timeout: "15 minutes" });
-      if (Option.isSome(end) && end.value.state === "merged") return `#${t.number} merged: ${summary}${note}`;
+      if (Option.isSome(end) && end.value.state === "merged") return yield* merged();
       if (Option.isSome(end) && end.value.state === "closed") return yield* stop(`closed without merging: ${pr}`);
     }
     if (behind) continue;
@@ -225,19 +276,22 @@ const Plan = Schema.Struct({
 const Picked = Schema.Struct({ problems: Schema.Array(Schema.String),
   found: Schema.NullOr(Schema.Struct({ ...projectFields, issues: Schema.Array(Issue) })) });
 
-workflow("batch", { version: 6, payload: Tick, triggers: [every("5 minutes")] }, Effect.fn(function* () {
+workflow("batch", { version: 7, payload: Tick, triggers: [every("5 minutes")] }, Effect.fn(function* () {
   // One project per batch. A second project with labeled issues gets its own batch five minutes later.
   const { found, problems } = yield* step("pick", { returns: Picked }, Effect.gen(function* () {
     const problems: string[] = [];
     const listed = yield* Effect.tryPromise({
-      try: async () => JSON.parse(await readFile(PROJECTS, "utf8")) as { project: string; check: string; beforePush?: string; gate?: string }[],
+      try: async () => JSON.parse(await readFile(PROJECTS, "utf8")) as { project: string; check: string; beforePush?: string; gate?: string; helper?: Record<string, string> }[],
       catch: (error: Error) => new Error(`${PROJECTS}: ${error.message}`),
     }).pipe(Effect.catch((error: Error) => { problems.push(error.message); return Effect.succeed([]); }));
-    for (const { project, check, beforePush = null, gate = null } of listed) {
+    for (const { project, check, beforePush = null, gate = null, helper: second } of listed) {
       if (!project || !check) { problems.push(`${PROJECTS}: every entry needs "project" and "check"`); continue; }
+      const usable = !second || ["environment", "ssh", "project", "check"].every((field) => second[field]);
+      if (!usable) problems.push(`${project}: "helper" needs "environment", "ssh", "project" and "check"`);
+      const helper = second && usable ? { cleanup: null, ...second } : null;
       const labeled = yield* issues.list({ project, labels: ["next"] }).pipe(
         Effect.catch((error: Error) => { problems.push(`${project}: ${error.message}`); return Effect.succeed([]); }));
-      if (labeled.length > 0) return { problems, found: { project, check, beforePush, gate, issues: labeled } };
+      if (labeled.length > 0) return { problems, found: { project, check, beforePush, gate, helper, issues: labeled } };
     }
     return { problems, found: null };
   }));

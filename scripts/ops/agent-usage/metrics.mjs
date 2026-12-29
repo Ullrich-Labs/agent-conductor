@@ -26,6 +26,13 @@ export function groupBy(items, getKey) {
 
 export const key = (...parts) => JSON.stringify(parts);
 
+// A ticket's agents can run on another server than its workflow, so look there when its own server has no such thread.
+export function turnsOfThread(turns) {
+  const own = groupBy(turns, ({ server, thread_id }) => key(server, thread_id));
+  const anywhere = groupBy(turns, ({ thread_id }) => thread_id);
+  return ({ server, thread_id }) => own.get(key(server, thread_id)) ?? anywhere.get(thread_id);
+}
+
 export const ticketKey = ({ number, repository, server, run_id }) =>
   number > 0 ? key(repository, repository ? null : server, number) : key(server, run_id);
 

@@ -87,6 +87,7 @@ test("collects only usage facts, keeps unknowns and upserts without dropping his
     launchedFrom: { threadId: "launcher" },
     workflowRun: { step: "implement" },
   }));
+  addThread.run("helper-thread", "Build #7 Review page", "{}");
   addThread.run("other-thread", "Side chat", JSON.stringify({
     lineage: { parentThreadId: "parent", rootThreadId: "root", relationshipToParent: "fork" },
   }));
@@ -113,10 +114,11 @@ test("collects only usage facts, keeps unknowns and upserts without dropping his
     model: { content: omitted }, turnTokenUsage: { usageStatus: "unavailable" },
   });
   turn(source, "turn-four", "missing-thread", null, "cancelled", {});
+  turn(source, "turn-helper", "helper-thread", null, "completed", {});
 
   const read = spawnSync(process.execPath, [reader, sourcePath], { encoding: "utf8" });
   assert.equal(read.status, 0, read.stderr);
-  assert.equal(JSON.parse(read.stdout).turns.length, 4);
+  assert.equal(JSON.parse(read.stdout).turns.length, 5);
   assert.ok(!read.stdout.includes(omitted));
   const first = run();
   assert.equal(first.status, 0, first.stderr);
@@ -142,6 +144,7 @@ test("collects only usage facts, keeps unknowns and upserts without dropping his
       unavailable.usage_status, unavailable.input_tokens, unavailable.cached_input_tokens, unavailable.output_tokens],
     ["other", 0, "selected-model", "low", "unavailable", null, null, null],
   );
+  assert.equal(byId["turn-helper"].role, "build");
   const missing = byId["turn-four"];
   assert.deepEqual(
     [missing.project_id, missing.thread_id, missing.parent_thread_id, missing.root_thread_id, missing.role,
@@ -158,7 +161,7 @@ test("collects only usage facts, keeps unknowns and upserts without dropping his
   const rerun = run();
   assert.equal(rerun.status, 0, rerun.stderr);
   assert.deepEqual(rows().map(({ turn_id, status }) => [turn_id, status]), [
-    ["turn-five", "running"], ["turn-four", "cancelled"], ["turn-one", "completed"],
+    ["turn-five", "running"], ["turn-four", "cancelled"], ["turn-helper", "completed"], ["turn-one", "completed"],
     ["turn-three", "failed"], ["turn-two", "completed"],
   ]);
   assert.equal(source.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name = 'agent_usage'").get().count, 0);

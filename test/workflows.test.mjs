@@ -6,6 +6,7 @@ test("both workflow files load and register their workflows", async (t) => {
   let weekly;
   let batch;
   let ticket;
+  let ticketEnded;
   const names = ["T3", "Effect", "Schema", "Option", "Schedule"];
   t.after(() => { for (const name of names) delete globalThis[name]; });
   // Only the T3 Code server provides these globals. The files use them while loading to declare payloads and bodies.
@@ -21,12 +22,12 @@ test("both workflow files load and register their workflows", async (t) => {
   globalThis.T3 = {
     every: (interval) => `every ${interval}`,
     daily: (time) => `daily ${time}`,
-    workflow: (name, { version, triggers = [] }, body) => {
+    workflow: (name, { version, triggers = [], onEnd }, body) => {
       registered.push([name, triggers]);
       assert.ok(Number.isInteger(version));
       if (name === "weekly") weekly = body;
       if (name === "batch") batch = body;
-      if (name === "ticket") ticket = body;
+      if (name === "ticket") [ticket, ticketEnded] = [body, onEnd];
       return body;
     },
     skip: function* (message) { return yield message; },
@@ -41,6 +42,11 @@ test("both workflow files load and register their workflows", async (t) => {
       { try: function* (name, options) { return yield { name, ...options }; } }),
     ask: function* (name, options) { return yield { name, ...options }; },
     invoke: function* (name, workflow, input) { return yield { name, workflow, input }; },
+    store: {
+      transaction: (work) => work,
+      entries: function* () { return yield { read: true }; },
+      entry: (key) => ({ set: function* (server) { yield { key, server }; }, delete: { deleted: key } }),
+    },
     within: (_name, _options, effect) => effect,
   };
   await import("../workflows/batch.ts");
@@ -102,13 +108,14 @@ test("both workflow files load and register their workflows", async (t) => {
     const building = ticket(medium);
     building.next();
     assert.equal(building.next().value.name, "earlier-work");
-    const build = building.next("").value;
+    assert.equal(building.next("").value.name, "server");
+    const build = building.next(false).value;
     assert.equal(build.model.model, medium.setup.model);
     assert.deepEqual(build.model.options, [{ id: "effort", value: "medium" }]);
 
     const built = (input) => {
       const run = ticket({ ...medium, risky: false, ...input });
-      run.next(); run.next(); run.next("");
+      run.next(); run.next(); run.next(""); run.next(false);
       return [run, run.next({ value: { folder: "/worktree", summary: "Done" }, thread: "builder" }).value];
     };
     assert.equal(built({ size: "small" })[1].name, "publish-1");
@@ -147,7 +154,7 @@ test("both workflow files load and register their workflows", async (t) => {
         const { name, stopped } = result.value;
         if (stopped) return [...seen, `stopped: ${stopped}`];
         if (name) seen.push(name);
-        const [, answer] = answers.find(([prefix]) => name?.startsWith(prefix)) ?? [];
+        const [, answer] = [...answers, ["server", false]].find(([prefix]) => name?.startsWith(prefix)) ?? [];
         result = run.next(Array.isArray(answer) ? answer.shift() : answer ?? { value: { folder: "/worktree", summary: "Done" }, thread: "builder" });
       }
       return seen.filter((name) => /^(publish|gate|merge-|repair|stuck)/.test(name));
@@ -174,5 +181,61 @@ test("both workflow files load and register their workflows", async (t) => {
     assert.deepEqual(steps([["gate-", [failed, passed]], accepted], own), ["publish-1", "gate-1", "repair-1", "publish-2", "gate-2", "merge-2"]);
     assert.match(steps([["gate-", failed], ["stuck-", null]], own).at(-1), /checks fail/);
     assert.match(steps([["gate-", passed], ["merge-", "protected"], ["stuck-", null]], own).at(-1), /not merged/);
+  });
+
+  const helper = { environment: "second", ssh: "second-ssh", project: "/helper/tasks", check: "make check-there", cleanup: "make clean" };
+  const helped = { number: 1, title: "Example", plan: "", risky: false, size: "large", repository: "example/tasks",
+    project: "/tasks", check: "make check", beforePush: null, gate: "make gate", helper, setup: { model: "m", effort: "e" } };
+
+  await t.test("gives a ticket to the helper only when this server is full and the helper is free", () => {
+    function choose(taken, { reachable = true, project = helped } = {}) {
+      const run = ticket(project, { id: "this-run" });
+      run.next(); run.next();
+      const choosing = run.next("").value.effect;
+      let next = choosing.next();
+      if (project.helper) next = choosing.next(reachable);
+      assert.ok(next.value.read);
+      const { key, server } = choosing.next(taken.map((value, index) => ({ key: `ticket-server/${index}`, value }))).value;
+      assert.equal(key, "ticket-server/this-run");
+      assert.equal(choosing.next().value, server === "helper");
+      return server;
+    }
+    assert.equal(choose([]), "main");
+    assert.equal(choose(["main"]), "main");
+    assert.equal(choose(["main", "main"]), "helper");
+    assert.equal(choose(["main", "main", "helper"]), "helper");
+    assert.equal(choose(["main", "helper", "helper"]), "main");
+    assert.equal(choose(["main", "main", "helper", "helper"]), "main");
+    assert.equal(choose(["main", "main"], { reachable: false }), "main");
+    assert.equal(choose(["main", "main"], { project: { ...helped, helper: null } }), "main");
+    assert.deepEqual(ticketEnded(helped, { id: "this-run" }), { deleted: "ticket-server/this-run" });
+  });
+
+  await t.test("builds, reviews, fixes and cleans up on the helper, or falls back to this server", () => {
+    function agents(away) {
+      const run = ticket(helped, { id: "this-run" });
+      const seen = [];
+      const answers = { server: true, "build-on-helper": away, review: { outcome: "done", value: { findings: ["A real problem"] } },
+        "gate-1": { outcome: "done", value: "commit" }, "merge-1": "", cleanup: { outcome: "done", value: "" } };
+      for (let result = run.next(); !result.done;) {
+        const { name } = result.value;
+        if (/build|review|cleanup/.test(name ?? "")) seen.push(result.value);
+        result = run.next(answers[name] ?? { value: { folder: "/here", summary: "Done" }, thread: "local" });
+      }
+      return seen;
+    }
+    const there = agents({ outcome: "done", value: { folder: "/there", summary: "Done" }, thread: "remote" });
+    assert.deepEqual(there.map(({ name }) => name), ["build-on-helper", "review", "review-fixes", "cleanup"]);
+    const [build, review, fixes] = there;
+    for (const { environment, project } of [build, review]) assert.deepEqual([environment, project], ["second", "/helper/tasks"]);
+    assert.match(build.brief, /make check-there/);
+    assert.match(review.brief, /\/there/);
+    assert.equal(fixes.thread, "remote");
+
+    const back = agents({ outcome: "failed", reason: "unreachable" });
+    assert.deepEqual(back.map(({ name }) => name), ["build-on-helper", "build", "review", "review-fixes"]);
+    assert.deepEqual(back.slice(1, 3).map(({ environment, project }) => [environment, project]), [[undefined, "/tasks"], [undefined, "/tasks"]]);
+    assert.doesNotMatch(back[1].brief, /check-there/);
+    assert.equal(back[3].thread, "local");
   });
 });

@@ -19,7 +19,8 @@ T3 Code loads two workflow files from this repository:
 cp workflows/*.ts ~/.t3/workflows/
 ```
 
-Copy them again after a change, when `t3 workflow list` shows no batch or ticket in progress. This step stays
+Copy them again after a change, when `t3 workflow list` shows no batch or ticket in progress. Until then leave the
+folder alone: adding or removing any file in it can start a running check again. This step stays
 manual on purpose, so an agent that changes a workflow cannot change the one that is running it. Raise the
 `version` of a workflow when its steps change.
 
@@ -70,6 +71,25 @@ GitHub refuses a commit that was not checked. The workflow updates a ticket bran
 do not add commits to it yourself.
 
 Start with one small ticket before you label several.
+
+### A helper server
+
+The workflow server builds two tickets at a time. Add `helper` to build two more on a second server:
+
+```json
+{ "project": "/absolute/path/to/clone", "check": "npm run check",
+  "helper": { "environment": "<id>", "ssh": "<ssh name>", "project": "/absolute/path/on/the/helper", "check": "npm run check" } }
+```
+
+- `environment` is the id from `t3 environment list` on the workflow server. Link the helper there with full access first.
+- `ssh` must work from the workflow server without a password. The helper needs a clone, Claude Code, Codex, and `gh`
+  signed in with permission to push.
+- `cleanup` is optional. It runs in the ticket's folder on the helper after the merge, for example to remove containers.
+
+The server is chosen when a ticket starts. The workflow server comes first, and the helper gets a ticket only while two
+others are in progress. If the helper is unreachable or its agent fails, the workflow server builds the ticket.
+Reviews and repairs run where the ticket was built. The `gate` and the merge order stay with the workflow server.
+Add the helper to the [usage collector](agent-usage.md) as well, so its agents are counted.
 
 ## Use
 
