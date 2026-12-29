@@ -120,3 +120,9 @@ test("keeps separate comparisons when the setup list changes", () => {
     [[high, 1], [medium, 0]], [[high, 1], ["Example · low", 0]],
   ]);
 });
+
+test("counts a builder that ran on another server than its workflow", () => {
+  const row = ticket(1, "high");
+  const facts = comparisonFacts([row], [link(row)], [turn(row, { server: "example-helper" })]);
+  assert.equal(facts.comparisons[0].setups[0].timeMs.median, 100);
+});

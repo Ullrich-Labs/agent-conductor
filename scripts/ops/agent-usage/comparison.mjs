@@ -1,9 +1,8 @@
-import { completeSum, groupBy, instant, key, problem, sum, ticketKey } from "./metrics.mjs";
+import { completeSum, groupBy, instant, key, problem, sum, ticketKey, turnsOfThread } from "./metrics.mjs";
 
 const minimum = 10;
 const sizes = ["small", "medium", "large"];
 const active = new Set(["running", "pending", "queued", "waiting", "paused"]);
-const threadKey = ({ server, thread_id }) => key(server, thread_id);
 const runKey = ({ server, run_id }) => key(server, run_id);
 
 function assignment({ setup }) {
@@ -21,20 +20,19 @@ function assignment({ setup }) {
   return null;
 }
 
-function summarizeTicket(rows, threadsByRun, turnsByThread) {
+function summarizeTicket(rows, threadsByRun, turnsOf) {
   const start = (row) => instant(row.started_at) ?? instant(row.ended_at) ?? -Infinity;
   const [latest] = rows.sort((a, b) => start(b) - start(a));
   const merged = rows.some(({ status }) => status === "completed" || status === "succeeded");
   const stopped = latest.status === "stopped" || problem(latest.status) !== null;
   const outcome = merged ? "merged" : stopped ? "stoppedOrFailed"
     : active.has(latest.status) ? "active" : "unknown";
-  const threads = rows.map((row) => (threadsByRun.get(runKey(row)) ?? []).map(threadKey));
+  const threads = rows.map((row) => (threadsByRun.get(runKey(row)) ?? []).map((link) => turnsOf(link)));
   const recorded = threads.every((links) => !links.length || (
-    links.some((thread) => turnsByThread.get(thread)?.some(({ role }) => role === "build"))
-    && links.every((thread) => turnsByThread.has(thread))
+    links.some((runs) => runs?.some(({ role }) => role === "build"))
+    && links.every(Boolean)
   ));
-  const builderTurns = recorded ? [...new Set(threads.flat())]
-    .flatMap((thread) => turnsByThread.get(thread)).filter(({ role }) => role === "build") : [];
+  const builderTurns = recorded ? [...new Set(threads.flat(2))].filter(({ role }) => role === "build") : [];
   const builderCost = (field) => recorded && !builderTurns.length ? 0 : completeSum(builderTurns, field);
   const repairs = rows.map(({ repair_count }) => repair_count);
   return {
@@ -113,7 +111,7 @@ function sentence(setups) {
 
 export function comparisonFacts(tickets, links, turns) {
   const eligible = groupBy(tickets.filter(({ compared, risky }) => compared === 1 && risky !== 1), ticketKey);
-  const turnsByThread = groupBy(turns, threadKey);
+  const turnsOf = turnsOfThread(turns);
   const threadsByRun = groupBy(links, runKey);
   const cohorts = new Map();
   let unknownSetup = 0;
@@ -127,7 +125,7 @@ export function comparisonFacts(tickets, links, turns) {
     const { name, roster } = chosen;
     const id = key(...roster);
     if (!cohorts.has(id)) cohorts.set(id, new Map(roster.map((entry) => [entry, []])));
-    cohorts.get(id).get(name).push(summarizeTicket(rows, threadsByRun, turnsByThread));
+    cohorts.get(id).get(name).push(summarizeTicket(rows, threadsByRun, turnsOf));
   }
   return {
     unknownSetup,

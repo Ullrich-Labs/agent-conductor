@@ -1,5 +1,6 @@
 import {
   day, week, instant, elapsed, monday, groupBy, key, sum, measure, completeSum, problem, totals, usageRuns, label, ticketKey,
+  turnsOfThread,
 } from "./metrics.mjs";
 import { comparisonFacts } from "./comparison.mjs";
 
@@ -258,12 +259,12 @@ function modelCosts(turns) {
 }
 
 function ticketFacts(tickets, links, turns) {
-  const byThread = groupBy(turns, ({ server, thread_id }) => key(server, thread_id));
+  const turnsOf = turnsOfThread(turns);
   const byRun = groupBy(links, ({ server, run_id }) => key(server, run_id));
   return tickets.map((ticket) => {
     const run = key(ticket.server, ticket.run_id);
-    const threads = new Set((byRun.get(run) ?? []).map(({ thread_id }) => key(ticket.server, thread_id)));
-    const runs = [...threads].flatMap((thread) => byThread.get(thread) ?? []);
+    const threads = (byRun.get(run) ?? []).map((link) => turnsOf(link));
+    const runs = [...new Set(threads.flatMap((turns) => turns ?? []))];
     const builds = runs.filter(({ role }) => role === "build");
     const settings = builds.map(({ model, thinking_level }) => [label(model), label(thinking_level)]);
     const setups = new Set(settings.map(([model, thinking]) => key(model, thinking)));
@@ -274,7 +275,7 @@ function ticketFacts(tickets, links, turns) {
     return {
       ...ticket, identity: ticketKey(ticket), model, thinking, mixed: varied(0) || varied(1),
       title: label(ticket.title) ?? "Untitled ticket", date: end ?? start, time: elapsed(start, end),
-      tokens: [...threads].every((thread) => byThread.has(thread)) ? completeSum(runs, "tokens") : null,
+      tokens: threads.every(Boolean) ? completeSum(runs, "tokens") : null,
     };
   }).sort((a, b) => compareNewest(a.date, b.date));
 }
